@@ -217,16 +217,24 @@ const std::vector<DexTool> &dexTools() {
                  }});
     t.push_back({"rename",
                  "Give a class (Lpkg/Cls;), method (Lpkg/Cls;->name(args)Ret) or field (Lpkg/Cls;->name:Type) a "
-                 "readable name, saved in the project. The java view prints it instead of the obfuscated name. An "
-                 "empty name removes it.",
+                 "readable name, saved in the project. The java view prints it instead of the obfuscated name. "
+                 "METHOD#VAR renames a local variable or parameter of the method's java view (VAR as shown, e.g. "
+                 "Lpkg/Cls;->run#str1). An empty name removes it.",
                  schema({{"sym", prop("string", "class, method or field symbol")},
                          {"name", prop("string", "a Java identifier (simple name, no package)")}},
                         {"sym", "name"}),
                  [](DexToolContext &c, const json::Object &a) {
                    std::string sym = argStr(a, "sym"), name = argStr(a, "name"), error;
+                   // METHOD#local: a local variable or parameter of the java view.
+                   std::string local;
+                   if (size_t h = sym.find('#'); h != std::string::npos) {
+                     local = sym.substr(h);
+                     sym.resize(h);
+                   }
                    if (sym.find('(') == std::string::npos && sym.find("->") != std::string::npos &&
                        sym.find(':') == std::string::npos)
                      sym = resolveMethod(c.session, sym);
+                   sym += local;
                    if (!c.session.rename(sym, name, error))
                      throw Err{error};
                    if (c.emit)
@@ -319,7 +327,7 @@ How to work:
 - `view_method` with the default java view to read code; `deobfuscate: true` when strings look encrypted or the code is a dispatcher loop, an opaque condition or long arithmetic/bitwise chains. Its first lines say what deobfuscation did (strings decrypted, jumps threaded, ...).
 - `smali` or `dex` when you need exact bytecode, `jir` for the SSA form.
 - `xrefs` for callers and callees, `strings` to find where literals are used, `list_classes`/`list_methods` to find your way.
-- `rename` and `comment` record what you found (classes, methods, fields); do it for code you have understood. Names show in later java views.
+- `rename` and `comment` record what you found (classes, methods, fields; `METHOD#VAR` for a local variable or parameter of the java view); do it for code you have understood. Names show in later java views.
 - Tool results longer than a few thousand characters are cut; use `read_result` for more.
 )";
   s += formatv("\nThe app: {0} ({1}, {2} DEX file(s)), {3} classes, {4} methods.\n", session.path(), session.format(),

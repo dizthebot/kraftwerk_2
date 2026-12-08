@@ -1,0 +1,42 @@
+# Variadic functions beyond SysV with SSE: -mno-sse (the GPR saves and the
+# overflow area's address, no al test), Win64 (homes after the named
+# registers, the va_list into them), Apple arm64 (va_start the entry sp;
+# callers pass the extra arguments in their stack slots).
+# RUN: rm -rf %t && mkdir -p %t
+#
+# RUN: clang --target=x86_64-linux-gnu -O2 -mno-sse -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/variadic-abis.c -o %t/nosse.so
+# RUN: kraftwerk-server %t/nosse.so --tool=function_signature --tool-args='{"addr":"log_msg"}' | FileCheck %s --check-prefix=NOSSE-LOG
+# NOSSE-LOG: log_msg: i64 (rdi, ...){{$}}
+# RUN: kraftwerk-server %t/nosse.so --tool=function_signature --tool-args='{"addr":"sum_ints"}' | FileCheck %s --check-prefix=NOSSE-SUM
+# NOSSE-SUM: sum_ints: i64 (rdi, ...){{$}}
+# A tail jump into log_msg: its save area is not report's own.
+# RUN: kraftwerk-server %t/nosse.so --tool=function_signature --tool-args='{"addr":"report"}' | FileCheck %s --check-prefix=NOSSE-TAIL
+# NOSSE-TAIL: report: i64 (rdi, rsi){{$}}
+#
+# RUN: printf 'LIBRARY msvcrt.dll\nEXPORTS\nvsnprintf\n' > %t/c.def
+# RUN: llvm-dlltool -d %t/c.def -l %t/c.lib -m i386:x86-64
+# RUN: clang --target=x86_64-pc-windows-msvc -O2 -c %S/../Inputs/variadic-win64.c -o %t/w.obj
+# RUN: lld-link /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/w.obj %t/c.lib /out:%t/w.exe
+# RUN: kraftwerk-server %t/w.exe --tool=lift --tool-args='{"addr":"0x140001000","view":"c"}' | FileCheck %s --check-prefix=WIN
+# WIN: int sub_140001000(const char *rcx, ...) {
+# WIN: vsnprintf(&g_140003000, 0x100, rcx, ArgList);
+# RUN: kraftwerk-server %t/w.exe --tool=function_signature --tool-args='{"addr":"0x140001040"}' | FileCheck %s --check-prefix=WIN-SUM
+# WIN-SUM: sub_140001040: i64 (rcx, rdx, ...)
+# RUN: kraftwerk-server %t/w.exe --tool=lift --tool-args='{"addr":"0x1400011b0","view":"c"}' | FileCheck %s --check-prefix=WIN-CALL
+# WIN-CALL: sub_140001040(2, 3, 4, 5);
+#
+# RUN: clang -target arm64-apple-macos13 -O2 -fno-stack-protector -c %S/../Inputs/variadic-abis.c -o %t/a.o
+# RUN: ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -dylib -undefined dynamic_lookup -o %t/a.dylib %t/a.o
+# RUN: kraftwerk-server %t/a.dylib --tool=function_signature --tool-args='{"addr":"log_msg"}' | FileCheck %s --check-prefix=APPLE-LOG
+# APPLE-LOG: log_msg: i64 (x0, ...){{$}}
+# RUN: kraftwerk-server %t/a.dylib --tool=function_signature --tool-args='{"addr":"sum_ints"}' | FileCheck %s --check-prefix=APPLE-SUM
+# APPLE-SUM: sum_ints: i64 (x0, ...){{$}}
+# RUN: kraftwerk-server %t/a.dylib --tool=lift --tool-args='{"addr":"report","view":"c"}' | FileCheck %s --check-prefix=APPLE-REPORT
+# APPLE-REPORT: uint64_t report(uint64_t x0, uint64_t x1) {
+# APPLE-REPORT-NEXT: log_msg({{.*}}, x0, x1);
+# RUN: kraftwerk-server %t/a.dylib --tool=lift --tool-args='{"addr":"add3","view":"c"}' | FileCheck %s --check-prefix=APPLE-ADD3
+# APPLE-ADD3: sum_ints(3, 0xa, 0x14, 0x1e);
+# A variadic import: the named argument in x0, the others on the stack.
+# RUN: kraftwerk-server %t/a.dylib --tool=lift --tool-args='{"addr":"show","view":"c"}' | FileCheck %s --check-prefix=APPLE-PRINTF
+# APPLE-PRINTF: uint64_t show(uint64_t x0, uint64_t x1) {
+# APPLE-PRINTF-NEXT: printf("%d %ld\n", x0, x1);

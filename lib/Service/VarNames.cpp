@@ -223,6 +223,10 @@ kraftwerk::service::stableVarKeys(StringRef raw, ArrayRef<uint64_t> lineAddrs) {
     std::string name;
   };
   std::vector<Seen> seen;
+  // Variables set only by copies (a loop variable: `i = 0;`, `i = t3;`):
+  // the variables they copy, in line order; keyed after the first of those
+  // with a key of its own (the copies' lines move with the options).
+  std::map<std::string, std::vector<std::string>> copiesOf;
   for (const std::string &v : pseudoVariables(raw)) {
     if (stable(v))
       continue;
@@ -242,8 +246,12 @@ kraftwerk::service::stableVarKeys(StringRef raw, ArrayRef<uint64_t> lineAddrs) {
         bool isCopy = !rhs.empty() && all_of(rhs, [](char ch) { return identChar(ch); });
         if (!isCopy)
           at = Seen{lineAddrs[li], li, *c, v};
-        else if (!copy)
-          copy = Seen{lineAddrs[li], li, *c, v};
+        else {
+          if (!copy)
+            copy = Seen{lineAddrs[li], li, *c, v};
+          if (!isDigit(rhs[0]))
+            copiesOf[v].push_back(rhs.str());
+        }
       } else if (!any)
         for (size_t p = t.find(v); p != StringRef::npos; p = t.find(v, p + 1))
           if ((!p || !identChar(t[p - 1])) && (p + v.size() >= t.size() || !identChar(t[p + v.size()]))) {
@@ -253,6 +261,8 @@ kraftwerk::service::stableVarKeys(StringRef raw, ArrayRef<uint64_t> lineAddrs) {
     }
     if (at || copy || any)
       seen.push_back(at ? *at : copy ? *copy : *any);
+    if (at)
+      copiesOf.erase(v);
   }
   llvm::sort(seen, [](const Seen &a, const Seen &b) {
     return std::tie(a.addr, a.line, a.col) < std::tie(b.addr, b.line, b.col);
@@ -262,6 +272,25 @@ kraftwerk::service::stableVarKeys(StringRef raw, ArrayRef<uint64_t> lineAddrs) {
     for (size_t j = i; j > 0 && seen[j - 1].addr == seen[i].addr; --j)
       ++k;
     keys[seen[i].name] = "@" + utohexstr(seen[i].addr, true) + "." + std::to_string(k);
+  }
+  // Copy-only variables: "<source's key>~N" (N: the how-many-th copy-only
+  // variable of that source, in line order).
+  std::map<std::string, unsigned> nth;
+  for (const Seen &x : seen) {
+    auto it = copiesOf.find(x.name);
+    if (it == copiesOf.end())
+      continue;
+    for (const std::string &src : it->second) {
+      std::string base;
+      if (stable(src))
+        base = "@" + src;
+      else if (keys.count(src) && !copiesOf.count(src))
+        base = keys[src];
+      if (base.empty())
+        continue;
+      keys[x.name] = base + "~" + std::to_string(nth[base]++);
+      break;
+    }
   }
   return keys;
 }

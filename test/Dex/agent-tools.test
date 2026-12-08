@@ -44,3 +44,22 @@
 # RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d","name":""}'
 # RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->d"}' | FileCheck %s --check-prefix=UNNAMED
 # UNNAMED: static String d(String p0) {
+# Locals and parameters of a method's java view (METHOD#VAR, as shown):
+# also in the deobfuscated view; a field after '.' keeps its name.
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d#p0","name":"encoded"}' | FileCheck %s --check-prefix=LOCAL
+# LOCAL: renamed LObf2;->d(Ljava/lang/String;)Ljava/lang/String;#p0 to encoded
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d#arr3","name":"plain"}'
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->d"}' | FileCheck %s --check-prefix=LOCALS
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->d","deobfuscate":true}' | FileCheck %s --check-prefix=LOCALS
+# LOCALS: static String d(String encoded) {
+# LOCALS: byte[] plain;
+# LOCALS: decode(encoded)
+# LOCALS: new String(plain,
+# Renaming by the shown name again, and the errors.
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d#plain","name":"clear"}'
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->d"}' | FileCheck %s --check-prefix=AGAIN
+# AGAIN: byte[] clear;
+# RUN: not kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d#nosuch","name":"x"}' | FileCheck %s --check-prefix=NOVAR
+# NOVAR: error: nosuch is not a local variable or parameter of this method
+# RUN: not kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d#arr0","name":"encoded"}' | FileCheck %s --check-prefix=CLASH
+# CLASH: error: encoded is already the name of p0

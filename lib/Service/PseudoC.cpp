@@ -2273,7 +2273,12 @@ void Printer::InferTypes() {
       continue;
     if (u.first.size() != 1)
       continue;
-    const std::string &t = *u.first.begin();
+    std::string t = *u.first.begin();
+    // A top-level const ("const char *const") means nothing by value.
+    if (llvm::StringRef(t).ends_with(" const"))
+      t = llvm::StringRef(t).drop_back(6).rtrim().str();
+    else if (llvm::StringRef(t).ends_with("*const"))
+      t = llvm::StringRef(t).drop_back(5).str();
     bool ident = std::isalpha((unsigned char)t[0]) || t[0] == '_';
     for (char ch : t)
       ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ' || ch == '*');

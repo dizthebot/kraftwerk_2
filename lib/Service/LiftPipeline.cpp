@@ -738,6 +738,10 @@ std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
   return PrototypeDB::forImage(image).function(*sym);
 }
 
+/// Apple arm64's variadic convention (arguments past the named ones on the
+/// stack): set while analysing or rewriting a Mach-O arm64 function.
+thread_local bool tlAppleVariadic = false;
+
 /// Virtual calls typed by the union of what some vtable has in their slot
 /// (CallSummary.h, setVtableUnion); off in the first analysis pass.
 thread_local bool tlVtableUnion = true;
@@ -1406,6 +1410,33 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
                (intFirst && savedInt.begin()->second.first == base + 8 * int64_t(*intFirst));
     }
     bool ok = layout && testsAl();
+    // -mno-sse code: no vector saves and no al test; the GPR saves (a run
+    // to the last argument register) count only with va_start's other
+    // mark, its overflow area: the caller's stack arguments' address
+    // (entry rsp + 8) stored to the frame.
+    if (!fpFirst && savedFp.empty() && intFirst) {
+      bool overflow = false;
+      fn.walk([&](mach::StoreOp st) {
+        auto v = offsetFrom(st.getValue(), entryRsp);
+        auto at = offsetFrom(st.getAddr(), entryRsp);
+        overflow |= v && *v == 8 && at && *at < 0;
+      });
+      // The named registers' slots stay empty: a tail jump into a variadic
+      // function shows its saves with the caller's computed values there.
+      int64_t base = savedInt.begin()->second.first - 8 * int64_t(*intFirst);
+      bool namedSlotWritten = false;
+      fn.walk([&](mach::StoreOp st) {
+        auto at = offsetFrom(st.getAddr(), entryRsp);
+        if (at && *at >= base && *at < base + 8 * int64_t(*intFirst))
+          namedSlotWritten = true;
+      });
+      ok = layout = overflow && !namedSlotWritten;
+      // A tail jump into it: the registers saved as they came in are no
+      // reads (the save area is the callee's).
+      if (overflow && namedSlotWritten)
+        for (auto &[i, v] : savedInt)
+          vaSaves.insert(v.second);
+    }
     if (layout && !ok) {
       // A tail jump into a variadic function, the al test folded (al was a
       // nonzero constant): the registers it saves as they came in are not
@@ -1431,6 +1462,85 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       if (fpFirst)
         sig.vaRegs.push_back(kRet);
       sig.variadic = true;
+    }
+  }
+  // A Win64 variadic function homes the argument registers after the named
+  // ones in its caller's shadow space (entry rsp + 8 + 8*i, a run to r9)
+  // and takes the address of the first (the va_list), storing it. (At -O0
+  // every function homes all four, from rcx, and takes no address.)
+  if (conv == x86::Convention::Win64) {
+    std::map<unsigned, Operation *> homed;
+    fn.walk([&](mach::StoreOp st) {
+      auto a = dyn_cast<BlockArgument>(st.getValue());
+      auto off = offsetFrom(st.getAddr(), entryRsp);
+      if (!a || a.getOwner() != &entry || !off)
+        return;
+      for (unsigned j = 0; j < intArgs.size(); ++j)
+        if (intArgs[j] == a.getArgNumber() && *off == 8 + 8 * int64_t(j))
+          homed.try_emplace(j, st.getOperation());
+    });
+    unsigned n = unsigned(intArgs.size());
+    if (!homed.empty() && homed.rbegin()->first == n - 1 &&
+        homed.size() == n - homed.begin()->first && homed.begin()->first > 0) {
+      unsigned named = homed.begin()->first;
+      bool listTaken = false;
+      fn.walk([&](mach::StoreOp st) {
+        auto v = offsetFrom(st.getValue(), entryRsp);
+        listTaken |= v && *v == 8 + 8 * int64_t(named);
+      });
+      if (listTaken) {
+        vaNamedInt = named;
+        vaNamedFp = 0; // positional slots: integers unless a prototype says
+        for (auto &[j, op] : homed) {
+          vaSaves.insert(op);
+          sig.vaRegs.push_back(intArgs[j]);
+        }
+        sig.variadic = true;
+      }
+    }
+  }
+  // Apple arm64 passes variadic arguments on the stack: va_start is the
+  // address of the stack pointer on entry, stored or passed to a call.
+  if (conv == x86::Convention::AAPCS64 && image.isMachO()) {
+    bool listTaken = false;
+    fn.walk([&](Operation *op) {
+      if (auto st = dyn_cast<mach::StoreOp>(op)) {
+        auto v = offsetFrom(st.getValue(), entryRsp);
+        listTaken |= v && *v == 0;
+      } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+        ValueRange args = call.getArgs();
+        for (unsigned r : intArgs)
+          if (r < args.size())
+            if (auto v = offsetFrom(args[r], entryRsp); v && *v == 0)
+              listTaken = true;
+      }
+    });
+    // Or va_arg in a loop: a load through a pointer that starts at the
+    // entry stack pointer and steps (a block argument, its incoming value
+    // the entry sp); fixed stack parameters are read at fixed offsets.
+    if (!listTaken)
+      fn.walk([&](mach::LoadOp ld) {
+        Value p = ld.getAddr();
+        if (auto add = p.getDefiningOp<arith::AddIOp>())
+          if (matchPattern(add.getRhs(), m_Constant()))
+            p = add.getLhs();
+        auto arg = dyn_cast<BlockArgument>(p);
+        if (!arg || arg.getOwner() == &entry)
+          return;
+        bool fromSp = false, steps = false;
+        for (auto it = arg.getOwner()->pred_begin(); it != arg.getOwner()->pred_end(); ++it)
+          if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+            if (Value in = br.getSuccessorOperands(it.getSuccessorIndex())[arg.getArgNumber()]) {
+              if (auto v = offsetFrom(in, entryRsp); v && *v == 0)
+                fromSp = true;
+              else if (auto add = in.getDefiningOp<arith::AddIOp>(); add && add.getLhs() == arg)
+                steps = true;
+            }
+        listTaken |= fromSp && steps;
+      });
+    if (listTaken) {
+      sig.variadic = true;
+      vaNamedInt = 0; // the named ones: what the code reads
     }
   }
   auto scratchEntry = [&](Value v) {
@@ -1585,11 +1695,51 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
     return reg != ~0u;
   };
+  // The registers of the function's own declared parameters (its
+  // prototype: applied, debug info, mangling): passed on as they came in,
+  // they are real arguments, not leftovers (unknown and variadic callees).
+  // Apple arm64's variadic convention (arguments past the named ones on
+  // the stack): the 8-byte slots stored at a call's stack pointer, from 0.
+  const bool appleVariadic = conv == x86::Convention::AAPCS64 && image.isMachO();
+  struct AppleVa {
+    bool saved = tlAppleVariadic;
+    ~AppleVa() { tlAppleVariadic = saved; }
+  } appleVaGuard;
+  tlAppleVariadic = appleVariadic; // (summaries from variadic prototypes)
+  auto appleVaSlots = [&](Value sp) -> unsigned {
+    auto c = offsetFrom(sp, entryRsp);
+    if (!c)
+      return 0;
+    std::set<int64_t> stored;
+    fn.walk([&](mach::StoreOp st) {
+      if (auto o = offsetFrom(st.getAddr(), entryRsp))
+        stored.insert(*o);
+    });
+    unsigned n = 0;
+    while (n < 16 && stored.count(*c + 8 * int64_t(n)))
+      ++n;
+    return n;
+  };
+  llvm::BitVector ownArgRegs(kNumStateValues);
+  if (auto entryAttr = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"))
+    if (auto own = ownPrototype(image, entryAttr.getValue().getZExtValue(), conv);
+        own && !own->variadic) {
+      CallSummary ps = summaryFromPrototype(*own, conv);
+      for (unsigned j = 0; j < ps.intArgs && j < intArgs.size(); ++j)
+        ownArgRegs.set(intArgs[j]);
+      for (unsigned j = 0; j < ps.fpArgs && j < fpArgs.size(); ++j)
+        ownArgRegs.set(fpArgs[j]);
+    }
   auto pushCallInputs = [&](Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
     // Its stack arguments (and Win64 home space) from the call's rsp;
     // without a summary anything above it.
-    readFrom(state[kSp], s ? int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) : -1, true);
+    // Apple arm64: a variadic callee's extra arguments are the 8-byte
+    // slots stored from the call's stack pointer up.
+    int64_t appleVa = 0;
+    if (s && s->variadic && appleVariadic)
+      appleVa = 8 * int64_t(appleVaSlots(state[kSp]));
+    readFrom(state[kSp], s ? int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1, true);
     push(target);
     if (s) {
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
@@ -1599,13 +1749,13 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       // A variadic callee: the extra arguments this caller sets (not the
       // registers it leaves as they came in), as many vector registers as
       // al says.
-      if (s->variadic) {
+      if (s->variadic && !appleVariadic) {
         auto passed = [&](unsigned reg) {
           Value v = state[reg];
           if (isa_and_nonnull<mach::UndefOp>(v.getDefiningOp()))
             return false;
           auto a = dyn_cast<BlockArgument>(v);
-          return !(a && a.getOwner() == &entry && a.getArgNumber() == reg);
+          return !(a && a.getOwner() == &entry && a.getArgNumber() == reg) || ownArgRegs.test(reg);
         };
         for (unsigned j = s->intArgs; j < intArgs.size(); ++j)
           if (passed(intArgs[j]))
@@ -1643,7 +1793,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         if (garbage(reg))
           return false;
         auto a = dyn_cast<BlockArgument>(state[reg]);
-        return !(a && a.getOwner() == &entry && a.getArgNumber() == reg);
+        return !(a && a.getOwner() == &entry && a.getArgNumber() == reg) || ownArgRegs.test(reg);
       };
       auto prefix = [&](const std::vector<unsigned> &regs) {
         unsigned last = 0;
@@ -2316,6 +2466,46 @@ static void markFirstFieldAccesses(llvm::Value *p, const RecordType &rec) {
 /// bits of the xmm register), and the result into rax or xmm0. Returns
 /// false (nothing changed) for what it cannot type: SysV records passed by
 /// value, x87 long double.
+/// Apple arm64: the extra arguments of a variadic call, the 8-byte slots
+/// stored from the call's stack pointer `sp` up, before the call in its
+/// block (addresses compared as root + constant through add/sub chains).
+std::vector<llvm::Value *> appleStackVarArgs(llvm::CallInst *c, llvm::Value *sp,
+                                             llvm::IRBuilder<> &b) {
+  auto rooted = [](llvm::Value *v) {
+    int64_t off = 0;
+    for (int d = 0; d < 8; ++d) {
+      if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+        v = ip->getOperand(0);
+        continue;
+      }
+      auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      auto *k = bo ? llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)) : nullptr;
+      if (!k || (bo->getOpcode() != llvm::Instruction::Add &&
+                 bo->getOpcode() != llvm::Instruction::Sub))
+        break;
+      off += bo->getOpcode() == llvm::Instruction::Add ? k->getSExtValue() : -k->getSExtValue();
+      v = bo->getOperand(0);
+    }
+    return std::make_pair(v, off);
+  };
+  std::set<int64_t> slots;
+  auto [spRoot, spOff] = rooted(sp);
+  for (llvm::Instruction *i = c->getPrevNode(); i; i = i->getPrevNode())
+    if (auto *st = llvm::dyn_cast<llvm::StoreInst>(i)) {
+      auto [root, off] = rooted(st->getPointerOperand());
+      off -= spOff;
+      if (root == spRoot && off >= 0 && off % 8 == 0)
+        slots.insert(off);
+    }
+  std::vector<llvm::Value *> out;
+  for (int64_t k = 0; k < 16 && slots.count(8 * k); ++k) {
+    llvm::Value *at = b.CreateAdd(sp, b.getInt64(8 * k));
+    out.push_back(b.CreateLoad(b.getInt64Ty(), b.CreateIntToPtr(at, b.getPtrTy()),
+                               "va_arg" + std::to_string(k + 1)));
+  }
+  return out;
+}
+
 llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
                                 x86::Convention conv, llvm::StringRef import,
                                 llvm::Value *indirectTarget = nullptr,
@@ -2490,7 +2680,12 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     args.push_back(v);
     types.push_back(ty);
   }
-  if (proto.variadic) {
+  if (proto.variadic && tlAppleVariadic) {
+    // Apple arm64: the further arguments in the caller's stack slots.
+    llvm::IRBuilder<> sb(c);
+    for (llvm::Value *v : appleStackVarArgs(c, state(archI.spIdx), sb))
+      args.push_back(v);
+  } else if (proto.variadic) {
     // Further arguments the caller may pass: the remaining integer argument
     // registers (Win64 copies variadic floats there too).
     unsigned from = win ? pos : ints;
@@ -3381,6 +3576,11 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
 /// result (rax; an unspecified value if the import returns nothing in rax).
 unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
                                 const BinaryImage &image) {
+  struct AppleVa {
+    bool saved = tlAppleVariadic;
+    ~AppleVa() { tlAppleVariadic = saved; }
+  } appleVa;
+  tlAppleVariadic = conv == x86::Convention::AAPCS64 && image.isMachO();
   if (conv == x86::Convention::None)
     return 0;
   const unsigned kNumStateValues = convInfo(conv).arch->numValues;
@@ -3570,6 +3770,11 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                            const BinaryImage &image,
                            const SummaryLookup &callees,
                            const std::function<std::string(uint64_t)> &nameOf) {
+  struct AppleVa {
+    bool saved = tlAppleVariadic;
+    ~AppleVa() { tlAppleVariadic = saved; }
+  } appleVa;
+  tlAppleVariadic = conv == x86::Convention::AAPCS64 && image.isMachO();
   using x86::Convention;
   ConventionInfo ci = convInfo(conv);
   const common::ArchInfo &archI = *ci.arch;
@@ -3829,7 +4034,16 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     if (s) {
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
         add(state(intArgs[j]));
-      if (s->variadic) {
+      if (s->variadic && tlAppleVariadic) {
+        // Apple arm64: the named arguments in registers, the others in the
+        // 8-byte slots the caller stored from the call's sp up (in this
+        // block, before the call).
+        for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
+          add(state(fpArgs[j]));
+        namedArgs = unsigned(args.size());
+        for (llvm::Value *v : appleStackVarArgs(c, state(kSp), b))
+          add(v);
+      } else if (s->variadic) {
         // Extra arguments: the GPRs up to the last one the caller sets (a
         // register as it came in, or undefined, is not set), then the
         // named vector registers and as many more as al says.
@@ -5138,7 +5352,11 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
     s.intArgs = ints;
     s.fpArgs = fps;
   }
-  if (p.variadic) {
+  if (p.variadic && a64 && tlAppleVariadic) {
+    // Apple arm64: the named arguments in registers, the others on the
+    // stack (the caller's slots: CallSummary::variadic).
+    s.variadic = true;
+  } else if (p.variadic) {
     // The caller passes an unknown number of further arguments: Win64
     // variadic callees read them from the integer registers (floats are
     // copied there), SysV ones from all vector registers when al > 0.

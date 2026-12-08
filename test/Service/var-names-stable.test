@@ -24,3 +24,15 @@
 # INLINE: uint64_t count_up(uint64_t fill) {
 # INLINE: uint64_t next = g_count + 1;
 # INLINE-NEXT: g_count = next;
+# Variables set only by copies (a loop variable, a saved parameter) keep
+# their names across lift options too (keyed by what they copy).
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/copyloop.c -o %t/loop.so
+# RUN: kraftwerk-server %t/loop.so --tool=lift --tool-args='{"addr":"walk","view":"c"}' | FileCheck %s --check-prefix=LOOPRAW
+# LOOPRAW: t1 = 0;
+# LOOPRAW: t1 = ret;
+# RUN: kraftwerk-server %t/loop.so --tool=rename_variables --tool-args='{"addr":"walk","names":{"t1":"cur","t2":"saved_rcx"}}'
+# RUN: kraftwerk-server %t/loop.so --tool=lift --tool-args='{"addr":"walk","view":"c","callee_arity":false}' | FileCheck %s --check-prefix=LOOP
+# RUN: kraftwerk-server %t/loop.so --tool=lift --tool-args='{"addr":"walk","view":"c","mba":true}' | FileCheck %s --check-prefix=LOOP
+# LOOP: cur = 0;
+# LOOP: saved_rcx = rcx;
+# LOOP: cur = ret;

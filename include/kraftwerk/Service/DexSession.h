@@ -76,6 +76,8 @@ public:
 
   /// `kind`: java, smali, jir, jni, dex.
   static void markDecrypted(View &v, const std::string &kind);
+  /// The user's names of the method's locals in its java view.
+  void applyLocalNames(View &v, const std::string &sym, const std::string &kind);
   View view(const std::string &sym, const std::string &kind, bool deobfuscate);
   /// Places that reference `ref` (a method, field or type descriptor).
   std::vector<Ref> xrefs(const std::string &ref);
@@ -95,7 +97,8 @@ public:
   /// The user name of a symbol, or "".
   std::string userName(const std::string &sym);
   /// Sets (empty: removes) a name; false with `error` for an unknown symbol
-  /// or a name that is not a Java identifier.
+  /// or a name that is not a Java identifier. "METHOD#local" names a local
+  /// variable (or parameter) of the method's java view, as shown.
   bool rename(const std::string &sym, const std::string &name, std::string &error);
   bool setComment(const std::string &sym, const std::string &text, std::string &error);
   std::string extra(const std::string &key);

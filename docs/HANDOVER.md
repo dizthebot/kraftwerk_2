@@ -621,23 +621,35 @@ unpacking, Studio view.
   would drop the saves), and the printer prints invariant loads in place.
   A call to a variadic callee passes the named arguments, the extra GPRs
   up to the last one the caller sets (a register as it came in counts as
-  not set: a same-register pass-through is lost), and as many vector
+  not set, unless the caller's own prototype declares it), and as many vector
   registers as al says (`mov al, N`: a constant or `mach.insert` at 0; on
   the LLVM side `or (and rax, ~0xff), N`); the LLVM call is variadic
   after the named arguments. A tail jump into a variadic function folds
   the al test: then the saves of registers as they came in are no reads,
   but xmm0 (al >= 1; the real count is unknown). Also new: a frame store
   less than 256 bytes above a frame address that is stored or passed to
-  a call (a va_list's reg_save_area, a local buffer) counts as read. Not
-  recognised: -mno-sse code (no vector saves), Win64 (homes its
-  registers, unchanged), Apple arm64. Test `summary-variadic.test`
+  a call (a va_list's reg_save_area, a local buffer) counts as read.
+  Also recognised (2026-12-08): -mno-sse code (the GPR save run plus
+  va_start's overflow area, entry rsp + 8, stored; a tail jump into it
+  writes the named registers' slots: not its own, the saves no reads),
+  Win64 (homes after the named registers at entry rsp + 8 + 8*i up to
+  r9, and the home's address stored as the va_list; named floats are not
+  told apart), Apple arm64 (va_start = the entry sp stored or passed to a
+  call, or loaded through a stepping pointer that starts there; callers'
+  extra arguments are the 8-byte slots stored from the call's sp up:
+  `appleVaSlots` in the signature walk, `appleStackVarArgs` in the call
+  rewrite, also for variadic imports, whose summaries then keep only the
+  named registers; `tlAppleVariadic`); test `summary-variadic-abis.test`.
+  Test `summary-variadic.test`
   (`Inputs/variadic.c`). Studio: Esc / Alt+Left / Alt+Right into another
   function now show its lift, as Go to does.
 - Calls through function pointers: an unknown callee takes the argument
   registers the caller sets as a C prefix (convention order, no gaps),
   ending before a register that is undefined or that an earlier call
   left (a call result in a register it does not return in); a register
-  as it came in past the last one set is not passed. On the LLVM side
+  as it came in past the last one set is not passed, unless the caller's
+  own prototype (applied, debug info, mangling) declares that register
+  (`ownArgRegs`; test `passthrough-args.test`). On the LLVM side
   the same with `freeze(poison)` (through phis and selects) and without
   the target's own base (`call [rcx+0x18]`). A jump through a pointer
   loaded from a non-indexed address with the frame gone is a tail call
@@ -710,9 +722,18 @@ unpacking, Studio view.
    pseudo C's variables like the C (`%t1`, `%ret`; values of `PseudoC::values`
    renamed before printLLVM, a clashing name gets `.ir`), and renames
    apply to it (`applyVarNamesIR`: the lift tool's llvm_o2 view, the
-   server's lift results); lift-format 10. Next: the mach view (pre-opt
-   module, other values: needs its own map), locals in the DEX
-   pseudo-Java.
+   server's lift results); lift-format 10. The mach view keeps register
+   names on purpose: its values are machine state before optimization and
+   do not correspond one to one to the C variables. DEX pseudo-Java
+   locals (2026-12-08): `DexSession::rename` takes `METHOD#VAR` (as
+   shown; stored in `dex_names` under the printer's name, checked against
+   the view's variables, clashes refused), the java view is the cached
+   "java-raw" text with `applyVarNames` (plain and deobfuscated), the
+   `rename` tool resolves `Cls;->m#VAR`, Studio's `n` on a word in the
+   DEX Java view; test in `Dex/agent-tools.test`. Variables set only by
+   copies (`t1 = 0; t1 = ret;`) are keyed
+   after what they copy (`@KEY~N`, `@rcx~N`; test in
+   `var-names-stable.test`).
 3. **CVE matching**: use the removed (vulnerable) guard as evidence for
    "vulnerable", also under inferred layouts; locate changed functions in
    stripped binaries without strings (call-graph and constant
@@ -725,8 +746,8 @@ unpacking, Studio view.
 5. **Git history**: rewritten and force-pushed (2026-12-07, approved by
    the user); no names remain in any commit. GitHub may keep the old SHAs
    reachable until its own GC (support can purge them).
-6. **Mach-O gaps**: Apple's variadic convention (stack arguments to
-   printf-like imports); Objective-C selectors for objc_msgSend.
+6. **Mach-O gaps**: Objective-C selectors for objc_msgSend (Apple's
+   variadic convention done 2026-12-08).
 7. **VM devirtualization, instruction gaps, MBA, signatures**: as in the
    numbered list below.
 

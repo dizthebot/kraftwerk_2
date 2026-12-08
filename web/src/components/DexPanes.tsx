@@ -255,7 +255,11 @@ function CodePane() {
       <div className="pane-body">
         {!sym ? <div className="empty">Select a method</div>
           : view?.error ? <div className="empty">{view.error}</div>
-          : view ? <CodeView text={view.text} language={lang} marks={marks} /> : <div className="empty">…</div>}
+          : view ? <CodeView text={view.text} language={lang} marks={marks}
+                             onRenameWord={tab === 'java' ? (word) => {
+                               // n on a local or parameter: its name in this method's java view.
+                               setDex({ dialog: { kind: 'rename', sym: `${sym}#${word}` } });
+                             } : undefined} /> : <div className="empty">…</div>}
       </div>
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
         {sym ? (ds.names[sym] ? `${symLabel(sym)} · ${sym}` : sym) : ''}{busy ? ' · working…' : view ? ` · ${view.seconds.toFixed(2)}s` : ''}{view?.stats ? ' · ' + view.stats : ''}{view?.decrypted?.length ? ` · ${view.decrypted.length} decrypted strings marked` : ''}
@@ -448,7 +452,12 @@ function DexTextDialog() {
   const [v, setV] = useState('');
   const [err, setErr] = useState('');
   useEffect(() => {
-    if (d) { setV((d.kind === 'rename' ? ds.names[d.sym] : ds.comments[d.sym]) ?? ''); setErr(''); }
+    if (d) {
+      // A local (METHOD#name): prefilled with the name as shown.
+      const local = d.sym.includes('#') ? d.sym.slice(d.sym.indexOf('#') + 1) : null;
+      setV(local ?? ((d.kind === 'rename' ? ds.names[d.sym] : ds.comments[d.sym]) ?? ''));
+      setErr('');
+    }
   }, [d]);
   if (!d) return null;
   const close = () => setDex({ dialog: null });
@@ -463,11 +472,13 @@ function DexTextDialog() {
     <div className="modal-back" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
          onKeyDown={(e) => { if (e.key === 'Escape') close(); e.stopPropagation(); }}>
       <div className="modal">
-        <h3>{d.kind === 'rename' ? 'Rename' : 'Comment'} {symLabel(d.sym)}</h3>
+        <h3>{d.kind === 'rename' ? 'Rename' : 'Comment'} {d.sym.includes('#')
+          ? `${d.sym.slice(d.sym.indexOf('#') + 1)} in ${symLabel(d.sym.slice(0, d.sym.indexOf('#')))}`
+          : symLabel(d.sym)}</h3>
         <div className="hint" style={{ wordBreak: 'break-all' }}>{d.sym}</div>
         <input type="text" autoFocus value={v} placeholder={d.kind === 'rename' ? 'Java identifier' : 'comment'}
                onChange={(e) => setV(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') ok(); }} />
-        <div className="hint">Empty removes the {d.kind === 'rename' ? 'name' : 'comment'}.</div>
+        <div className="hint">{d.sym.includes('#') ? 'A local variable or parameter of this method\'s java view. Empty restores the generated name.' : `Empty removes the ${d.kind === 'rename' ? 'name' : 'comment'}.`}</div>
         {err && <div className="warn">{err}</div>}
         <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={ok}>OK</button></div>
       </div>

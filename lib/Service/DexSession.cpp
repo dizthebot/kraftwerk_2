@@ -4,6 +4,7 @@
 #include "kraftwerk/Conversion/JIRToC.h"
 #include "kraftwerk/Dex/DexFile.h"
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/VarNames.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "kraftwerk/Target/Dalvik/DexImport.h"
@@ -206,6 +207,64 @@ static bool isJavaIdentifier(llvm::StringRef n) {
 }
 
 bool DexSession::rename(const std::string &sym, const std::string &name, std::string &error) {
+  // A local of a method's java view: "METHOD#name" (as shown), stored
+  // under the printer's name.
+  if (size_t hash = sym.find('#'); hash != std::string::npos) {
+    std::string method = sym.substr(0, hash), shown = sym.substr(hash + 1);
+    if (!knownSymbol(method) || method.find('(') == std::string::npos) {
+      error = "no method " + method;
+      return false;
+    }
+    if (!name.empty() && !isJavaIdentifier(name)) {
+      error = "not a Java identifier: " + name;
+      return false;
+    }
+    View raw = view(method, "java-raw", false);
+    if (!raw.error.empty()) {
+      error = raw.error;
+      return false;
+    }
+    std::string text = raw.text;
+    for (size_t p; (p = text.find("[]")) != std::string::npos;)
+      text.erase(p, 2); // "String[] a": the name after the brackets
+    std::vector<std::string> vars = service::pseudoVariables(text);
+    std::map<std::string, std::string> cur; // printer name -> user name
+    {
+      std::lock_guard<std::mutex> g(annMu);
+      for (auto &[k, n] : userNames)
+        if (llvm::StringRef(k).starts_with(method + "#"))
+          cur[k.substr(method.size() + 1)] = n;
+    }
+    std::string printer = shown;
+    for (auto &[p, n] : cur)
+      if (n == shown)
+        printer = p;
+    if (!llvm::is_contained(vars, printer)) {
+      error = shown + " is not a local variable or parameter of this method";
+      return false;
+    }
+    for (auto &[p, n] : cur)
+      if (!name.empty() && p != printer && n == name) {
+        error = name + " is already the name of " + p;
+        return false;
+      }
+    if (!name.empty() && name != printer && llvm::is_contained(vars, name) && !cur.count(name)) {
+      error = name + " is already a variable of this method";
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> g(annMu);
+      std::string key = method + "#" + printer;
+      if (name.empty() || name == printer) {
+        userNames.erase(key);
+        dbPut("dex_names", key, "");
+      } else {
+        userNames[key] = name;
+        dbPut("dex_names", key, name);
+      }
+    }
+    return true; // (the java view applies them as it is served)
+  }
   if (!knownSymbol(sym)) {
     error = "no class, method or field " + sym;
     return false;
@@ -285,7 +344,29 @@ unsigned DexSession::methodCount() const {
   return n;
 }
 
-DexSession::View DexSession::view(const std::string &sym, const std::string &kind, bool deobfuscate) {
+void DexSession::applyLocalNames(View &v, const std::string &sym, const std::string &kind) {
+  if (kind != "java" || !v.error.empty())
+    return;
+  std::map<std::string, std::string> names;
+  {
+    std::lock_guard<std::mutex> g(annMu);
+    for (auto &[k, n] : userNames)
+      if (llvm::StringRef(k).starts_with(sym + "#"))
+        names[k.substr(sym.size() + 1)] = n;
+  }
+  if (!names.empty())
+    v.text = service::applyVarNames(v.text, names);
+}
+
+DexSession::View DexSession::view(const std::string &sym, const std::string &kind0, bool deobfuscate) {
+  // "java-raw": the java view without the user's local names.
+  const bool raw = kind0 == "java-raw";
+  const std::string kind = raw ? "java" : kind0;
+  if (!raw && kind == "java") {
+    View v = view(sym, "java-raw", deobfuscate);
+    applyLocalNames(v, sym, kind);
+    return v;
+  }
   std::lock_guard<std::mutex> g(mu);
   std::string key = sym + "\n" + kind + (deobfuscate ? "\nD" : "");
   auto it = cache.find(key);
