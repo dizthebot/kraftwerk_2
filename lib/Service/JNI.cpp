@@ -1,5 +1,6 @@
 //===- JNI.cpp - JNI entry points of native libraries ---------------------===//
 
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/JNI.h"
 
 #include "kraftwerk/Dex/Apk.h"
@@ -355,7 +356,7 @@ std::string service::extractApkEntry(const std::string &apkPath,
     error = llvm::toString(bytes.takeError());
     return "";
   }
-  llvm::SmallString<256> path(apkPath + ".kraftwerk-libs");
+  llvm::SmallString<256> path(projectDataPath(apkPath, "libs"));
   llvm::sys::path::append(path, entry);
   llvm::sys::fs::create_directories(llvm::sys::path::parent_path(path));
   std::error_code ec;

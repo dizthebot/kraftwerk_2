@@ -46,6 +46,9 @@ if _sp.run([sys.executable, "-c", "import numpy"], capture_output=True).returnco
 # Chat templates are cross-checked against jinja2's parser.
 if _sp.run([sys.executable, "-c", "import jinja2"], capture_output=True).returncode == 0:
     config.available_features.add("jinja2")
+# Project databases next to the test files (%t.kraftwerk.db), never in the
+# user's per-user project directory.
+config.environment["KRAFTWERK_PROJECT_DIR"] = "beside"
 # Lean verification (--lean) runs Lean 4 when a toolchain works.
 import shutil as _sh
 _lean = _sh.which("lean")

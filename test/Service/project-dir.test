@@ -1,0 +1,28 @@
+# Where project databases go (Service/ProjectPaths.h): a per-user
+# directory as NAME-HASH.kraftwerk.db, not next to the opened file;
+# --project-dir over $KRAFTWERK_PROJECT_DIR; an existing FILE.kraftwerk.db
+# next to the file (earlier versions) is kept.
+# RUN: rm -rf %t && mkdir -p %t/bin %t/proj %t/flag
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t/bin/prog
+
+# The environment's directory; nothing next to the file.
+# RUN: env KRAFTWERK_PROJECT_DIR=%t/proj kraftwerk-server %t/bin/prog --tool=comment --tool-args='{"addr":"calls_five","text":"hello"}' > /dev/null
+# RUN: ls %t/proj | FileCheck %s --check-prefix=CENTRAL
+# RUN: ls %t/bin | FileCheck %s --check-prefix=CLEAN
+# CENTRAL: prog-{{[0-9a-f]+}}.kraftwerk.db
+# CLEAN-NOT: kraftwerk.db
+
+# The same project again: the comment is there.
+# RUN: env KRAFTWERK_PROJECT_DIR=%t/proj kraftwerk-server %t/bin/prog --tool=disassemble --tool-args='{"addr":"calls_five"}' | FileCheck %s --check-prefix=AGAIN
+# AGAIN: hello
+
+# --project-dir wins over the environment.
+# RUN: env KRAFTWERK_PROJECT_DIR=%t/proj kraftwerk-server %t/bin/prog --project-dir=%t/flag --tool=comment --tool-args='{"addr":"calls_five","text":"flag"}' > /dev/null
+# RUN: ls %t/flag | FileCheck %s --check-prefix=CENTRAL
+
+# "beside", and a database next to the file is kept in every mode.
+# RUN: kraftwerk-server %t/bin/prog --project-dir=beside --tool=comment --tool-args='{"addr":"calls_five","text":"old"}' > /dev/null
+# RUN: ls %t/bin | FileCheck %s --check-prefix=BESIDE
+# RUN: env KRAFTWERK_PROJECT_DIR=%t/proj kraftwerk-server %t/bin/prog --tool=disassemble --tool-args='{"addr":"calls_five"}' | FileCheck %s --check-prefix=KEPT
+# BESIDE: prog.kraftwerk.db
+# KEPT: old

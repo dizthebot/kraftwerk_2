@@ -383,8 +383,11 @@ serves the UI; nothing leaves your machine.
 - Lift options in the toolbar: ABI (including `ebpf`), resolve, MBA,
   devirtualize; relocatable eBPF ELF objects (`.o`) recover `.BTF` struct
   fields and kernel helper names automatically.
-- Background lifts (Jobs), a project database next to the binary
-  (`BINARY.kraftwerk.db`) with names, comments and stored lifts.
+- Background lifts (Jobs), a project database per binary with names,
+  comments and stored lifts (in `~/.local/share/kraftwerk/projects` on
+  Linux, `~/Library/Application Support/kraftwerk/projects` on macOS,
+  `%LOCALAPPDATA%\kraftwerk\projects` on Windows; `--project-dir=DIR` or
+  `beside` for `BINARY.kraftwerk.db` next to the binary).
 - Android APKs / DEX files and Java `.class` / `.jar` / `.war` archives with
   Java, smali / JVM bytecode, `jir`, JNI C and LLVM IR views and a
   deobfuscate switch.

@@ -1,5 +1,6 @@
 //===- DexSession.cpp - a loaded DEX/APK for Kraftwerk Studio -------------===//
 
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/DexSession.h"
 #include "kraftwerk/Conversion/JIRToC.h"
 #include "kraftwerk/Dex/DexFile.h"
@@ -110,7 +111,7 @@ DexSession::~DexSession() {
 //===----------------------------------------------------------------------===//
 
 void DexSession::openDatabase() {
-  dbPath = filePath + ".kraftwerk.db";
+  dbPath = service::projectDatabasePath(filePath);
   if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
     llvm::errs() << dbPath << ": " << sqlite3_errmsg(db) << "\n";
     sqlite3_close(db);

@@ -514,6 +514,21 @@ int main(int argc, char **argv) {
           "(x0 : (BitVec 8)) (t0 : (BitVec 8)) (h_t0 : t0 = (x0 * (3#8)))\n"
           "    : (t0 != (x0 + x0)) = false := by\n  bv_decide",
           1, 8);
+      // The ring route of MBA statements (linear lemmas, grind, then
+      // bv_decide): a false polynomial claim must still fail.
+      kraftwerk::lean::add(
+          "self-test", 0,
+          "(x & y) * (x | y) = x * y (false, ring route)",
+          "(x0 : (BitVec 8)) (x1 : (BitVec 8))\n"
+          "    : (((x0 &&& x1) * (x0 ||| x1)) != (x0 * x1)) = false := by\n"
+          "  first\n"
+          "    | have e_0 : (x0 ||| x1) = (((1#8) * x0) + ((1#8) * x1) + "
+          "((255#8) * (x0 &&& x1))) := by bv_decide\n"
+          "      have e_1 : (x0 &&& x1) = (((1#8) * (x0 &&& x1))) := by "
+          "bv_decide\n"
+          "      grind\n"
+          "    | bv_decide",
+          2, 8);
     }
     kraftwerk::lean::RunOptions lo;
     lo.lean = leanBin;
@@ -521,9 +536,10 @@ int main(int argc, char **argv) {
     lo.title = "Kraftwerk Lean self-test";
     kraftwerk::lean::RunResult lr = kraftwerk::lean::run(r, lo);
     kraftwerk::lean::printReport(r, lr, outs(), /*listProven=*/true);
-    bool good = lr.ran && r.theorems.size() == 2 &&
+    bool good = lr.ran && r.theorems.size() == 3 &&
                 r.theorems[0].status == kraftwerk::lean::Status::Proven &&
-                r.theorems[1].status == kraftwerk::lean::Status::Failed;
+                r.theorems[1].status == kraftwerk::lean::Status::Failed &&
+                r.theorems[2].status == kraftwerk::lean::Status::Failed;
     outs() << "lean self-test: " << (good ? "ok" : "FAILED") << "\n";
     if (leanDir.empty() && !lr.workDir.empty())
       llvm::sys::fs::remove_directories(lr.workDir);

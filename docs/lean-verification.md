@@ -1,12 +1,13 @@
 # Lean verification of deobfuscation steps
 
 Status: built and checked against Lean 4.36.0 (2026-12-08). Over the x86
-test inputs (`test/Inputs/*.c`, every function, `--resolve --mba`): 61 of
-63 theorems proven, none failed; the two others are the 64-bit product
-identity (x&y)*(x|y)+(x&~y)*(~x&y) = x*y (mba.c, wide-mba.c), which
-bv_decide does not finish in 300 s. `kraftwerk-lift --lean-selftest`
-checks a setup (one true theorem proven, one false one failed with
-Lean's counterexample).
+test inputs (`test/Inputs/*.c`, every function, `--resolve --mba`): all
+theorems proven, none failed or timed out, including the 64-bit product
+identity (x&y)*(x|y)+(x&~y)*(~x&y) = x*y (mba.c, wide-mba.c) through the
+ring route below (bv_decide alone does not finish it in 300 s), in under
+a second each. `kraftwerk-lift --lean-selftest` checks a setup (one true
+theorem proven, two false ones failed with Lean's counterexample, one of
+them through the ring route).
 
 ## What it checks
 
@@ -53,10 +54,25 @@ that was proven).
 - MBA rewrites are stated over the values SiMBA used as variables
   (`recordEquivalence(..., conv.leaves)`): the identity SiMBA decided,
   which implies the expanded one and is far easier for SAT.
+- **Ring route** for statements mixing bitwise and arithmetic operations
+  (MBA): each maximal bitwise subterm t over its inputs i_1..i_k (k <= 5,
+  constants only 0 / all-ones) equals sum_S c_S * AND(i in S), the linear
+  MBA basis, with c_S from t's truth table by Moebius inversion. Each
+  such lemma is a `have ... := by bv_decide` (small, fast); with them
+  `grind`'s commutative ring solver closes the goal. The proof is
+  `first | (lemmas; grind) | bv_decide`, so a statement the route does
+  not close (or a false one, which needs a counterexample) still goes to
+  bv_decide. The lemma t = 1 * t for a t that is already an AND is kept:
+  without it grind does not close the product identity (Lean 4.36).
+  Not used when subterms were hoisted (large statements).
+- The runner removes a file's old `.out` before running Lean and reports
+  a Lean that could not be started as an error (it once read an earlier
+  run's output as this run's).
 - `lean` is found as: `--lean-bin`, `$KRAFTWERK_LEAN`, `lean` on PATH,
   `~/.elan/bin/lean`. Files: `import Std.Tactic.BVDecide`,
   `set_option maxHeartbeats 0`; each proof is `bv_decide (timeout := N)`
-  (Lean 4.36 has no `sat.timeout` option any more), N = 120 s by default
+  (also inside the ring route's lemmas; Lean 4.36 has no `sat.timeout`
+  option any more), N = 120 s by default
   (`--lean-sat-timeout`, lift option `leanSatTimeout`).
 
 ## Interfaces
@@ -74,9 +90,12 @@ that was proven).
 
 ## Limits
 
-- SAT cannot do multiplier equivalence: identities with products of two
-  wide inputs time out (reported as timeout, not as failure). Linear MBA
-  over 4-5 32-bit inputs takes about a minute.
+- SAT cannot do multiplier equivalence: product identities are proven
+  only when the ring route applies (bitwise subterms with at most 5
+  inputs and no constants other than 0 / all-ones, no hoisting); otherwise
+  they time out (reported as timeout, not as failure). Linear MBA over
+  4-5 32-bit inputs took bv_decide about a minute; the ring route proves
+  it in under a second.
 
 - Only what Z3 or SiMBA decided is stated; jump-table bounds read from
   memory, loop evaluation and VM devirtualization traces are not (they are

@@ -1,5 +1,6 @@
 //===- ModelSession.cpp - An open ML model file in Studio -----------------===//
 
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/ModelSession.h"
 
 #include "llvm/ADT/StringExtras.h"
@@ -645,7 +646,7 @@ json::Value ModelSession::hex(uint64_t offset, uint64_t len) const {
 }
 
 void ModelSession::openDatabase() {
-  std::string dbPath = filePath + ".kraftwerk.db";
+  std::string dbPath = projectDatabasePath(filePath);
   if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
     if (db)
       sqlite3_close(db);

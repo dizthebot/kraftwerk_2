@@ -228,7 +228,7 @@ The Patch pane (`lib/Service/Patcher.cpp`, `/api/patch`) replaces chosen functio
 
 ## Project database
 
-`BINARY.kraftwerk.db` (SQLite, WAL) next to the binary holds names, comments, summaries (per convention and image state: as loaded or after the loader emulation), agent conversations and UI state; it is written as things change and loaded on open. Summaries are dropped when the binary's size or mtime changes. An old `BINARY.kraftwerk.json` is imported on first open.
+The project database (SQLite, WAL; in the per-user project directory as `BINARY-HASH.kraftwerk.db`, `Service/ProjectPaths.h`: `~/.local/share/kraftwerk/projects` on Linux, `--project-dir=DIR|beside`, `$KRAFTWERK_PROJECT_DIR`; an existing `BINARY.kraftwerk.db` next to the binary keeps being used) holds names, comments, summaries (per convention and image state: as loaded or after the loader emulation), agent conversations and UI state; it is written as things change and loaded on open. Summaries are dropped when the binary's size or mtime changes. An old `BINARY.kraftwerk.json` is imported on first open.
 
 ## Agent
 

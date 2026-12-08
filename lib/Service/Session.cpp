@@ -1,5 +1,6 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Support/MiniDump.h"
 #include "kraftwerk/Support/Copyright.h"
@@ -675,7 +676,7 @@ bool Session::dbExec(const char *sql) const {
 }
 
 void Session::openDatabase() {
-  dbPath = filePath + ".kraftwerk.db";
+  dbPath = projectDatabasePath(filePath);
   bool fresh = !llvm::sys::fs::exists(dbPath);
   if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
     llvm::errs() << dbPath << ": " << sqlite3_errmsg(db) << "\n";

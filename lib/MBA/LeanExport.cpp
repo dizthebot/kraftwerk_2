@@ -11,10 +11,14 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Location.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <algorithm>
 #include <functional>
+#include <map>
 
 using namespace llvm;
 
@@ -224,6 +228,205 @@ struct Translator {
   }
 };
 
+std::string decU(const APInt &v) {
+  SmallString<64> s;
+  v.toStringUnsigned(s, 10);
+  return std::string(s);
+}
+
+bool isBitwise(Z3_decl_kind k) {
+  return k == Z3_OP_BAND || k == Z3_OP_BOR || k == Z3_OP_BXOR ||
+         k == Z3_OP_BNOT || k == Z3_OP_BNAND || k == Z3_OP_BNOR ||
+         k == Z3_OP_BXNOR;
+}
+
+bool isZeroOrOnes(const z3::expr &e) {
+  if (!e.is_numeral())
+    return false;
+  unsigned w = e.get_sort().bv_size();
+  std::string d = e.get_decimal_string(0);
+  if (d == "0")
+    return true;
+  return d == decU(APInt::getAllOnes(w));
+}
+
+/// A product of two non-constant terms somewhere in `e`.
+bool hasNonlinearProduct(const z3::expr &e, DenseMap<unsigned, bool> &memo) {
+  if (auto it = memo.find(e.id()); it != memo.end())
+    return it->second;
+  bool r = false;
+  if (e.is_app()) {
+    if (e.decl().decl_kind() == Z3_OP_BMUL) {
+      unsigned nonConst = 0;
+      for (unsigned i = 0; i < e.num_args(); ++i)
+        nonConst += !e.arg(i).is_numeral();
+      r = nonConst >= 2;
+    }
+    for (unsigned i = 0; i < e.num_args() && !r; ++i)
+      r = hasNonlinearProduct(e.arg(i), memo);
+  }
+  memo[e.id()] = r;
+  return r;
+}
+
+/// For MBA statements (polynomial ones SAT cannot decide at all: multiplier
+/// equivalence; linear ones over 4-5 wide inputs take it minutes):
+/// each maximal bitwise subterm t over inputs i_1..i_k (its non-bitwise
+/// operands) equals sum_S c_S * AND(i in S) (the linear MBA basis, c_S by
+/// Moebius inversion of t's truth table at 0 / all-ones), a linear lemma
+/// bv_decide proves quickly; with those, `grind`'s commutative ring solver
+/// decides the polynomial identity. The lemmas as `have` lines; empty if
+/// the statement has no such product or a subterm does not fit.
+std::vector<std::string> ringLemmas(Translator &t,
+                                    const std::vector<z3::expr> &assertions) {
+  // Mixed bitwise-arithmetic statements: products (which SAT cannot do)
+  // and sums of bitwise terms (linear MBA, slow for SAT from 4-5 inputs).
+  DenseMap<unsigned, bool> memo, arithMemo;
+  std::function<bool(const z3::expr &)> hasArith = [&](const z3::expr &e) {
+    if (auto it = arithMemo.find(e.id()); it != arithMemo.end())
+      return it->second;
+    bool r = false;
+    if (e.is_app()) {
+      Z3_decl_kind k = e.decl().decl_kind();
+      r = k == Z3_OP_BADD || k == Z3_OP_BSUB || k == Z3_OP_BNEG ||
+          k == Z3_OP_BMUL;
+      for (unsigned i = 0; i < e.num_args() && !r; ++i)
+        r = hasArith(e.arg(i));
+    }
+    arithMemo[e.id()] = r;
+    return r;
+  };
+  bool mixed = false;
+  for (const z3::expr &a : assertions)
+    mixed |= hasNonlinearProduct(a, memo) || hasArith(a);
+  if (!mixed || t.hoist)
+    return {};
+  // Maximal bitwise subterms.
+  std::vector<z3::expr> roots;
+  DenseMap<unsigned, bool> seen;
+  std::function<void(const z3::expr &, bool)> walk = [&](const z3::expr &e,
+                                                         bool parentBitwise) {
+    bool bw = e.is_app() && e.get_sort().is_bv() &&
+              isBitwise(e.decl().decl_kind());
+    if (bw && !parentBitwise && !seen[e.id()]) {
+      seen[e.id()] = true;
+      roots.push_back(e);
+    }
+    if (!e.is_app())
+      return;
+    for (unsigned i = 0; i < e.num_args(); ++i)
+      walk(e.arg(i), bw);
+  };
+  for (const z3::expr &a : assertions)
+    walk(a, false);
+  std::vector<std::string> lemmas;
+  for (const z3::expr &r : roots) {
+    // Inputs: the non-bitwise operands below r (numerals 0 / all-ones are
+    // part of the function; other numerals do not fit).
+    std::vector<z3::expr> inputs;
+    DenseMap<unsigned, bool> in;
+    bool ok = true;
+    std::function<void(const z3::expr &)> collect = [&](const z3::expr &e) {
+      if (!ok)
+        return;
+      if (e.is_app() && isBitwise(e.decl().decl_kind())) {
+        for (unsigned i = 0; i < e.num_args(); ++i)
+          collect(e.arg(i));
+        return;
+      }
+      if (e.is_numeral()) {
+        ok = isZeroOrOnes(e);
+        return;
+      }
+      if (!in[e.id()]) {
+        in[e.id()] = true;
+        inputs.push_back(e);
+      }
+    };
+    collect(r);
+    if (!ok || inputs.empty() || inputs.size() > 5)
+      return {};
+    // Canonical order (by text): AND terms read the same in every lemma.
+    std::vector<std::pair<std::string, z3::expr>> named;
+    for (const z3::expr &i : inputs) {
+      auto txt = t.text(i);
+      if (!txt)
+        return {};
+      named.push_back({*txt, i});
+    }
+    std::sort(named.begin(), named.end(),
+              [](auto &a, auto &b) { return a.first < b.first; });
+    unsigned k = named.size(), w = r.get_sort().bv_size();
+    z3::context &z = r.ctx();
+    z3::expr zero = z.bv_val(0, w);
+    z3::expr ones = (~zero).simplify();
+    // Truth table: f[T] for inputs in T set to all-ones.
+    std::vector<int64_t> f(1u << k);
+    for (unsigned T = 0; T < (1u << k); ++T) {
+      z3::expr_vector src(z), dst(z);
+      for (unsigned j = 0; j < k; ++j) {
+        src.push_back(named[j].second);
+        unsigned wj = named[j].second.get_sort().bv_size();
+        z3::expr zj = z.bv_val(0, wj);
+        dst.push_back((T >> j) & 1 ? (~zj).simplify() : zj);
+      }
+      z3::expr v = z3::expr(r).substitute(src, dst).simplify();
+      if (!v.is_numeral())
+        return {};
+      std::string d = v.get_decimal_string(0);
+      if (d == "0")
+        f[T] = 0;
+      else if (d == decU(APInt::getAllOnes(w)))
+        f[T] = 1;
+      else
+        return {};
+    }
+    // c_S = sum over T subset of S of (-1)^{|S|-|T|} f[T].
+    std::string sum;
+    auto num = [&](int64_t c) {
+      APInt v(w, uint64_t(c), /*isSigned=*/true);
+      return "(" + decU(v) + "#" + std::to_string(w) + ")";
+    };
+    for (unsigned S = 0; S < (1u << k); ++S) {
+      int64_t c = 0;
+      for (unsigned T = S;; T = (T - 1) & S) {
+        int sign = (__builtin_popcount(S) - __builtin_popcount(T)) & 1 ? -1 : 1;
+        c += sign * f[T];
+        if (T == 0)
+          break;
+      }
+      if (c == 0)
+        continue;
+      std::string term;
+      if (S == 0) {
+        term = num(-c); // c * all-ones
+      } else {
+        std::string atom;
+        unsigned n = 0;
+        for (unsigned j = 0; j < k; ++j)
+          if ((S >> j) & 1) {
+            atom += (n++ ? " &&& " : "") + named[j].first;
+          }
+        if (n > 1)
+          atom = "(" + atom + ")";
+        term = "(" + num(c) + " * " + atom + ")";
+      }
+      sum += (sum.empty() ? "" : " + ") + term;
+    }
+    if (sum.empty())
+      sum = num(0);
+    auto lhs = t.text(r);
+    if (!lhs)
+      return {};
+    // Kept even when t is itself an AND of its inputs (t = 1 * t): without
+    // it grind's ring solver does not close the 64-bit product identity
+    // (checked with Lean 4.36).
+    lemmas.push_back("have e_" + std::to_string(lemmas.size()) + " : " + *lhs +
+                     " = (" + sum + ") := by bv_decide");
+  }
+  return lemmas;
+}
+
 } // namespace
 
 std::optional<std::string> unsatBody(const std::vector<z3::expr> &assertions,
@@ -256,12 +459,23 @@ std::optional<std::string> unsatBody(const std::vector<z3::expr> &assertions,
   std::string goal = parts[0];
   for (size_t i = 1; i < parts.size(); ++i)
     goal += " &&\n      " + parts[i];
+  std::vector<std::string> lemmas = ringLemmas(t, assertions);
   std::string body;
   for (const std::string &b : t.binders)
     body += b + "\n    ";
   if (t.binders.empty())
     body += "\n    ";
-  body += ": (" + goal + ") = false := by\n  bv_decide";
+  body += ": (" + goal + ") = false := by\n";
+  if (lemmas.empty()) {
+    body += "  bv_decide";
+  } else {
+    // The ring route first; bv_decide if it does not close the goal (and
+    // to find a counterexample when the statement is false).
+    body += "  first\n";
+    for (size_t i = 0; i < lemmas.size(); ++i)
+      body += std::string(i ? "      " : "    | ") + lemmas[i] + "\n";
+    body += "      grind\n    | bv_decide";
+  }
   inputs = t.inputs;
   inputBits = t.inputBits;
   return body;

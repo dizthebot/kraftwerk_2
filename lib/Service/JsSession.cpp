@@ -1,5 +1,6 @@
 //===- JsSession.cpp - An open JavaScript file in Studio ------------------===//
 
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/JsSession.h"
 #include "kraftwerk/JS/Interpreter.h"
 #include "kraftwerk/JS/Parser.h"
@@ -108,7 +109,7 @@ void JsSession::applyDatabaseTo(ViewState &vs) {
 }
 
 void JsSession::openDatabase() {
-  dbPath = filePath + ".kraftwerk.db";
+  dbPath = projectDatabasePath(filePath);
   if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
     errs() << dbPath << ": " << sqlite3_errmsg(db) << "\n";
     sqlite3_close(db);

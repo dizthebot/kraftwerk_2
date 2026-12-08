@@ -423,8 +423,8 @@ models, HDF5 (`.h5` Keras files), TensorFlow SavedModel graphs.
   first), one pickle (disassembly with the file offset per line,
   pseudo-Python, calls, callees, findings), GGUF metadata/tensors/
   structure/tokenizer, a chat template (text, lint, syntax tree), hex.
-  `extra` in the SQLite sidecar like the other sessions (opening a file
-  in Studio creates `FILE.kraftwerk.db` next to it).
+  `extra` in the project database like the other sessions (in the
+  per-user project directory, `Service/ProjectPaths.h`).
 - **Server**: `state.model` first in `currentSessionJson`/`openSession`
   (kind `"model"`), routes `/api/model/overview`, `/api/model/pickle?unit=`,
   `/api/model/gguf/{metadata,tensors,structure,tokenizer}`,
@@ -531,6 +531,6 @@ generated inputs only.
 - Tests: `torchscript-safetensors.test`, `onnx.test`, `keras.test`,
   `pycode-crosscheck.test`, STATS in `gguf.test`; inputs from
   `test/Inputs/ml/make-ts-st.py`, `make-onnx.py`, `make-keras.py`.
-- Open: the server writes its `FILE.kraftwerk.db` sidecar next to the
-  opened file, also for model files in user directories; real ONNX and
-  Keras files untried; HDF5 weights not parsed.
+- Open: real ONNX and Keras files untried; HDF5 weights not parsed.
+  (Done 2026-12-08: project databases no longer go next to the opened
+  file, see `Service/ProjectPaths.h`.)

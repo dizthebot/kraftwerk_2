@@ -25,6 +25,7 @@
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Patcher.h"
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Service/CVE.h"
 #include "kraftwerk/Service/Tools.h"
@@ -80,6 +81,13 @@ static llvm::cl::opt<std::string> host(
     "host", llvm::cl::init("127.0.0.1"),
     llvm::cl::desc("address to listen on (keep it local: the API reads and "
                    "writes files)"));
+static llvm::cl::opt<std::string> projectDirOpt(
+    "project-dir",
+    llvm::cl::desc("where project databases go (default: a per-user "
+                   "directory, ~/.local/share/kraftwerk/projects on Linux; "
+                   "\"beside\": FILE.kraftwerk.db next to each file; also "
+                   "$KRAFTWERK_PROJECT_DIR)"),
+    llvm::cl::init(""));
 static llvm::cl::opt<std::string> leanBinOpt(
     "lean-bin",
     llvm::cl::desc("Lean 4 executable for lifts with Lean verification "
@@ -5375,6 +5383,8 @@ int main(int argc, char **argv) {
     oneToolArgs = (*buf)->getBuffer().str();
   }
   initializeLiftPipeline();
+  if (!projectDirOpt.empty())
+    service::setProjectDir(projectDirOpt);
   service::Session::setOpenAsSnapshot(snapshotOpt);
   {
     Session::DebugOptions d;

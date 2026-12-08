@@ -68,6 +68,7 @@ add_mlir_library(KraftwerkService
   DebugInfo/Cab.cpp
   TypeLibrary.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
+  ProjectPaths.cpp
   Session.cpp
   LoopEvaluation.cpp
   CVE.cpp

@@ -9,10 +9,23 @@
 # CHECK: lean: 2 theorems
 # CHECK: lean: 2 proven, 0 failed, 0 timed out, 0 errors
 
-# The setup check: a true theorem proven, a false one failed (with Lean's
-# counterexample).
+# A 64-bit polynomial MBA (x&y)*(x|y)+(x&~y)*(~x&y) = x*y, which SAT alone
+# does not decide: proven by the ring route (linear lemmas, grind).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/wide-mba.c -o %t.wide
+# RUN: rm -rf %t.d3
+# RUN: kraftwerk-lift %t.wide --func=mba_mul --resolve --mba --abi=sysv --emit=mach --lean --lean-dir=%t.d3 2>&1 >/dev/null | FileCheck %s --check-prefix=RING
+# RUN: FileCheck %s --check-prefix=RINGTEXT < %t.d3/obligations_1.lean
+# RING: lean: 1 proven, 0 failed, 0 timed out, 0 errors
+# RINGTEXT: x0 * x1
+# RINGTEXT: first
+# RINGTEXT: grind
+# RINGTEXT-NEXT: | bv_decide (timeout := 120)
+
+# The setup check: a true theorem proven, false ones failed (with Lean's
+# counterexample), also through the ring route.
 # RUN: kraftwerk-lift --lean-selftest --lean-dir=%t.self | FileCheck %s --check-prefix=SELF
 # SELF: proven kw_1 self-test
 # SELF: failed kw_2 self-test
 # SELF: The prover found a counterexample
+# SELF: failed kw_3 self-test
 # SELF: lean self-test: ok

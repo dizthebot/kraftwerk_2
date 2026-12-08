@@ -1,5 +1,6 @@
 //===- WasmSession.cpp - An open WebAssembly module in Studio -------------===//
 
+#include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/WasmSession.h"
 #include "kraftwerk/Conversion/WasmToLLVM.h"
 #include "kraftwerk/Service/PseudoC.h"
@@ -53,7 +54,7 @@ std::string WasmSession::name() const {
 }
 
 void WasmSession::openDatabase() {
-  std::string dbPath = filePath + ".kraftwerk.db";
+  std::string dbPath = projectDatabasePath(filePath);
   if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
     if (db) sqlite3_close(db);
     db = nullptr;

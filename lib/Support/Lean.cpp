@@ -140,9 +140,16 @@ std::string fileText(std::vector<Theorem *> theorems, StringRef title,
     t->firstLine = line;
     // The SAT solver's time limit goes with each proof (bv_decide's
     // config; there is no global option for it any more).
-    std::string text = t->text;
-    if (StringRef(text).ends_with("bv_decide"))
-      text += formatv(" (timeout := {0})", satTimeoutSec).str();
+    std::string text;
+    std::string limit = formatv(" (timeout := {0})", satTimeoutSec).str();
+    StringRef rest = t->text;
+    for (size_t p; (p = rest.find("bv_decide")) != StringRef::npos;) {
+      text += rest.substr(0, p + 9).str();
+      rest = rest.substr(p + 9);
+      if (!rest.starts_with(" ("))
+        text += limit;
+    }
+    text += rest.str();
     emit(text);
     t->lastLine = line - 1;
     emit("");
@@ -329,8 +336,18 @@ RunResult run(Recording &r, const RunOptions &o) {
       bool failed = false;
       unsigned limit = std::max<unsigned>(
           o.timeoutSec, unsigned(groups[g].size()) * o.satTimeoutSec + 120);
+      // A stale .out of an earlier run must never be read as this one's.
+      sys::fs::remove(out);
       int rc = sys::ExecuteAndWait(res.lean, {res.lean, file}, std::nullopt,
                                    redirects, limit, 0, &err, &failed);
+      if (failed) {
+        std::lock_guard<std::mutex> g2(mu);
+        for (Theorem *t : groups[g]) {
+          t->status = Status::Error;
+          t->message = "cannot run " + res.lean + (err.empty() ? "" : ": " + err);
+        }
+        continue;
+      }
       std::string text;
       if (auto b = MemoryBuffer::getFile(out))
         text = (*b)->getBuffer().str();
