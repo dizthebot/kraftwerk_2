@@ -76,6 +76,9 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/IR/CFG.h"
 
 #include <chrono>
 #include <functional>
@@ -3294,6 +3297,76 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
   };
   llvm::FunctionType *plain =
       llvm::FunctionType::get(llvm::Type::getVoidTy(m.getContext()), false);
+  // A block that ends the function (ret / unreachable) and calls through a
+  // phi of its own with constant code addresses among the incoming values:
+  // one copy per predecessor (what the pseudo C prints anyway), so each
+  // copy's call has a constant target and becomes a direct call below.
+  auto calleeInt = [](llvm::CallBase *c) -> llvm::Value * {
+    llvm::Value *t = c->getCalledOperand();
+    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(t);
+        ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+      return ce->getOperand(0);
+    if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(t))
+      return ip->getOperand(0);
+    return t;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (llvm::BasicBlock &bb : f) {
+      llvm::Instruction *term = bb.getTerminator();
+      if (!term || term->getNumSuccessors() != 0 || bb.size() > 48 ||
+          &bb == &f.getEntryBlock())
+        continue;
+      llvm::PHINode *target = nullptr;
+      for (llvm::Instruction &inst : bb)
+        if (auto *c = llvm::dyn_cast<llvm::CallBase>(&inst))
+          if (auto *phi = llvm::dyn_cast<llvm::PHINode>(calleeInt(c));
+              phi && phi->getParent() == &bb)
+            target = phi;
+      if (!target)
+        continue;
+      bool anyCode = false;
+      for (llvm::Value *v : target->incoming_values())
+        anyCode |= codeConst(v) != nullptr;
+      llvm::SmallSetVector<llvm::BasicBlock *, 8> preds(llvm::pred_begin(&bb),
+                                                        llvm::pred_end(&bb));
+      if (!anyCode || preds.size() < 2 || preds.size() > 8)
+        continue;
+      for (llvm::BasicBlock *pred : preds) {
+        llvm::ValueToValueMapTy vm;
+        llvm::BasicBlock *copy = llvm::BasicBlock::Create(
+            m.getContext(), bb.getName(), &f, &bb);
+        for (llvm::Instruction &inst : bb) {
+          if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+            llvm::Value *in = phi->getIncomingValueForBlock(pred);
+            vm[phi] = in;
+            // An optimizer temporary (".mux.i") takes the phi's name, or
+            // "target".
+            if (auto *ii = llvm::dyn_cast<llvm::Instruction>(in);
+                ii && (!ii->hasName() || ii->getName().starts_with(".")))
+              ii->setName(phi->hasName() && !phi->getName().starts_with(".")
+                              ? phi->getName()
+                              : "target");
+            continue;
+          }
+          llvm::Instruction *c = inst.clone();
+          if (inst.hasName())
+            c->setName(inst.getName());
+          c->insertInto(copy, copy->end());
+          vm[&inst] = c;
+        }
+        for (llvm::Instruction &c : *copy)
+          llvm::RemapInstruction(&c, vm,
+                                 llvm::RF_NoModuleLevelChanges |
+                                     llvm::RF_IgnoreMissingLocals);
+        pred->getTerminator()->replaceSuccessorWith(&bb, copy);
+      }
+      bb.dropAllReferences();
+      bb.eraseFromParent();
+      changed = true;
+      break;
+    }
+  }
   unsigned named = 0;
   for (llvm::BasicBlock &bb : f)
     for (llvm::Instruction &inst : bb) {
@@ -3306,9 +3379,19 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
         t = ce->getOperand(0);
       else if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(t))
         t = ip->getOperand(0);
-      // call C: a direct call.
+      // call C: a direct call (the inttoptr left behind goes).
       if (llvm::ConstantInt *k = codeConst(t)) {
-        c->setCalledOperand(functionAt(k->getZExtValue(), c->getFunctionType()));
+        llvm::Value *old = c->getCalledOperand();
+        llvm::Function *fn = functionAt(k->getZExtValue(), c->getFunctionType());
+        c->setCalledOperand(fn);
+        // The target register passed on as well: the function's address.
+        for (llvm::Use &arg : c->args())
+          if (auto *ak = llvm::dyn_cast<llvm::ConstantInt>(arg.get());
+              ak && ak->getBitWidth() <= 64 &&
+              ak->getZExtValue() == k->getZExtValue())
+            arg.set(llvm::ConstantExpr::getPtrToInt(fn, ak->getType()));
+        if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(old); ip && ip->use_empty())
+          ip->eraseFromParent();
         ++named;
         continue;
       }
