@@ -722,6 +722,10 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Release 0.3.0 (2026-12-08)
+
+- `v0.3.0` tagged after a green manual release run on main. New in the packages: `kraftwerk-model` (install rule, `scripts/build.sh`/`build.ps1` targets, README-release). Release notes rewritten in `packaging/release-notes.md` (ML model files, debug info, types and pseudo C, minidumps, Lift all).
+
 ## Release 0.2.0 (2026-12-07)
 
 - `v0.2.0` tagged; `packaging/release-notes.md` carries a "What's new" section per release (rewrite it before the next tag).

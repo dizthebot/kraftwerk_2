@@ -1,6 +1,7 @@
 Kraftwerk(TM) (c) 2026 Peter Garba
 MLIR-based lifter and deobfuscator for x86-64, i386, AArch64, ARMv7, eBPF,
-Android DEX, Java class files, JavaScript and WebAssembly, with deobfuscation (jump-table resolution, MBA
+Android DEX, Java class files, JavaScript and WebAssembly, and a checker for
+ML model files, with deobfuscation (jump-table resolution, MBA
 simplification with SiMBA++, VM devirtualization) and Kraftwerk Studio, a local
 web UI.
 
@@ -12,6 +13,8 @@ Contents
   bin/kraftwerk-java     Java .class/.jar lifter and deobfuscator (--help)
   bin/kraftwerk-js       JavaScript / HTML lifter and deobfuscator (--help)
   bin/kraftwerk-wasm     WebAssembly lifter and deobfuscator (--help)
+  bin/kraftwerk-model    ML model file checker: pickle/PyTorch, GGUF,
+                         safetensors, ONNX, Keras (--help)
 
 Quick start
   kraftwerk-server path/to/binary
@@ -20,6 +23,7 @@ Quick start
   kraftwerk-java --emit=java --deobfuscate app.jar
   kraftwerk-js --deobfuscate obfuscated.js
   kraftwerk-wasm --deobfuscate --emit=c module.wasm
+  kraftwerk-model model.pth --fail-on=dangerous
 
 Studio's agent pane talks to a local OpenAI-compatible LLM endpoint
 (default http://127.0.0.1:8080/v1, e.g. llama-server); everything else runs
