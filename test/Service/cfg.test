@@ -25,3 +25,12 @@
 # OPAQUE-NEXT: "kind": "false"
 # OPAQUE: "term": "invalid",
 # OPAQUE-NEXT: "unreached": true
+
+# A ret resolution found to be a jump (`push X; ret`) is an edge too, so the
+# blocks behind it are reached.
+# RUN: clang -c %S/../Inputs/ret-jump.s -o %t.rj.o
+# RUN: ld.lld -static -e 0 %t.rj.o -o %t.rj
+# RUN: rm -f %t.rj.kraftwerk.db
+# RUN: kraftwerk-server %t.rj --cfg=retchain --cfg-resolve | %python -m json.tool --sort-keys | FileCheck %s --check-prefix=RET
+# RET-COUNT-2: "kind": "computed"
+# RET-NOT: "unreached"

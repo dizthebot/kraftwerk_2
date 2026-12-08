@@ -75,6 +75,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/ADT/SetVector.h"
@@ -3381,6 +3382,55 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
       bb.eraseFromParent();
       changed = true;
       break;
+    }
+  }
+  // A call through a target chosen between two code addresses
+  // (`select c, A, B`): `if (c) A(...) else B(...)`, each a direct call
+  // below; other uses of the choice inside the call (the target register
+  // passed on) become that branch's constant.
+  {
+    llvm::SmallVector<llvm::CallInst *, 4> choices;
+    for (llvm::BasicBlock &bb : f)
+      for (llvm::Instruction &inst : bb)
+        if (auto *c = llvm::dyn_cast<llvm::CallInst>(&inst))
+          if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(calleeInt(c));
+              sel && codeConst(sel->getTrueValue()) &&
+              codeConst(sel->getFalseValue()) &&
+              !llvm::isa<llvm::Function>(
+                  c->getCalledOperand()->stripPointerCasts()))
+            choices.push_back(c);
+    for (llvm::CallInst *c : choices) {
+      auto *sel = llvm::cast<llvm::SelectInst>(calleeInt(c));
+      llvm::Instruction *thenT = nullptr, *elseT = nullptr;
+      llvm::SplitBlockAndInsertIfThenElse(sel->getCondition(), c->getIterator(),
+                                          &thenT, &elseT);
+      llvm::BasicBlock *join = c->getParent();
+      auto branchCall = [&](llvm::Instruction *at, llvm::Value *target) {
+        auto *k = llvm::cast<llvm::Instruction>(c->clone());
+        k->insertBefore(at->getIterator());
+        llvm::IRBuilder<> kb(k);
+        k->setOperand(k->getNumOperands() - 1, // the callee
+                      kb.CreateIntToPtr(target, c->getCalledOperand()->getType()));
+        for (llvm::Use &u : llvm::cast<llvm::CallBase>(k)->args())
+          if (u.get() == sel)
+            u.set(target);
+        return k;
+      };
+      llvm::Instruction *a = branchCall(thenT, sel->getTrueValue());
+      llvm::Instruction *b = branchCall(elseT, sel->getFalseValue());
+      if (!c->getType()->isVoidTy()) {
+        auto *phi = llvm::PHINode::Create(c->getType(), 2, c->getName(),
+                                          join->begin());
+        phi->addIncoming(a, a->getParent());
+        phi->addIncoming(b, b->getParent());
+        c->replaceAllUsesWith(phi);
+      }
+      llvm::Value *old = c->getCalledOperand();
+      c->eraseFromParent();
+      if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(old); ip && ip->use_empty())
+        ip->eraseFromParent();
+      if (sel->use_empty())
+        sel->eraseFromParent();
     }
   }
   unsigned named = 0;

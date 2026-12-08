@@ -1,6 +1,9 @@
 //===- ImageMemory.cpp - What a load reads from the binary ----------------===//
 
 #include "kraftwerk/Target/X86/ImageMemory.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
+#include <cstdlib>
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Target/Common/ArchState.h"
@@ -123,5 +126,18 @@ llvm::ArrayRef<uint8_t> x86::imageBytes(const BinaryImage &image,
   if (!bytes.empty() || !writes || !image.isSnapshot() ||
       writes->mayWrite(addr, addr + size, image.isExecutable(addr)))
     return bytes;
-  return image.mappedBytes(addr, size);
+  llvm::ArrayRef<uint8_t> out = image.mappedBytes(addr, size);
+  // KRAFTWERK_DEBUG_SNAPSHOT=1: every read of writable memory a snapshot
+  // lift relies on (address, size, value).
+  static const bool debug = getenv("KRAFTWERK_DEBUG_SNAPSHOT") != nullptr;
+  if (debug && !out.empty()) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < size && i < 8; ++i)
+      v |= uint64_t(out[i]) << (8 * i);
+    llvm::errs() << "snapshot read " << llvm::format_hex(addr, 12) << " size "
+                 << size << " = " << llvm::format_hex(v, 18)
+                 << (writes && writes->unknown ? " (unknown writes ignored)" : "")
+                 << "\n";
+  }
+  return out;
 }

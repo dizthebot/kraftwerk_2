@@ -1137,11 +1137,11 @@ std::vector<Tool> makeTools() {
 
   t.push_back({"read_bytes", "Hex dump of memory in the image.",
                schema({{"addr", prop("string", kAddrDesc)},
-                       {"len", prop("integer", "default 128, at most 1024")}},
+                       {"len", prop("integer", "default 128, at most 1024 (alias: size)")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
-                 size_t len = size_t(std::clamp<int64_t>(argInt(a, "len", 128), 1, 1024));
+                 size_t len = size_t(std::clamp<int64_t>(argInt(a, "len", argInt(a, "size", 128)), 1, 1024));
                  auto bytes = ctx.session.image()->bytesAt(addr);
                  if (bytes.empty())
                    throw ToolError{"unmapped address " + hex(addr)};

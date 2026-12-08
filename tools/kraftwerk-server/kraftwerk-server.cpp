@@ -3056,7 +3056,15 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
         }
         break;
       }
-      case Insn::Kind::Ret:
+      case Insn::Kind::Ret: {
+        // A ret resolution found to be a jump (protected code returns to
+        // a pushed address).
+        auto it2 = indirect.find(last->addr);
+        if (it2 != indirect.end())
+          for (uint64_t t : it2->second)
+            edge(t, it2->second.size() > 1 ? "table" : "computed");
+        break;
+      }
       case Insn::Kind::Trap:
       case Insn::Kind::Invalid:
         break;

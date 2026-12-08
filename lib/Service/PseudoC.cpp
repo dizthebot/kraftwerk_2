@@ -2403,6 +2403,15 @@ std::string Printer::NewName(const llvm::Value *v) {
       base.clear();
     }
   }
+  // Kraftwerk: a hint can be a field expression ("ProcessorFeatures[16]",
+  // "u.s"): only identifier characters in a variable's name.
+  for (char &c : base)
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+      c = '_';
+  while (!base.empty() && base.back() == '_')
+    base.pop_back();
+  if (!base.empty() && std::isdigit(static_cast<unsigned char>(base[0])))
+    base.clear();
   if (flat && base == "c") {
     base.clear();  // the struct cpu pointer
   }
