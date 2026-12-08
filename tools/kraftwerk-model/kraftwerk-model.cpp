@@ -8,6 +8,7 @@
 #include "kraftwerk/ML/ModelFile.h"
 #include "kraftwerk/Support/Copyright.h"
 
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -22,7 +23,10 @@ static cl::opt<std::string> emitOpt(
     "emit",
     cl::desc("summary | calls | python | disasm | ops (canonical opcode "
              "list, for cross-checks with pickletools) | metadata | tensors "
-             "| structure | tokenizer | template | lint | ast (GGUF)"),
+             "| structure | tokenizer | template | lint | ast (GGUF) | code "
+             "(TorchScript code report; with --code-file the file's text) | "
+             "tensors (any format) | stats (tensors with value statistics) | "
+             "graph (ONNX) | lambdas | config (Keras)"),
     cl::init("summary"));
 static cl::opt<std::string> pickleOpt(
     "pickle",
@@ -43,6 +47,13 @@ static cl::opt<bool> templateFile(
 static cl::opt<unsigned> maxItems(
     "max-items", cl::desc("array elements shown per metadata value"),
     cl::init(8));
+static cl::opt<std::string> codeFile(
+    "code-file",
+    cl::desc("TorchScript: print this code/ file (path relative to code/)"));
+static cl::opt<bool> pyCode(
+    "pycode",
+    cl::desc("the input is marshaled Python code (raw marshal data or a .pyc "
+             "file): disassemble it"));
 static cl::opt<std::string> failOn(
     "fail-on",
     cl::desc("exit with status 2 if the verdict is at least this: dangerous "
@@ -73,6 +84,34 @@ int main(int argc, char **argv) {
   ArrayRef<uint8_t> bytes(
       reinterpret_cast<const uint8_t *>((*buf)->getBufferStart()),
       (*buf)->getBufferSize());
+  if (pyCode) {
+    // Raw marshal data, or a .pyc: a 16-byte header (magic, flags, and
+    // mtime/size or hash) before it.
+    StringRef b = (*buf)->getBuffer();
+    ArrayRef<uint8_t> data(reinterpret_cast<const uint8_t *>(b.data()),
+                           b.size());
+    if (data.size() > 16 && data[2] == '\r' && data[3] == '\n')
+      data = data.drop_front(16);
+    py::ObjRef o;
+    std::string err;
+    if (!py::unmarshal(data, o, err)) {
+      errs() << inputFile << ": " << err << "\n";
+      return 1;
+    }
+    if (!err.empty())
+      errs() << inputFile << ": warning: " << err << "\n";
+    if (o->kind != py::Obj::CodeObj) {
+      outs() << py::repr(*o, 4000) << "\n";
+      return 0;
+    }
+    py::disassemble(*o->code, outs());
+    py::CodeReport r = py::judge(*o->code);
+    outs() << "verdict: " << verdictName(r.verdict);
+    if (!r.reasons.empty())
+      outs() << " (" << join(r.reasons, ", ") << ")";
+    outs() << "\n";
+    return 0;
+  }
   if (templateFile) {
     // A chat template on its own (lint, ast).
     StringRef text = (*buf)->getBuffer();
@@ -132,6 +171,8 @@ int main(int argc, char **argv) {
       else
         printCanonicalOps(u->pickle, os);
     }
+  } else if ((emitOpt == "tensors" && !m.gguf) || emitOpt == "stats") {
+    printTensors(bytes, modelTensors(m), emitOpt == "stats", os);
   } else if (emitOpt == "metadata" || emitOpt == "tensors" ||
              emitOpt == "structure" || emitOpt == "tokenizer" ||
              emitOpt == "template" || emitOpt == "lint" || emitOpt == "ast") {
@@ -164,6 +205,40 @@ int main(int argc, char **argv) {
           jinja::dumpTemplate(jinja::parse(t.text), os);
       }
     }
+  } else if (emitOpt == "lambdas" || emitOpt == "config") {
+    if (!m.keras) {
+      errs() << inputFile << ": not a Keras model\n";
+      return 1;
+    }
+    if (emitOpt == "lambdas")
+      keras::printLambdas(*m.keras, os);
+    else
+      os << m.keras->config << "\n";
+  } else if (emitOpt == "graph") {
+    if (!m.onnx) {
+      errs() << inputFile << ": not an ONNX model\n";
+      return 1;
+    }
+    onnx::printGraph(*m.onnx, os);
+  } else if (emitOpt == "code") {
+    if (!m.torchScript) {
+      errs() << inputFile << ": not a TorchScript archive\n";
+      return 1;
+    }
+    if (codeFile.empty()) {
+      ts::printReport(*m.torchScript, os, maxItems == 8 ? 50 : maxItems);
+    } else {
+      bool found = false;
+      for (const ts::CodeFile &f : m.torchScript->files)
+        if (f.name == codeFile) {
+          os << f.text;
+          found = true;
+        }
+      if (!found) {
+        errs() << inputFile << ": no code file " << codeFile << "\n";
+        return 1;
+      }
+    }
   } else {
     errs() << "unknown --emit=" << emitOpt << "\n";
     return 1;
@@ -173,7 +248,8 @@ int main(int argc, char **argv) {
     Verdict level = failOn == "unknown" ? Verdict::Unknown : Verdict::Dangerous;
     return m.verdict >= level ? 2 : 0;
   }
-  if (!failOn.empty() && !m.noCode()) {
+  if (!failOn.empty() &&
+      (!m.noCode() || m.torchScript || m.onnx || m.keras)) {
     Verdict level = failOn == "unknown" ? Verdict::Unknown : Verdict::Dangerous;
     if (m.verdict >= level)
       return 2;

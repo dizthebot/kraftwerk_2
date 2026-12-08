@@ -1,0 +1,85 @@
+# Keras models written without Keras: .keras zips (Keras 3 config) with
+# Lambda bytecode (Python 3.14 and a 3.8-3.10 code object), functions and
+# classes named by module, custom objects; a legacy .h5 with the tf.keras
+# model_config; marshal data on its own.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-keras.py %t
+# RUN: kraftwerk-model %t/plain.keras | FileCheck %s --check-prefix=PLAIN
+# RUN: kraftwerk-model %t/lambda.keras | FileCheck %s --check-prefix=LAMBDA
+# RUN: kraftwerk-model %t/lambda.keras --emit=lambdas | FileCheck %s --check-prefix=DIS
+# RUN: kraftwerk-model %t/evil.keras | FileCheck %s --check-prefix=EVIL
+# RUN: not kraftwerk-model %t/evil.keras --fail-on=dangerous > /dev/null
+# RUN: kraftwerk-model %t/legacy.h5 | FileCheck %s --check-prefix=H5
+# RUN: kraftwerk-model %t/legacy.h5 --emit=lambdas | FileCheck %s --check-prefix=OLD
+# RUN: kraftwerk-model %t/weights-only.h5 | FileCheck %s --check-prefix=WEIGHTS
+# RUN: kraftwerk-model %t/plain.keras --emit=config | FileCheck %s --check-prefix=CONFIG
+# A tuple that references itself while it is read: no cycle, no recursion.
+# RUN: %python -c "open(r'%t/cycle.marshal', 'wb').write(bytes.fromhex('a8010000007200000000'))"
+# RUN: kraftwerk-model %t/cycle.marshal --pycode | FileCheck %s --check-prefix=CYCLE
+
+# PLAIN: format: Keras v3
+# PLAIN: keras_version: 3.8.0
+# PLAIN: config: config.json, model Sequential
+# PLAIN-NEXT: layers: 2 (Dense x1, InputLayer x1)
+# PLAIN-NEXT: lambda layers: 0
+# PLAIN-NEXT: imports outside Keras: 0
+# PLAIN-NEXT: verdict: allowed
+
+# A plain lambda is unknown (it is code); getattr with a plain name too.
+# LAMBDA: lambda layers: 2
+# LAMBDA-NEXT: double at $.config.layers[1].config.function: 134 bytes marshaled, Python 3.14, unknown
+# LAMBDA: unwrap at $.config.layers[2].config.function: 268 bytes marshaled, Python 3.14, unknown
+# LAMBDA-NEXT: names: getattr
+# LAMBDA: verdict: unknown
+# LAMBDA: warning: Lambda layer 'double' ($.config.layers[1].config.function): Python code: runs when the model is called. Keras 3 refuses to load it unless safe_mode=False
+
+# DIS: # Lambda double
+# DIS-NEXT: code <lambda> (<stdin>:3), 1 args, Python 3.14
+# DIS-NEXT: 0 RESUME 0
+# DIS-NEXT: 2 LOAD_FAST_BORROW 0 (x)
+# DIS-NEXT: 4 LOAD_CONST 0 (2.0)
+# DIS-NEXT: 6 BINARY_OP 5 (*)
+# DIS-NEXT: 18 LOAD_SMALL_INT 1
+# DIS-NEXT: 20 BINARY_OP 0 (+)
+# DIS-NEXT: 32 RETURN_VALUE
+# DIS: # Lambda unwrap
+# DIS: code <lambda>.<locals>.<lambda> (<stdin>:5), 1 args, Python 3.14
+# DIS-NEXT: 0 RESUME 0
+# DIS-NEXT: 2 LOAD_GLOBAL 1 (getattr + NULL)
+# DIS-NEXT: 12 LOAD_FAST_BORROW 0 (y)
+# DIS-NEXT: 14 LOAD_CONST 0 ('numpy')
+
+# EVIL: lambda layers: 2
+# EVIL-NEXT: pwn at $.config.layers[1].config.function: 181 bytes marshaled, Python 3.14, dangerous
+# EVIL-NEXT: names: __import__, system
+# EVIL-NEXT: why: names __import__, names system, constant 'os'
+# EVIL-NEXT: broken at $.config.layers[6].config.function: not valid base64
+# EVIL: imports outside Keras: 4
+# EVIL-NEXT: dangerous function os.system at $.config.layers[2].config.activation
+# EVIL-NEXT: dangerous class builtins.eval at $.config.layers[3]
+# EVIL-NEXT: unknown class mypkg.layers.MyLayer at $.config.layers[4]
+# EVIL-NEXT: unknown custom object MyPkg.Thing at $.config.layers[5]
+# EVIL-NEXT: verdict: dangerous
+# EVIL: error: function os.system at $.config.layers[2].config.activation: Keras imports os and takes system from it {{.*}}; Keras before 3.9 does so even with safe_mode
+
+# H5: format: Keras HDF5
+# H5: config: model_config attribute at 0x{{[0-9a-f]+}}, model Sequential, keras 2.15.0, backend tensorflow
+# H5-NEXT: layers: 3 (Dense x1, Lambda x2)
+# H5-NEXT: lambda layers: 1
+# H5-NEXT: old_lambda at $.config.layers[1].config.function: 116 bytes marshaled, Python 3.8-3.10, dangerous
+# H5: dangerous function subprocess.check_output at $.config.layers[2].config.function
+
+# Another Python's bytecode: names, locals and constants instead of opcodes.
+# OLD: code <lambda> (<stdin>:1), 1 args, Python 3.8-3.10
+# OLD-NEXT: names: subprocess, check_output
+# OLD-NEXT: locals: x
+# OLD-NEXT: constants: None, 'whoami'
+# OLD-NEXT: (8 bytes of bytecode; disassembly needs that Python's opcode table)
+# OLD-NEXT: verdict: dangerous (names check_output, names subprocess)
+
+# WEIGHTS: format: HDF5
+# WEIGHTS: verdict: no code (HDF5 without a Keras model config)
+
+# CONFIG: "class_name": "Sequential",
+# CONFIG: "units": 4
+
+# CYCLE: (<reference to an enclosing object>,)

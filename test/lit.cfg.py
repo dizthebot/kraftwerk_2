@@ -46,6 +46,10 @@ if _sp.run([sys.executable, "-c", "import numpy"], capture_output=True).returnco
 # Chat templates are cross-checked against jinja2's parser.
 if _sp.run([sys.executable, "-c", "import jinja2"], capture_output=True).returncode == 0:
     config.available_features.add("jinja2")
+# Python bytecode disassembly is checked against dis of the Python whose
+# opcode table is built in (lib/ML/PyOpcodes314.inc).
+if sys.version_info[:2] == (3, 14):
+    config.available_features.add("python314")
 # The JavaScript parser is checked against Babel (node and the Studio's
 # web/node_modules/@babel/parser).
 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

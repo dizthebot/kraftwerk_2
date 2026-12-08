@@ -1,6 +1,6 @@
 # Kraftwerk for ML model files: pickle, GGUF and friends (plan)
 
-Status: M1 (pickle), M2 (GGUF) and M3 (Studio) done, see "M1/M2/M3 as built" at the end; M4 open. Read with `docs/design.md`, `docs/webui.md`
+Status: M1 (pickle), M2 (GGUF), M3 (Studio) and M4 (extras) done, see "M1/M2/M3 as built" and "M4 as built" at the end. Read with `docs/design.md`, `docs/webui.md`
 and one of the existing non-native front ends (`docs/wasm-design.md`,
 `docs/dex-design.md`) for how a format gets its own session, panes and
 agent tools.
@@ -456,11 +456,13 @@ models, HDF5 (`.h5` Keras files), TensorFlow SavedModel graphs.
   files tried yet.
 
 
-## M4 so far (2026-12-08)
+## M4 as built (2026-12-08)
 
 Tried on real files (`~/tests/pytorch_test`): a `.pth` state dict (30
 float32 CUDA tensors; allowed, weights_only loads), the same model traced
-(`torch.jit.trace`) and as safetensors.
+(`torch.jit.trace`) and as safetensors. No real ONNX or Keras files were
+at hand (and no onnx/keras Python packages): those are tested with
+generated inputs only.
 
 - **TorchScript pickles** (`rejudgeTorchScript` in `ModelFile.cpp`):
   torch.jit.load reads them with its C++ unpickler, which imports no
@@ -468,19 +470,67 @@ float32 CUDA tensors; allowed, weights_only loads), the same model traced
   exists (unknown otherwise: the load fails); `torch.jit._pickle.*`,
   storages and the rebuild functions are its own handlers; any other name
   is unknown (refused), with a warning when Python's pickle would have
-  called something dangerous. The verdict is at most unknown, since the
-  code in `code/` runs and is not analyzed; weights_only rejects. Only
-  archives with `constants.pkl` count as TorchScript (as torch.load
-  decides); without it a warning, and data.pkl is judged as a pickle.
-  Before this the real traced file was "dangerous" for every class (dunder
-  attribute walk on `__torch__`). `traced_inputs.pkl` is no longer an
-  "extra .pkl".
+  called something dangerous. Only archives with `constants.pkl` count as
+  TorchScript (as torch.load decides); without it a warning, and data.pkl
+  is judged as a pickle. `traced_inputs.pkl` is not an "extra .pkl".
+- **TorchScript code** (`lib/ML/TorchScript.cpp`): the `code/**/*.py`
+  files are tokenized (strings and comments skipped); every called name is
+  judged by namespace: `aten::`/`prim::`/other libtorch operators allowed,
+  `aten::save` and file writers dangerous, `aten::from_file` and custom
+  operator namespaces unknown (a custom op needs its library loaded),
+  foreign Python modules and builtins unknown (TorchScript would not
+  compile them). Calls in `__setstate__` run at load, `forward` when the
+  model is used. The real traced model: 55k lines in 0.03 s, 31 operators,
+  36 own classes, allowed. `--emit=code [--code-file=F]`, Studio Code pane
+  (Code / Calls / Report), agent tool `torchscript_code`.
 - **safetensors**: u64 length + JSON header; checks the JSON, dtype x
   shape against data_offsets, data past the end, gaps, overlaps, bytes
   after the last tensor, non-string `__metadata__` values, unknown dtypes,
-  headers over 100 MB. Shows header size, tensor count, parameters, dtype
-  mix and metadata. Verdict "no code (safetensors holds data only)". The
-  real file matches the `.pth` (705979 parameters). Studio opens
-  `.safetensors` (overview only; no tensor table yet).
-- Test `torchscript-safetensors.test`, inputs from
-  `test/Inputs/ml/make-ts-st.py`.
+  headers over 100 MB. Verdict "no code (safetensors holds data only)".
+- **Tensors and statistics** (`lib/ML/Tensors.cpp`): one tensor table for
+  GGUF, safetensors, PyTorch pickles (state dicts walked through dicts,
+  setstate, buildState and lists; names like `model.sa1.mlp.0.weight`),
+  NumPy and ONNX initializers. Statistics on demand from the mapped file:
+  min/max/mean/std (Welford), NaN, Inf and zero counts, for float32/64,
+  F16, BF16, FP8 E4M3/E5M2, integers and GGUF Q8_0. Strided views and
+  compressed zip entries are listed but not read. Matches numpy on the
+  real .pth, safetensors and a BF16 GGUF; the 909 MB mmproj GGUF in 2.3 s.
+  `--emit=tensors|stats`, Tensors pane with a stats footer, agent tools
+  `tensor_list` and `tensor_stats`.
+- **ONNX** (`lib/ML/Onnx.cpp`): protobuf decoded by hand (fuzzed). Graph,
+  subgraphs, functions, initializers. Checks: external data paths
+  (absolute or `..`: dangerous; missing or out of range: error), custom
+  operator domains (unknown: a library has to be loaded; `ai.onnx.contrib`
+  Py* ops warned: they run Python), SSA, topological order, undefined
+  inputs, missing opset imports, initializer sizes. Verdict "ONNX holds no
+  code" unless those fire. `--emit=graph` (lines end `@0x<offset>`), Graph
+  pane, agent tool `onnx_graph`.
+- **Keras** (`lib/ML/Keras.cpp`, `lib/ML/PyCode.cpp`): `.keras` zips
+  (`config.json`, `metadata.json`) and legacy `.h5` (the `model_config`
+  attribute found by its JSON text; HDF5 itself is not parsed). The config
+  is walked for (1) Lambda layers: base64 of `marshal.dumps(code)`, in
+  Keras 3 `__lambda__` objects and tf.keras `[code, defaults, closure]`;
+  (2) every `{"module", "class_name"}` object: Keras imports the module and
+  takes the attribute, judged with the pickle allowed list (`keras.*`
+  allowed; `os.system` etc. dangerous; others unknown; custom objects
+  unknown, since the loader must provide them). Keras 3 refuses Lambdas
+  unless `safe_mode=False`, but tf.keras and Keras 2 run them, and Keras
+  before 3.9 imports `"function"` references even in safe mode, so both
+  are reported. The marshal decoder reads code objects in the 3.11+,
+  3.8-3.10 and 3.0-3.7 layouts (reference cycles cut); the 3.14
+  disassembler uses a table generated from CPython
+  (`scripts/ml/gen-py-opcodes.py` -> `lib/ML/PyOpcodes314.inc`) and agrees
+  with `dis` on all 69483 instructions of 22 stdlib modules plus edge
+  cases (`test/ML/pycode-crosscheck.test`, needs Python 3.14). Other
+  versions show names, locals and constants. A code object is dangerous
+  when it names `eval`/`exec`/`__import__`/`os`/`subprocess`/`system` and
+  the like, or `getattr` together with a dunder constant; any other code
+  is unknown. `--emit=lambdas|config`, `kraftwerk-model --pycode FILE`
+  (raw marshal or .pyc), Keras pane (Report / Lambdas / Config), agent
+  tools `keras_config` and `keras_lambdas`.
+- Tests: `torchscript-safetensors.test`, `onnx.test`, `keras.test`,
+  `pycode-crosscheck.test`, STATS in `gguf.test`; inputs from
+  `test/Inputs/ml/make-ts-st.py`, `make-onnx.py`, `make-keras.py`.
+- Open: the server writes its `FILE.kraftwerk.db` sidecar next to the
+  opened file, also for model files in user directories; real ONNX and
+  Keras files untried; HDF5 weights not parsed.

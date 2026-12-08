@@ -1,0 +1,6 @@
+# Disassembly of marshaled Python code against dis: every instruction of
+# 22 standard library modules and edge cases (generators, async, closures,
+# match, exception handlers), and constant reprs.
+# REQUIRES: python314
+# RUN: rm -rf %t && %python %S/../Inputs/ml/pycode-crosscheck.py kraftwerk-model %t | FileCheck %s
+# CHECK: mismatching units: 0

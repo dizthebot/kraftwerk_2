@@ -49,6 +49,17 @@ public:
   llvm::json::Value ggufMetadata(size_t maxItems, size_t maxString) const;
   llvm::json::Value ggufTensors() const;
   llvm::json::Value ggufText(llvm::StringRef view) const; ///< structure | tokenizer
+  /// Tensors of any format (GGUF, safetensors, PyTorch state dicts).
+  llvm::json::Value tensors() const;
+  /// Statistics of one tensor by name (computed from the file).
+  llvm::json::Value tensorStats(llvm::StringRef name) const;
+  /// TorchScript: the code report, and one code file's text.
+  llvm::json::Value torchScript() const;
+  llvm::json::Value codeFile(llvm::StringRef name) const;
+  /// Keras: the config report, each Lambda's disassembly, the config.
+  llvm::json::Value keras() const;
+  /// ONNX: the graph as text (one line per node, "@0x<offset>" at the end).
+  llvm::json::Value onnxGraph() const;
   /// One chat template by name: text, lint report and the syntax tree.
   llvm::json::Value chatTemplate(llvm::StringRef name) const;
   /// Bytes [offset, offset + len) as hex (len at most 64 KiB).
@@ -65,6 +76,7 @@ private:
   std::string filePath;
   std::unique_ptr<llvm::MemoryBuffer> buffer;
   ml::ModelFile model;
+  std::vector<ml::TensorInfo> tensorTable;
   mutable std::mutex mu;
   sqlite3 *db = nullptr;
 

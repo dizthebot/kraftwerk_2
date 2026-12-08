@@ -13,7 +13,11 @@
 
 #include "kraftwerk/ML/Gguf.h"
 #include "kraftwerk/ML/Jinja.h"
+#include "kraftwerk/ML/Keras.h"
+#include "kraftwerk/ML/Onnx.h"
 #include "kraftwerk/ML/Pickle.h"
+#include "kraftwerk/ML/Tensors.h"
+#include "kraftwerk/ML/TorchScript.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
@@ -64,6 +68,8 @@ struct ModelFile {
   std::vector<ContainerEntry> entries;
   std::vector<PickleUnit> pickles;
   std::vector<StorageRef> storages;
+  /// Tensors of safetensors files and PyTorch zips (GGUF: modelTensors()).
+  std::vector<TensorInfo> tensors;
   std::vector<Finding> findings;
   /// GGUF files: the parsed file and the lint of each chat template
   /// (name, text, report).
@@ -73,6 +79,12 @@ struct ModelFile {
     jinja::LintReport lint;
   };
   std::vector<ChatTemplate> templates;
+  /// Keras models (.keras zip, legacy .h5): the config, analyzed.
+  std::shared_ptr<keras::Report> keras;
+  /// ONNX models: the decoded ModelProto.
+  std::shared_ptr<onnx::Model> onnx;
+  /// TorchScript archives: the code in code/, analyzed.
+  std::shared_ptr<ts::Report> torchScript;
   Verdict verdict = Verdict::Allowed;
   bool weightsOnlyLoads = true;
   std::string weightsOnlyReject;

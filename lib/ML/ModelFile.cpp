@@ -12,6 +12,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -414,6 +415,9 @@ private:
   void analyzeTorchZip(const Zip &z, StringRef prefix);
   void rejudgeTorchScript(const StringMap<const ZipEntry *> &byName,
                           StringRef prefix);
+  void collectTorchTensors(const Value &root,
+                           const StringMap<const ZipEntry *> &byName,
+                           StringRef prefix);
   bool analyzeLegacyTorch();
   void analyzeNpy(ArrayRef<uint8_t> data, uint64_t bias, StringRef name,
                   const std::string &note);
@@ -757,6 +761,32 @@ bool Analyzer::analyzeLegacyTorch() {
 /// it is not analyzed yet.
 void Analyzer::rejudgeTorchScript(const StringMap<const ZipEntry *> &byName,
                                   StringRef prefix) {
+  // The code: every .py under code/ (the .debug_pkl files beside them hold
+  // source ranges for error messages, read by the same C++ unpickler).
+  std::vector<ts::CodeFile> files;
+  std::string codeDir = (prefix + "code/").str();
+  for (const auto &kv : byName) {
+    StringRef n = kv.first();
+    if (!n.starts_with(codeDir) || !n.ends_with(".py"))
+      continue;
+    std::vector<uint8_t> st;
+    ArrayRef<uint8_t> data;
+    std::string err;
+    if (!entryData(d, *kv.second, st, data, err)) {
+      finding(kv.second->e.offset, Severity::Error,
+              ("code file " + n + ": " + err).str());
+      continue;
+    }
+    files.push_back({n.drop_front(codeDir.size()).str(),
+                     std::string(data.begin(), data.end()),
+                     kv.second->e.offset});
+  }
+  std::sort(files.begin(), files.end(),
+            [](const ts::CodeFile &a, const ts::CodeFile &b) {
+              return a.entryOffset < b.entryOffset;
+            });
+  m.torchScript = std::make_shared<ts::Report>(ts::analyze(std::move(files)));
+  const ts::Report &code = *m.torchScript;
   static const char *builtin[] = {
       "torch._utils._rebuild_tensor_v2", "torch._utils._rebuild_qtensor",
       "torch._utils._rebuild_sparse_tensor", "collections.OrderedDict",
@@ -806,14 +836,136 @@ void Analyzer::rejudgeTorchScript(const StringMap<const ZipEntry *> &byName,
     r.weightsOnlyLoads = false;
     r.weightsOnlyReject =
         "a TorchScript archive: torch.load(weights_only=True) refuses it";
-    // The code runs (class __setstate__ at load, methods later) and is not
-    // analyzed: at least unknown.
-    r.verdict = std::max(r.verdict, Verdict::Unknown);
   }
-  finding(0, Severity::Info,
-          "TorchScript: the code in code/ runs when the model is loaded "
-          "(__setstate__) and used; it is not analyzed yet, so the verdict "
-          "is at most unknown");
+  // The code runs (class __setstate__ while loading, methods when the
+  // model is used): its verdict counts for the archive.
+  m.verdict = std::max(m.verdict, code.verdict);
+  for (const ts::CodeFinding &f : code.findings)
+    if (f.severity != Severity::Info)
+      finding(code.files[f.at.file].entryOffset, f.severity,
+              formatv("code/{0}:{1}: {2}", code.files[f.at.file].name,
+                      f.at.line, f.message)
+                  .str());
+}
+
+/// The tensors a torch checkpoint rebuilds, named by their path through
+/// dicts, OrderedDicts, object states and lists ("model.sa1.mlp.0.weight").
+void Analyzer::collectTorchTensors(const Value &root,
+                                   const StringMap<const ZipEntry *> &byName,
+                                   StringRef prefix) {
+  DenseSet<const Value *> seen;
+  std::function<void(const Value &, const std::string &, unsigned)> walk =
+      [&](const Value &v0, const std::string &path, unsigned depth) {
+        const Value &v = eff(v0);
+        if (depth > 64 || m.tensors.size() >= 1000000 ||
+            !seen.insert(&v).second)
+          return;
+        auto join = [&](const std::string &k) {
+          return path.empty() ? k : path + "." + k;
+        };
+        auto keyText = [&](const Value &k) -> std::string {
+          const Value &e = eff(k);
+          if (e.kind == K::Str)
+            return e.s;
+          if (e.kind == K::Int)
+            return std::to_string(e.i);
+          return "?";
+        };
+        if (v.kind == K::Dict) {
+          for (size_t k = 0; k + 1 < v.items.size(); k += 2)
+            walk(*v.items[k + 1], join(keyText(*v.items[k])), depth + 1);
+        } else if (v.kind == K::Tuple || v.kind == K::List) {
+          for (size_t k = 0; k < v.items.size(); ++k)
+            walk(*v.items[k], join(std::to_string(k)), depth + 1);
+          for (size_t k = 0; k < v.appended.size(); ++k)
+            walk(*v.appended[k], join(std::to_string(v.items.size() + k)),
+                 depth + 1);
+        } else if (v.kind == K::Call) {
+          const Value *g = calleeGlobal(v);
+          std::string f = g ? globalName(*g) : "";
+          const Value *args = v.args ? &eff(*v.args) : nullptr;
+          if (args && args->kind == K::Tuple &&
+              (f == "torch._utils._rebuild_parameter" ||
+               f == "torch._utils._rebuild_parameter_with_state")) {
+            if (!args->items.empty())
+              walk(*args->items[0], path, depth + 1);
+            return;
+          }
+          if (args && args->kind == K::Tuple && args->items.size() >= 4 &&
+              (f == "torch._utils._rebuild_tensor_v2" ||
+               f == "torch._utils._rebuild_tensor" ||
+               f == "torch._utils._rebuild_tensor_v3") &&
+              eff(*args->items[0]).kind == K::PersistentRef &&
+              eff(*args->items[0]).pid) {
+            const Value &pid = eff(*eff(*args->items[0]).pid);
+            if (pid.kind != K::Tuple || pid.items.size() < 5)
+              return;
+            const Value &type = eff(*pid.items[1]), &key = eff(*pid.items[2]);
+            const Value &off = eff(*args->items[1]),
+                        &size = eff(*args->items[2]),
+                        &stride = eff(*args->items[3]);
+            TensorInfo t;
+            t.name = path.empty() ? "tensor" : path;
+            t.dtype = type.kind == K::Global ? torchStorageDtype(type.name) : "";
+            if (t.dtype.empty())
+              t.dtype = type.kind == K::Global ? type.name : "?";
+            t.infoOffset = v.offset;
+            t.elements = 1;
+            bool contiguous = size.kind == K::Tuple && stride.kind == K::Tuple &&
+                              size.items.size() == stride.items.size();
+            if (size.kind == K::Tuple)
+              for (const ValueRef &d : size.items) {
+                const Value &e = eff(*d);
+                int64_t n = e.kind == K::Int ? e.i : -1;
+                t.shape.push_back(n);
+                t.elements = n >= 0 ? t.elements * uint64_t(n) : 0;
+              }
+            if (contiguous) {
+              int64_t expect = 1;
+              for (size_t k = size.items.size(); k-- > 0;) {
+                const Value &sz = eff(*size.items[k]), &st = eff(*stride.items[k]);
+                if (sz.kind != K::Int || st.kind != K::Int)
+                  contiguous = false;
+                else if (sz.i != 1 && st.i != expect)
+                  contiguous = false;
+                else
+                  expect *= sz.i;
+              }
+            }
+            std::string skey = key.kind == K::Str ? key.s : "?";
+            int64_t eoff = off.kind == K::Int ? off.i : 0;
+            t.where = "data/" + skey + (eoff ? formatv(" +{0}", eoff).str() : "");
+            unsigned bits = dtypeBits(t.dtype);
+            auto it = byName.find((prefix + "data/" + skey).str());
+            if (bits && it != byName.end()) {
+              const ZipEntry &ze = *it->second;
+              uint64_t es = bits / 8;
+              t.offset = ze.e.dataOffset + uint64_t(eoff) * es;
+              t.bytes = t.elements * es;
+              t.readable = contiguous && ze.localOk && ze.e.method == 0 &&
+                           eoff >= 0 &&
+                           uint64_t(eoff) * es + t.bytes <= ze.e.size;
+              if (!contiguous)
+                t.where += " (strided)";
+              else if (ze.e.method != 0)
+                t.where += " (compressed)";
+            }
+            m.tensors.push_back(std::move(t));
+            return;
+          }
+          for (const auto &[k, val] : v.setItems)
+            walk(*val, join(keyText(*k)), depth + 1);
+          for (const ValueRef &st : v.buildStates)
+            walk(*st, path, depth + 1);
+          for (size_t k = 0; k < v.appended.size(); ++k)
+            walk(*v.appended[k], join(std::to_string(k)), depth + 1);
+        }
+        // Dicts filled by SETITEMS after creation.
+        if (v.kind == K::Dict)
+          for (const auto &[k, val] : v.setItems)
+            walk(*val, join(keyText(*k)), depth + 1);
+      };
+  walk(root, "", 0);
 }
 
 void Analyzer::analyzeTorchZip(const Zip &z, StringRef prefix) {
@@ -846,7 +998,7 @@ void Analyzer::analyzeTorchZip(const Zip &z, StringRef prefix) {
   if (code) {
     m.format = "TorchScript zip";
     m.info.push_back(
-        {"TorchScript", formatv("{0} code files (code/ not analyzed yet)", code)});
+        {"TorchScript", formatv("{0} code files", code)});
     // torch.load hands an archive to torch.jit.load only if it has
     // constants.pkl (torch.serialization._is_torchscript_zip); otherwise
     // data.pkl goes through Python's unpickler.
@@ -857,6 +1009,10 @@ void Analyzer::analyzeTorchZip(const Zip &z, StringRef prefix) {
               "code/ without constants.pkl: torch.load does not treat it as "
               "TorchScript and unpickles data.pkl with Python's pickle");
   }
+  // Tensors by state-dict name.
+  for (PickleUnit &u : m.pickles)
+    if (StringRef(u.name) == (prefix + "data.pkl").str() && u.eval.result)
+      collectTorchTensors(*u.eval.result, byName, prefix);
   // Storages of the data pickle.
   for (PickleUnit &u : m.pickles) {
     if (!StringRef(u.name).ends_with("data.pkl"))
@@ -982,6 +1138,42 @@ void Analyzer::analyzeZip(const Zip &z) {
   if (!npys.empty() && pkls.empty())
     m.format = "NumPy .npz";
 
+  // Keras v3: config.json (the model), metadata.json, model.weights.h5.
+  const ZipEntry *config = nullptr, *metadata = nullptr;
+  for (const ZipEntry &ze : z.entries) {
+    if (ze.e.name == "config.json")
+      config = &ze;
+    else if (ze.e.name == "metadata.json")
+      metadata = &ze;
+  }
+  if (config && pkls.empty()) {
+    m.format = "Keras v3";
+    std::vector<uint8_t> st;
+    ArrayRef<uint8_t> data;
+    std::string err;
+    if (metadata && entryData(d, *metadata, st, data, err)) {
+      if (auto v = json::parse(StringRef(
+              reinterpret_cast<const char *>(data.data()), data.size()))) {
+        if (const json::Object *o = v->getAsObject())
+          for (const char *k : {"keras_version", "date_saved"})
+            if (auto x = o->getString(k))
+              m.info.push_back({k, x->str()});
+      } else {
+        consumeError(v.takeError());
+      }
+    }
+    st.clear();
+    if (!entryData(d, *config, st, data, err)) {
+      finding(config->e.offset, Severity::Error, "config.json: " + err);
+    } else {
+      m.keras = std::make_shared<keras::Report>(keras::analyze(
+          StringRef(reinterpret_cast<const char *>(data.data()), data.size()),
+          config->e.offset, "config.json"));
+      for (const Finding &f : m.keras->findings)
+        m.findings.push_back(f);
+    }
+  }
+
   // torch.save layout: <prefix>/data.pkl next to <prefix>/data/<key>.
   std::vector<std::string> prefixes;
   for (const ZipEntry *ze : pkls) {
@@ -1023,6 +1215,10 @@ void Analyzer::finish() {
   }
   if (m.pickles.empty())
     m.weightsOnlyLoads = true;
+  if (m.torchScript)
+    m.verdict = std::max(m.verdict, m.torchScript->verdict);
+  if (m.keras)
+    m.verdict = std::max(m.verdict, m.keras->verdict);
 }
 
 /// safetensors: u64 header length, a JSON header, the tensor bytes. Holds
@@ -1155,7 +1351,23 @@ static void analyzeSafetensors(ArrayRef<uint8_t> d, ModelFile &m) {
     ++mx.first;
     mx.second += uint64_t(*e - *b);
     ts.push_back({name, uint64_t(*b), uint64_t(*e)});
+    TensorInfo ti;
+    ti.name = name;
+    ti.dtype = dt->str();
+    if (ok)
+      for (const json::Value &dim : *shape)
+        ti.shape.push_back(*dim.getAsInteger());
+    ti.elements = ok ? numel : 0;
+    ti.offset = dataStart + uint64_t(*b);
+    ti.bytes = uint64_t(*e - *b);
+    ti.readable = ok && uint64_t(*e) <= dataSize;
+    ti.infoOffset = 8;
+    m.tensors.push_back(std::move(ti));
   }
+  std::sort(m.tensors.begin(), m.tensors.end(),
+            [](const TensorInfo &a, const TensorInfo &b) {
+              return a.offset < b.offset;
+            });
   // Contiguous from 0, no gaps, no overlaps, nothing after the last.
   std::sort(ts.begin(), ts.end(),
             [](const T &a, const T &b) { return a.begin < b.begin; });
@@ -1203,6 +1415,34 @@ ModelFile Analyzer::run() {
       t.lint = jinja::lint(text);
       m.verdict = std::max(m.verdict, t.lint.verdict);
       m.templates.push_back(std::move(t));
+    }
+    return std::move(m);
+  }
+  if (onnx::looksLikeOnnx(d) ||
+      (StringRef(fileName).ends_with_insensitive(".onnx") && !d.empty() &&
+       d[0] != 0x80 && d[0] != 'P')) {
+    m.format = "ONNX";
+    m.onnx = std::make_shared<onnx::Model>(onnx::parse(d));
+    m.findings = m.onnx->findings;
+    m.verdict = m.onnx->verdict;
+    m.tensors = onnx::tensors(*m.onnx);
+    return std::move(m);
+  }
+  if (d.size() >= 8 && memcmp(d.data(), "\x89HDF\r\n\x1a\n", 8) == 0) {
+    m.format = "HDF5";
+    uint64_t at = 0;
+    std::string config;
+    if (keras::findHdf5Config(d, at, config)) {
+      m.format = "Keras HDF5";
+      m.keras = std::make_shared<keras::Report>(keras::analyze(
+          config, at, formatv("model_config attribute at 0x{0:x-}", at).str()));
+      m.findings = m.keras->findings;
+      m.verdict = m.keras->verdict;
+      m.info.push_back({"note", "the config is found by its JSON text; the "
+                                "HDF5 structure (weights) is not parsed"});
+    } else {
+      m.info.push_back({"note", "no Keras model config found (weights only, "
+                                "or not a Keras file)"});
     }
     return std::move(m);
   }
@@ -1313,7 +1553,8 @@ ModelFile analyzeModelFile(ArrayRef<uint8_t> data, StringRef fileName) {
 }
 
 bool looksLikeModelFile(ArrayRef<uint8_t> d) {
-  if (isGguf(d) || looksLikeSafetensors(d))
+  if (isGguf(d) || looksLikeSafetensors(d) || onnx::looksLikeOnnx(d) ||
+      (d.size() >= 8 && memcmp(d.data(), "\x89HDF\r\n\x1a\n", 8) == 0))
     return true;
   if (d.size() >= 6 && memcmp(d.data(), "\x93NUMPY", 6) == 0)
     return true;
@@ -1326,7 +1567,8 @@ bool looksLikeModelFile(ArrayRef<uint8_t> d) {
       return false;
     for (const ZipEntry &ze : z.entries)
       if (StringRef(ze.e.name).ends_with(".pkl") ||
-          StringRef(ze.e.name).ends_with(".npy"))
+          StringRef(ze.e.name).ends_with(".npy") ||
+          ze.e.name == "config.json") // Keras v3
         return true;
   }
   return false;
@@ -1349,7 +1591,8 @@ void printModelSummary(const ModelFile &m, raw_ostream &os) {
                                     : "method " + std::to_string(e.method),
                     e.size, e.dataOffset);
   }
-  if (!m.gguf && m.format != "safetensors")
+  if (!m.gguf && !m.onnx && !m.keras && m.format != "safetensors" &&
+      m.format != "HDF5")
     os << "pickles: " << m.pickles.size() << "\n";
   for (const PickleUnit &u : m.pickles) {
     os << formatv("  {0}: 0x{1:x-}-0x{2:x-}, protocol {3}, {4} opcodes, {5}",
@@ -1388,9 +1631,19 @@ void printModelSummary(const ModelFile &m, raw_ostream &os) {
           os << formatv("    {0}:{1} {2}: {3}\n", dg.line, dg.col,
                         severityName(dg.severity), dg.message);
     }
+  } else if (m.keras) {
+    keras::printReport(*m.keras, os);
+    os << "verdict: " << verdictName(m.verdict) << "\n";
+  } else if (m.onnx) {
+    onnx::printSummary(*m.onnx, os);
+    os << "verdict: " << verdictName(m.verdict)
+       << " (ONNX holds no code: custom operator domains, external data and "
+          "the graph are checked)\n";
   } else {
     os << "verdict: "
        << (m.format == "safetensors" ? "no code (safetensors holds data only)"
+           : m.format == "HDF5"      ? "no code (HDF5 without a Keras model "
+                                       "config)"
            : m.noCode()              ? "no code (no pickle in the file)"
                                      : verdictName(m.verdict))
        << "\n";

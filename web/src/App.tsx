@@ -242,7 +242,7 @@ export function App() {
     <div className="app">
       <Toolbar />
       <div className="dock">
-        {session?.kind === 'model' ? <ModelDock key={session.path} gguf={session.format === 'GGUF'} /> : session?.kind === 'wasm' ? <WasmDock key={session.path} /> : session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
+        {session?.kind === 'model' ? <ModelDock key={session.path} format={session.format ?? ''} /> : session?.kind === 'wasm' ? <WasmDock key={session.path} /> : session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
           <DockviewReact components={components} onReady={onReady}
                          theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
         )}

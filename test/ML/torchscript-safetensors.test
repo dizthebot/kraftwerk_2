@@ -2,6 +2,13 @@
 # safetensors files (header and layout checks), written by our own code.
 # RUN: rm -rf %t && %python %S/../Inputs/ml/make-ts-st.py %t
 # RUN: kraftwerk-model %t/script.pt | FileCheck %s --check-prefix=TS
+# RUN: kraftwerk-model %t/script.pt --emit=code | FileCheck %s --check-prefix=CODE
+# RUN: kraftwerk-model %t/script.pt --emit=code --code-file=__torch__/net.py | FileCheck %s --check-prefix=TEXT
+# RUN: kraftwerk-model %t/script-code.pt --emit=code | FileCheck %s --check-prefix=BAD
+# RUN: kraftwerk-model %t/script-code.pt | FileCheck %s --check-prefix=BADSUM
+# RUN: not kraftwerk-model %t/script-code.pt --fail-on=dangerous > /dev/null
+# RUN: kraftwerk-model %t/stats.safetensors --emit=stats | FileCheck %s --check-prefix=STATS
+# RUN: kraftwerk-model %t/state.pth --emit=stats | FileCheck %s --check-prefix=TSTATS
 # RUN: kraftwerk-model %t/script-missing.pt | FileCheck %s --check-prefix=MISS
 # RUN: kraftwerk-model %t/script-evil.pt | FileCheck %s --check-prefix=EVIL
 # RUN: kraftwerk-model %t/script-noconst.pt | FileCheck %s --check-prefix=NOCONST
@@ -16,14 +23,45 @@
 # RUN: kraftwerk-model %t/st-dtype.safetensors | FileCheck %s --check-prefix=DT
 
 # TS: format: TorchScript zip
-# TS: verdict: unknown
+# TS: TorchScript: 2 code files
+# TS: verdict: allowed
 # TS: weights_only: rejects (a TorchScript archive
-# TS: info: TorchScript: the code in code/ runs
 # TS-NOT: more .pkl entries
+
+# Names in comments and strings do not count.
+# CODE: code files: 2
+# CODE: classes: 1, functions: 0, methods: 1
+# CODE: calls: 4 names (and 1 classes/functions of code/, all defined)
+# CODE-NEXT: allowed   operator        ops.prim.NumToTensor  1x, first at __torch__/net.py:8
+# CODE-NEXT: allowed   operator        torch.linear
+# CODE-NEXT: allowed   operator        torch.relu
+# CODE-NEXT: allowed   operator        torch.size
+# CODE-NEXT: verdict: allowed
+
+# TEXT: class Net(Module):
+# TEXT: return torch.relu(torch.linear(x, self.weight, None))
+
+# BAD: run while loading (__setstate__):
+# BAD-NEXT: Net.__setstate__ at __torch__/net.py:4
+# BAD: dangerous operator        torch.save  1x, first at __torch__/net.py:7 [at load]
+# BAD-NEXT: aten::save writes a tensor to a file named by the code (used by a __setstate__ method: runs while loading)
+# BAD-DAG: unknown   class           __torch__.missing.Helper
+# BAD-DAG: unknown   foreign         exec
+# BAD-DAG: unknown   custom operator ops.my_ext.secret_op
+# BAD-DAG: unknown   foreign         os.system
+# BAD-DAG: unknown   custom class    torch.classes.evil.Thing
+# BAD-DAG: unknown   operator        torch.from_file
+# BAD-DAG: allowed   operator        torch.ops.aten.relu
+# BAD: verdict: dangerous
+# BAD: info: __setstate__ of Net: runs while the model is loaded
+
+# BADSUM: verdict: dangerous
+# BADSUM: error: code/__torch__/net.py:7: torch.save
 
 # MISS: unknown   __torch__.gone.Net (TorchScript class with no code/ file (code/__torch__/gone.py)
 
 # EVIL: verdict: unknown
+# EVIL-NOT: verdict: dangerous
 # EVIL: unknown   posix.system (not a name the TorchScript unpickler knows
 # EVIL: warning: posix.system in a TorchScript archive: torch.jit.load refuses it, but Python's pickle would call it
 
@@ -48,3 +86,34 @@
 # JSON: error: header is not valid JSON
 # MD: warning: __metadata__.n is not a string
 # DT: warning: tensor 'a': unknown dtype Q9
+
+# STATS: tensors: 10, 26 elements, 86 bytes
+# STATS: f32 F32    [2, 3]
+# STATS-NEXT: min 0 max 3 mean 1.5 std 1.11803 zeros 1 (16.7%) NaN 1 Inf 1
+# STATS: f16
+# STATS-NEXT: min -2 max 1.5 mean -0.166667 std 1.43372 zeros 1 (33.3%)
+# STATS: bf16
+# STATS-NEXT: min -2 max 1 mean -0.5 std 1.5
+# STATS: f64
+# STATS-NEXT: min -1e+10 max 1e+10 mean 0 std 1e+10
+# STATS: i8
+# STATS-NEXT: min -128 max 127
+# STATS: i64
+# STATS-NEXT: min -5 max 7 mean 1 std 6
+# STATS: u16
+# STATS-NEXT: min 1 max 65535
+# STATS: e4m3
+# STATS-NEXT: min -1 max 1 mean 0 std 1 NaN 1
+# STATS: bool
+# STATS-NEXT: min 0 max 1 mean 0.5
+# STATS: c64
+# STATS-NEXT: no statistics: no statistics for C64
+
+# Names through nested dicts; a strided view; an offset into a storage.
+# TSTATS: tensors: 3, 14 elements, 52 bytes
+# TSTATS-NEXT: model.w F32    [2, 3] at 0x{{[0-9a-f]+}} (24 bytes)  data/0
+# TSTATS-NEXT: min -1 max 4 mean 1.5 std 1.70783 zeros 1 (16.7%)
+# TSTATS-NEXT: model.t F32    [3, 2]  data/0 (strided)
+# TSTATS-NEXT: no statistics: a strided view of its storage
+# TSTATS-NEXT: model.b F16    [2] at 0x{{[0-9a-f]+}} (4 bytes)  data/1 +2
+# TSTATS-NEXT: min -0.5 max 0.5 mean 0 std 0.5

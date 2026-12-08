@@ -1,8 +1,10 @@
-// Kraftwerk Studio for ML model files (pickles, PyTorch, NumPy, joblib,
-// GGUF): Overview with every finding (a click jumps to its opcode, tensor,
-// metadata key, template line or bytes), Pickle (opcodes, pseudo-Python,
-// calls), GGUF Metadata, Tensors, Structure and Tokenizer, the chat Template
-// with its lint, a Hex view, and the Agent. Nothing in the file is executed.
+// Kraftwerk Studio for ML model files (pickles, PyTorch, TorchScript, NumPy,
+// joblib, safetensors, GGUF): Overview with every finding (a click jumps to
+// its opcode, code line, tensor, metadata key, template line or bytes),
+// Pickle (opcodes, pseudo-Python, calls), TorchScript Code, Tensors with
+// value statistics, GGUF Metadata, Structure and Tokenizer, the chat
+// Template with its lint, a Hex view, and the Agent. Nothing in the file is
+// executed.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent } from 'dockview';
@@ -20,7 +22,10 @@ export type Target =
   | { kind: 'pickle'; unit: number; offset: number }
   | { kind: 'tensor'; name: string }
   | { kind: 'metadata'; name: string }
-  | { kind: 'template'; name: string; line: number; col: number };
+  | { kind: 'template'; name: string; line: number; col: number }
+  | { kind: 'code'; file: string; line: number }
+  | { kind: 'graph'; offset: number }
+  | { kind: 'keras'; path: string; lambda: boolean };
 export interface ModelFinding { offset: number; severity: Severity; message: string; target: Target }
 export interface ModelPickleInfo {
   index: number; name: string; offsetNote: string; begin: number; end: number;
@@ -35,6 +40,10 @@ export interface ModelOverview {
   templates: { name: string; length: number; verdict: Verdict; findings: number; known: string }[];
   findings: ModelFinding[];
   weightsOnly?: boolean; weightsOnlyReject?: string;
+  tensors: number;
+  keras?: { lambdas: number; layers: number; source: string; kerasVersion: string };
+  onnx?: { irVersion: number; producer: string; nodes: number; graphs: number; parsed: boolean };
+  torchScript?: { files: { name: string; lines: number; bytes: number }[]; lines: number; classes: number; verdict: Verdict };
   gguf?: { version: number; bigEndian: boolean; tensors: number; keys: number; architecture: string;
            alignment: number; dataStart: number; complete: boolean };
 }
@@ -45,9 +54,30 @@ export interface ModelPickle {
   findings: { offset: number; severity: Severity; message: string }[];
 }
 export interface GgufKey { key: string; offset: number; valueOffset: number; type: string; value: string }
-export interface GgufTensorRow {
+export interface TensorRow {
   name: string; dims: number[]; type: string; elements: number; bytes: number | null;
-  offset: number; infoOffset: number; bpw: number | null;
+  offset: number; infoOffset: number; bpw: number | null; readable: boolean; where: string;
+}
+export interface TensorStatsResult {
+  name: string; error?: string; count?: number; nan?: number; inf?: number; zeros?: number;
+  min?: number | null; max?: number | null; mean?: number | null; std?: number | null;
+}
+export interface KerasLambda {
+  layer: string; path: string; bytes: number; error: string; python: string; verdict: Verdict;
+  names: string[]; reasons: string[]; listing: string;
+}
+export interface KerasView {
+  source: string; kerasVersion: string; modelClass: string; layers: number; verdict: Verdict;
+  lambdas: KerasLambda[];
+  refs: { path: string; module: string; name: string; kind: string; verdict: Verdict; why: string }[];
+  report: string; config: string;
+}
+export interface TsSite { file: string; line: number }
+export interface TorchScriptReport {
+  verdict: Verdict; lines: number; classes: number; report: string;
+  calls: { name: string; kind: string; verdict: Verdict; why: string; count: number; atLoad: boolean; sites: TsSite[] }[];
+  methods: (TsSite & { cls: string; name: string })[];
+  findings: (TsSite & { severity: Severity; message: string })[];
 }
 export interface ChatTemplate {
   name: string; text: string; ast: string;
@@ -70,7 +100,12 @@ export const modelApi = {
   overview: () => call<ModelOverview>('/api/model/overview'),
   pickle: (unit: number) => call<ModelPickle>(`/api/model/pickle?unit=${unit}`),
   metadata: () => call<GgufKey[]>('/api/model/gguf/metadata'),
-  tensors: () => call<GgufTensorRow[]>('/api/model/gguf/tensors'),
+  tensors: () => call<TensorRow[]>('/api/model/tensors'),
+  tensorStats: (name: string) => call<TensorStatsResult>(`/api/model/tensor-stats?name=${encodeURIComponent(name)}`),
+  torchScript: () => call<TorchScriptReport>('/api/model/torchscript'),
+  keras: () => call<KerasView>('/api/model/keras'),
+  onnxGraph: () => call<{ text: string }>('/api/model/onnx/graph'),
+  code: (file: string) => call<{ name: string; text: string }>(`/api/model/code?file=${encodeURIComponent(file)}`),
   text: (view: 'structure' | 'tokenizer') => call<{ text: string }>(`/api/model/gguf/${view}`),
   template: (name: string) => call<ChatTemplate>(`/api/model/template?name=${encodeURIComponent(name)}`),
   hex: (offset: number, len: number) => call<HexChunk>(`/api/model/hex?offset=${offset}&len=${len}`),
@@ -80,6 +115,7 @@ export const modelApi = {
 
 type PickleTab = 'ops' | 'python' | 'calls';
 type GgufTextTab = 'structure' | 'tokenizer';
+type CodeTab = 'code' | 'calls' | 'report';
 
 interface ModelState {
   overview: ModelOverview | null;
@@ -90,8 +126,19 @@ interface ModelState {
   pickleFocus: { offset: number; seq: number } | null;
   metadata: GgufKey[];
   metaFocus: string;
-  tensors: GgufTensorRow[];
+  tensors: TensorRow[];
   tensorFocus: string;
+  tensorStats: Record<string, TensorStatsResult>;
+  ts: TorchScriptReport | null;
+  codeName: string;
+  code: { name: string; text: string } | null;
+  codeTab: CodeTab;
+  codeFocus: { line: number; seq: number } | null;
+  graph: string;
+  graphFocus: { offset: number; seq: number } | null;
+  keras: KerasView | null;
+  kerasTab: 'report' | 'lambdas' | 'config';
+  kerasFocus: { path: string; seq: number } | null;
   ggufText: Record<GgufTextTab, string>;
   ggufTab: GgufTextTab;
   templateName: string;
@@ -107,7 +154,9 @@ interface ModelState {
 
 const initial: ModelState = {
   overview: null, unit: 0, pickle: null, pickleTab: 'ops', pickleFocus: null,
-  metadata: [], metaFocus: '', tensors: [], tensorFocus: '',
+  metadata: [], metaFocus: '', tensors: [], tensorFocus: '', tensorStats: {},
+  ts: null, codeName: '', code: null, codeTab: 'code', codeFocus: null, graph: '', graphFocus: null,
+  keras: null, kerasTab: 'report', kerasFocus: null,
   ggufText: { structure: '', tokenizer: '' }, ggufTab: 'structure',
   templateName: '', template: null, templateTab: 'text', templateFocus: null,
   hexOffset: 0, hexFocus: null, hex: null, status: '', busy: false,
@@ -157,6 +206,26 @@ async function selectTemplate(name: string, line?: number) {
   }
 }
 
+async function selectCode(file: string, line?: number) {
+  try {
+    const code = ms.code?.name === file ? ms.code : await modelApi.code(file);
+    setMs({ codeName: file, code, codeTab: line ? 'code' : ms.codeTab,
+            codeFocus: line ? { line, seq: ++seq } : null });
+  } catch (e: any) {
+    setMs({ status: String(e.message ?? e) });
+  }
+}
+
+async function loadTensorStats(name: string) {
+  if (ms.tensorStats[name]) return;
+  try {
+    const st = await modelApi.tensorStats(name);
+    setMs({ tensorStats: { ...ms.tensorStats, [name]: st } });
+  } catch (e: any) {
+    setMs({ tensorStats: { ...ms.tensorStats, [name]: { name, error: String(e.message ?? e) } } });
+  }
+}
+
 async function showHex(offset: number, len = 1) {
   const start = Math.max(0, Math.floor(offset / 16) * 16 - 16 * 8);
   try {
@@ -182,6 +251,18 @@ export async function goTarget(t: Target) {
       if (tensor) await showHex(tensor.infoOffset, 1);
       break;
     }
+    case 'code':
+      showPanel('modelcode');
+      await selectCode(t.file, t.line);
+      break;
+    case 'graph':
+      showPanel('modelgraph');
+      setMs({ graphFocus: { offset: t.offset, seq: ++seq } });
+      break;
+    case 'keras':
+      showPanel('modelkeras');
+      setMs({ kerasTab: t.lambda ? 'lambdas' : 'report', kerasFocus: { path: t.path, seq: ++seq } });
+      break;
     case 'metadata':
       showPanel('modelmeta');
       setMs({ metaFocus: t.name });
@@ -204,9 +285,20 @@ export async function loadModelSession(name: string) {
     setMs({ overview });
     const loads: Promise<unknown>[] = [showHex(0, 0)];
     if (overview.pickles.length) loads.push(selectPickle(0));
+    if (overview.tensors) loads.push(modelApi.tensors().then((tensors) => setMs({ tensors })));
+    if (overview.keras) loads.push(modelApi.keras().then((keras) => setMs({ keras })));
+    if (overview.onnx) loads.push(modelApi.onnxGraph().then((g) => setMs({ graph: g.text })));
+    if (overview.torchScript) {
+      loads.push(modelApi.torchScript().then((ts) => setMs({ ts })));
+      // The file with the worst finding, else the biggest.
+      const files = overview.torchScript.files;
+      const first = overview.findings.find((f) => f.target.kind === 'code')?.target as { file: string; line: number } | undefined;
+      const biggest = [...files].sort((a, b) => b.bytes - a.bytes)[0];
+      if (first) loads.push(selectCode(first.file, first.line));
+      else if (biggest) loads.push(selectCode(biggest.name));
+    }
     if (overview.gguf) {
       loads.push(modelApi.metadata().then((metadata) => setMs({ metadata })));
-      loads.push(modelApi.tensors().then((tensors) => setMs({ tensors })));
       loads.push(Promise.all([modelApi.text('structure'), modelApi.text('tokenizer')])
         .then(([s, t]) => setMs({ ggufText: { structure: s.text, tokenizer: t.text } })));
     }
@@ -231,6 +323,9 @@ export function modelContext() {
   let view = '';
   if (active === 'modelpickle' && ms.pickle) view = `pickle ${ms.pickle.name} (${ms.pickleTab})`;
   else if (active === 'modeltemplate' && ms.template) view = `chat template ${ms.template.name}`;
+  else if (active === 'modelcode' && ms.code) view = `TorchScript code/${ms.code.name}`;
+  else if (active === 'modelgraph') view = 'ONNX graph';
+  else if (active === 'modelkeras') view = `Keras ${ms.kerasTab}`;
   else if (active === 'modeltensors') view = ms.tensorFocus ? `tensor ${ms.tensorFocus}` : 'tensor list';
   else if (active === 'modelmeta') view = ms.metaFocus ? `metadata key ${ms.metaFocus}` : 'metadata';
   else if (active === 'modelhex' && ms.hexFocus) view = `bytes at ${hx(ms.hexFocus.offset)}`;
@@ -268,6 +363,9 @@ function targetLabel(t: Target) {
     case 'metadata': return 'key';
     case 'template': return `${t.line}:${t.col}`;
     case 'hex': return hx(t.offset);
+    case 'code': return `line ${t.line}`;
+    case 'graph': return `node ${hx(t.offset)}`;
+    case 'keras': return t.lambda ? 'lambda' : 'config';
   }
 }
 
@@ -321,6 +419,21 @@ function OverviewPane() {
                 </div>
               ))}
             </>}
+            {o.torchScript && <>
+              <div style={section}>TorchScript code ({o.torchScript.files.length} files, {o.torchScript.lines} lines)</div>
+              {o.torchScript.files.map((f) => (
+                <div key={f.name} className="xrow link mono" style={{ padding: '0 8px', gap: 6 }}
+                     onClick={() => { showPanel('modelcode'); selectCode(f.name); }}>
+                  <span className="fname">{f.name}</span>
+                  <span className="dim" style={{ fontSize: 11 }}>{f.lines} lines</span>
+                </div>
+              ))}
+            </>}
+            {o.tensors > 0 && !o.gguf && (
+              <div className="xrow link" style={{ padding: '0 8px', fontSize: 12 }} onClick={() => showPanel('modeltensors')}>
+                {o.tensors} tensors (Tensors pane)
+              </div>
+            )}
             {o.templates.length > 0 && <>
               <div style={section}>Chat templates ({o.templates.length})</div>
               {o.templates.map((t) => (
@@ -331,6 +444,22 @@ function OverviewPane() {
                   <VerdictBadge v={t.verdict} />
                 </div>
               ))}
+            </>}
+            {o.keras && <>
+              <div style={section}>Keras</div>
+              <div className="mono link" style={{ padding: '0 8px', fontSize: 12, lineHeight: 1.6 }} onClick={() => showPanel('modelkeras')}>
+                {o.keras.layers} layers · {o.keras.lambdas} Lambda layer{o.keras.lambdas === 1 ? '' : 's'}
+                {o.keras.kerasVersion ? ` · keras ${o.keras.kerasVersion}` : ''}<br />
+                <span className="dim">{o.keras.source}</span>
+              </div>
+            </>}
+            {o.onnx && <>
+              <div style={section}>ONNX</div>
+              <div className="mono link" style={{ padding: '0 8px', fontSize: 12, lineHeight: 1.6 }} onClick={() => showPanel('modelgraph')}>
+                IR {o.onnx.irVersion} · {o.onnx.producer.trim() || 'unknown producer'}<br />
+                {o.onnx.nodes} nodes in {o.onnx.graphs} graph{o.onnx.graphs === 1 ? '' : 's'}
+                {!o.onnx.parsed && <span style={{ color: 'var(--danger)' }}> · not completely readable</span>}
+              </div>
             </>}
             {o.gguf && <>
               <div style={section}>GGUF</div>
@@ -487,10 +616,14 @@ function TensorsPane() {
     const f = filter.toLowerCase();
     return f ? rows.filter((r) => r.name.toLowerCase().includes(f) || r.type.toLowerCase() === f) : rows;
   }, [rows, filter]);
+  const allStats = useMs((s) => s.tensorStats);
   useEffect(() => { if (focus) setFilter(''); }, [focus]);
+  useEffect(() => { if (focus) loadTensorStats(focus); }, [focus]);
   const focusIndex = focus ? shown.findIndex((r) => r.name === focus) : -1;
   const listRef = useReveal(focusIndex, focus);
-  if (!o?.gguf) return <div className="pane"><div className="empty">Not a GGUF file</div></div>;
+  const sel = focus ? rows.find((r) => r.name === focus) : undefined;
+  const st = focus ? allStats[focus] : undefined;
+  if (!o?.tensors) return <div className="pane"><div className="empty">No tensors in this file</div></div>;
   return (
     <div className="pane">
       <div className="pane-header">
@@ -502,16 +635,225 @@ function TensorsPane() {
           const r = shown[i];
           return (
             <div key={r.name + i} style={style} className={'xrow link mono' + (r.name === focus ? ' active' : '')}
-                 onClick={() => { setMs({ tensorFocus: r.name }); showHex(r.offset, Math.min(r.bytes ?? 16, 256)); }}
-                 title={`${r.name}: ${r.elements} elements, data at ${hx(r.offset)}, info at ${hx(r.infoOffset)}`}>
+                 onClick={() => { setMs({ tensorFocus: r.name }); if (r.readable) showHex(r.offset, Math.min(r.bytes ?? 16, 256)); }}
+                 title={`${r.name}: ${r.elements} elements${r.readable ? `, data at ${hx(r.offset)}` : ''}${r.where ? ` (${r.where})` : ''}`}>
               <span className="fname" style={{ flex: 1 }}>{r.name}</span>
               <span className="dim" style={{ width: 130, fontSize: 11 }}>[{r.dims.join(', ')}]</span>
               <span style={{ width: 60, fontSize: 11 }}>{r.type}</span>
               <span className="dim" style={{ width: 76, fontSize: 11, textAlign: 'right' }}>{r.bytes === null ? '?' : fmtBytes(r.bytes)}</span>
-              <span className="faddr" style={{ width: 80, textAlign: 'right' }}>{hx(r.offset)}</span>
+              <span className="faddr" style={{ width: 80, textAlign: 'right' }}>{r.readable || o.gguf ? hx(r.offset) : r.where || '–'}</span>
             </div>
           );
         }} />
+      </div>
+      {sel && (
+        <div className="mono" style={{ borderTop: '1px solid var(--border)', padding: '4px 8px', fontSize: 12, lineHeight: 1.6 }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sel.name}</span>
+            <span className="dim" style={{ fontSize: 11 }}>{sel.type} [{sel.dims.join(', ')}] · {sel.elements.toLocaleString()} elements{sel.where ? ` · ${sel.where}` : ''}</span>
+            {o.pickles.length > 0 && !o.gguf && sel.infoOffset > 0 && (
+              <button className="btn ghost" style={{ marginLeft: 'auto', fontSize: 11 }}
+                      onClick={() => goTarget({ kind: 'pickle', unit: 0, offset: sel.infoOffset })}>Pickle</button>
+            )}
+          </div>
+          {!st ? <span className="dim">computing statistics…</span>
+            : st.error ? <span className="dim">no statistics: {st.error}</span>
+            : <span>
+                min {fmtNum(st.min)} · max {fmtNum(st.max)} · mean {fmtNum(st.mean)} · std {fmtNum(st.std)}
+                {st.zeros ? ` · zeros ${st.zeros} (${(100 * st.zeros / (st.count || 1)).toFixed(1)}%)` : ''}
+                {st.nan ? <span style={{ color: 'var(--danger)' }}> · NaN {st.nan}</span> : null}
+                {st.inf ? <span style={{ color: 'var(--danger)' }}> · Inf {st.inf}</span> : null}
+              </span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const fmtNum = (v: number | null | undefined) =>
+  v === null || v === undefined ? '–' : Math.abs(v) >= 1e5 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toExponential(3) : String(+v.toPrecision(6));
+
+function KerasPane() {
+  const o = useMs((s) => s.overview);
+  const k = useMs((s) => s.keras);
+  const tab = useMs((s) => s.kerasTab);
+  const focus = useMs((s) => s.kerasFocus);
+  const lambdaRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  useEffect(() => {
+    if (focus && tab === 'lambdas')
+      requestAnimationFrame(() => lambdaRefs.current[focus.path]?.scrollIntoView({ block: 'start' }));
+  }, [focus, tab]);
+  // The config line of a finding's path: the last key of the path.
+  const configLine = useMemo(() => {
+    if (!k || !focus || tab !== 'config') return undefined;
+    const keys = focus.path.match(/[A-Za-z_][\w]*/g) ?? [];
+    const last = keys[keys.length - 1];
+    if (!last) return undefined;
+    const line = k.config.split('\n').findIndex((l) => l.trimStart().startsWith(`"${last}"`));
+    return line < 0 ? undefined : { line: line + 1, seq: focus.seq };
+  }, [k, focus, tab]);
+  if (!o?.keras) return <div className="pane"><div className="empty">Not a Keras model</div></div>;
+  return (
+    <div className="pane">
+      <div className="pane-header tabs">
+        <button className={'tab' + (tab === 'report' ? ' active' : '')} onClick={() => setMs({ kerasTab: 'report' })}>Report</button>
+        <button className={'tab' + (tab === 'lambdas' ? ' active' : '')} onClick={() => setMs({ kerasTab: 'lambdas' })}>Lambdas ({o.keras.lambdas})</button>
+        <button className={'tab' + (tab === 'config' ? ' active' : '')} onClick={() => setMs({ kerasTab: 'config' })}>Config</button>
+        <span style={{ flex: 1 }} />
+        {k && <VerdictBadge v={k.verdict} />}
+      </div>
+      <div className="pane-body" style={tab === 'config' ? undefined : { overflow: 'auto' }}>
+        {!k ? <div className="empty">Loading…</div>
+          : tab === 'config' ? <CodeView text={k.config} language={pythonLanguage} scrollToLine={configLine} />
+          : tab === 'report' ? (
+            <div style={{ fontSize: 12 }}>
+              <pre className="mono" style={{ margin: 8, fontSize: 12, whiteSpace: 'pre-wrap' }}>{k.report}</pre>
+              {k.refs.filter((r) => r.verdict !== 'allowed').length > 0 && <div style={section}>Imports the config asks for</div>}
+              {k.refs.filter((r) => r.verdict !== 'allowed').map((r, i) => (
+                <div key={i} className="xrow link" style={{ height: 'auto', padding: '1px 8px', gap: 6, alignItems: 'flex-start' }}
+                     onClick={() => setMs({ kerasTab: 'config', kerasFocus: { path: r.path, seq: ++seq } })}>
+                  <span style={{ width: 70, flexShrink: 0 }}><VerdictBadge v={r.verdict} /></span>
+                  <span style={{ flex: 1, whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                    <span className="mono">{r.kind} {r.module}.{r.name}</span>
+                    <div className="dim" style={{ fontSize: 11 }}>{r.path}{r.why ? ` · ${r.why}` : ''}</div>
+                  </span>
+                </div>
+              ))}
+            </div>)
+          : (
+            <div>
+              {k.lambdas.length === 0 && <div className="empty">No Lambda layers</div>}
+              {k.lambdas.map((l) => (
+                <div key={l.path} ref={(el) => { lambdaRefs.current[l.path] = el; }} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <div className="pane-header" style={{ gap: 6 }}>
+                    <span className="mono" style={{ fontSize: 12 }}>{l.layer || '?'}</span>
+                    <span className="dim" style={{ fontSize: 11 }}>{l.path}{l.python ? ` · Python ${l.python}` : ''}{l.bytes ? ` · ${l.bytes} B` : ''}</span>
+                    <span style={{ flex: 1 }} />
+                    <VerdictBadge v={l.verdict} />
+                  </div>
+                  {l.error ? <div style={{ padding: 8, fontSize: 12, color: 'var(--warn)' }}>{l.error}</div> : <>
+                    {l.reasons.length > 0 && <div style={{ padding: '4px 8px', fontSize: 12, color: 'var(--danger)' }}>{l.reasons.join(' · ')}</div>}
+                    <pre className="mono" style={{ margin: 0, padding: 8, fontSize: 12 }}>{l.listing}</pre>
+                  </>}
+                </div>
+              ))}
+            </div>)}
+      </div>
+    </div>
+  );
+}
+
+function GraphPane() {
+  const o = useMs((s) => s.overview);
+  const text = useMs((s) => s.graph);
+  const focus = useMs((s) => s.graphFocus);
+  const scrollToLine = useMemo(() => {
+    if (!focus || !text) return undefined;
+    const tag = `@0x${focus.offset.toString(16)}`;
+    const line = text.split('\n').findIndex((l) => l.endsWith(tag));
+    return line < 0 ? undefined : { line: line + 1, seq: focus.seq };
+  }, [focus, text]);
+  // Nodes with findings.
+  const marks = useMemo<TextMark[]>(() => {
+    if (!o || !text) return [];
+    const bad = new Map<string, string>();
+    for (const f of o.findings)
+      if (f.target.kind === 'graph' && f.severity !== 'info') bad.set(`@0x${f.target.offset.toString(16)}`, `${f.severity}: ${f.message}`);
+    const out: TextMark[] = [];
+    text.split('\n').forEach((l, i) => {
+      const at = l.lastIndexOf('@0x');
+      const title = at >= 0 ? bad.get(l.slice(at)) : undefined;
+      if (title) out.push({ line: i + 1, col: l.length - l.trimStart().length, len: Math.max(1, at - (l.length - l.trimStart().length) - 2), title, className: 'cm-text-mark' });
+    });
+    return out;
+  }, [o, text]);
+  if (!o?.onnx) return <div className="pane"><div className="empty">Not an ONNX model</div></div>;
+  return (
+    <div className="pane">
+      <div className="pane-header">
+        <span className="mono" style={{ fontSize: 12 }}>{o.onnx.nodes} nodes</span>
+        <span style={{ flex: 1 }} />
+        <VerdictBadge v={o.verdict} />
+      </div>
+      <div className="pane-body">
+        {text ? <CodeView text={text} language={pythonLanguage} marks={marks} scrollToLine={scrollToLine} />
+              : <div className="empty">Loading…</div>}
+      </div>
+    </div>
+  );
+}
+
+function CodePane() {
+  const o = useMs((s) => s.overview);
+  const ts = useMs((s) => s.ts);
+  const name = useMs((s) => s.codeName);
+  const code = useMs((s) => s.code);
+  const tab = useMs((s) => s.codeTab);
+  const focus = useMs((s) => s.codeFocus);
+  // Lines of this file that use a name judged unknown or dangerous.
+  const marks = useMemo<TextMark[]>(() => {
+    if (!ts || !code) return [];
+    const lines = code.text.split('\n');
+    const out: TextMark[] = [];
+    for (const c of ts.calls) {
+      if (c.verdict === 'allowed') continue;
+      for (const site of c.sites) {
+        if (site.file !== code.name) continue;
+        const text = lines[site.line - 1] ?? '';
+        const short = c.name.split('.').pop() ?? c.name;
+        let col = text.indexOf(c.name);
+        let len = c.name.length;
+        if (col < 0) { col = text.indexOf(short); len = short.length; }
+        if (col < 0) { col = 0; len = Math.max(1, text.length); }
+        out.push({ line: site.line, col, len, title: `${c.verdict}: ${c.name} (${c.why})`, className: 'cm-text-mark' });
+      }
+    }
+    return out;
+  }, [ts, code]);
+  if (!o?.torchScript) return <div className="pane"><div className="empty">Not a TorchScript archive</div></div>;
+  return (
+    <div className="pane">
+      <div className="pane-header tabs">
+        <button className={'tab' + (tab === 'code' ? ' active' : '')} onClick={() => setMs({ codeTab: 'code' })}>Code</button>
+        <button className={'tab' + (tab === 'calls' ? ' active' : '')} onClick={() => setMs({ codeTab: 'calls' })}>Calls{ts ? ` (${ts.calls.length})` : ''}</button>
+        <button className={'tab' + (tab === 'report' ? ' active' : '')} onClick={() => setMs({ codeTab: 'report' })}>Report</button>
+        <span style={{ flex: 1 }} />
+        {tab === 'code' && (
+          <select value={name} onChange={(e) => selectCode(e.target.value)} style={{ maxWidth: 320 }}>
+            {o.torchScript.files.map((f) => <option key={f.name} value={f.name}>{f.name} ({f.lines})</option>)}
+          </select>
+        )}
+        {ts && <VerdictBadge v={ts.verdict} />}
+      </div>
+      <div className="pane-body" style={tab === 'code' ? undefined : { overflow: 'auto' }}>
+        {tab === 'code' ? (code ? <CodeView text={code.text} language={pythonLanguage} marks={marks}
+                                            scrollToLine={focus ?? undefined} />
+                                : <div className="empty">Loading…</div>)
+          : tab === 'report' ? <pre className="mono" style={{ margin: 8, fontSize: 12 }}>{ts?.report ?? '…'}</pre>
+          : <div style={{ fontSize: 12 }}>
+              {ts?.methods.filter((m) => m.name === '__setstate__').map((m, i) => (
+                <div key={'s' + i} className="xrow link" style={{ padding: '0 8px', gap: 6 }}
+                     onClick={() => selectCode(m.file, m.line)} title="Runs while the model is loaded">
+                  <span style={{ color: 'var(--warn)', width: 70, fontSize: 11 }}>at load</span>
+                  <span className="mono fname">{m.cls}.__setstate__</span>
+                  <span className="dim mono" style={{ fontSize: 11 }}>{m.file}:{m.line}</span>
+                </div>
+              ))}
+              {ts?.calls.map((c) => (
+                <div key={c.name} className="xrow link" style={{ height: 'auto', padding: '1px 8px', gap: 6, alignItems: 'flex-start' }}
+                     onClick={() => c.sites[0] && selectCode(c.sites[0].file, c.sites[0].line)}
+                     title={c.sites.map((x) => `${x.file}:${x.line}`).join('\n')}>
+                  <span style={{ width: 70, flexShrink: 0 }}><VerdictBadge v={c.verdict} /></span>
+                  <span className="dim" style={{ width: 100, flexShrink: 0, fontSize: 11 }}>{c.kind}</span>
+                  <span style={{ flex: 1, whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                    <span className="mono">{c.name}</span>
+                    {c.atLoad && <span style={{ color: 'var(--warn)', fontSize: 11 }}> · at load</span>}
+                    {c.verdict !== 'allowed' && <div className="dim" style={{ fontSize: 11 }}>{c.why}</div>}
+                  </span>
+                  <span className="dim mono" style={{ fontSize: 11, flexShrink: 0 }}>{c.count}×</span>
+                </div>
+              ))}
+            </div>}
       </div>
     </div>
   );
@@ -682,16 +1024,57 @@ const components = {
   modelpickle: () => <PicklePane />,
   modelmeta: () => <MetadataPane />,
   modeltensors: () => <TensorsPane />,
+  modelcode: () => <CodePane />,
+  modelgraph: () => <GraphPane />,
+  modelkeras: () => <KerasPane />,
   modelggufinfo: () => <GgufTextPane />,
   modeltemplate: () => <TemplatePane />,
   modelhex: () => <HexPaneModel />,
   agent: () => <AgentPane />,
 };
 
-function defaultLayout(a: DockviewApi, gguf: boolean) {
+export type ModelLayout = 'gguf' | 'pickle' | 'torchscript' | 'tensors' | 'onnx' | 'keras';
+
+export function modelLayoutFor(format: string): ModelLayout {
+  if (format === 'GGUF') return 'gguf';
+  if (format.startsWith('TorchScript')) return 'torchscript';
+  if (format === 'safetensors') return 'tensors';
+  if (format === 'ONNX') return 'onnx';
+  if (format.startsWith('Keras') || format === 'HDF5') return 'keras';
+  return 'pickle';
+}
+
+function sideLayout(a: DockviewApi, main: string, w: number) {
+  a.addPanel({ id: 'modeloverview', component: 'modeloverview', title: 'Overview', position: { referencePanel: main, direction: 'left' } });
+  a.addPanel({ id: 'modelhex', component: 'modelhex', title: 'Hex', position: { referencePanel: main, direction: 'right' } });
+  a.addPanel({ id: 'agent', component: 'agent', title: 'Agent', position: { referencePanel: 'modelhex', direction: 'below' }, initialHeight: 340 });
+  a.getPanel('modeloverview')?.group.api.setSize({ width: Math.round(w * 0.28) });
+  a.getPanel('modelhex')?.group.api.setSize({ width: Math.round(w * 0.32) });
+}
+
+function defaultLayout(a: DockviewApi, kind: ModelLayout) {
   a.clear();
   const w = a.width || window.innerWidth;
-  if (gguf) {
+  if (kind === 'torchscript') {
+    a.addPanel({ id: 'modelcode', component: 'modelcode', title: 'Code' });
+    a.addPanel({ id: 'modelpickle', component: 'modelpickle', title: 'Pickle', position: { referencePanel: 'modelcode', direction: 'within' } });
+    a.addPanel({ id: 'modeltensors', component: 'modeltensors', title: 'Tensors', position: { referencePanel: 'modelcode', direction: 'within' } });
+    sideLayout(a, 'modelcode', w);
+    a.getPanel('modelcode')?.api.setActive();
+  } else if (kind === 'keras') {
+    a.addPanel({ id: 'modelkeras', component: 'modelkeras', title: 'Keras' });
+    sideLayout(a, 'modelkeras', w);
+    a.getPanel('modelkeras')?.api.setActive();
+  } else if (kind === 'onnx') {
+    a.addPanel({ id: 'modelgraph', component: 'modelgraph', title: 'Graph' });
+    a.addPanel({ id: 'modeltensors', component: 'modeltensors', title: 'Tensors', position: { referencePanel: 'modelgraph', direction: 'within' } });
+    sideLayout(a, 'modelgraph', w);
+    a.getPanel('modelgraph')?.api.setActive();
+  } else if (kind === 'tensors') {
+    a.addPanel({ id: 'modeltensors', component: 'modeltensors', title: 'Tensors' });
+    sideLayout(a, 'modeltensors', w);
+    a.getPanel('modeltensors')?.api.setActive();
+  } else if (kind === 'gguf') {
     a.addPanel({ id: 'modeltemplate', component: 'modeltemplate', title: 'Chat Template' });
     a.addPanel({ id: 'modelmeta', component: 'modelmeta', title: 'Metadata', position: { referencePanel: 'modeltemplate', direction: 'within' } });
     a.addPanel({ id: 'modeltensors', component: 'modeltensors', title: 'Tensors', position: { referencePanel: 'modeltemplate', direction: 'within' } });
@@ -704,6 +1087,7 @@ function defaultLayout(a: DockviewApi, gguf: boolean) {
     a.getPanel('modeltemplate')?.api.setActive();
   } else {
     a.addPanel({ id: 'modelpickle', component: 'modelpickle', title: 'Pickle' });
+    a.addPanel({ id: 'modeltensors', component: 'modeltensors', title: 'Tensors', position: { referencePanel: 'modelpickle', direction: 'within' } });
     a.addPanel({ id: 'modeloverview', component: 'modeloverview', title: 'Overview', position: { referencePanel: 'modelpickle', direction: 'left' } });
     a.addPanel({ id: 'modelhex', component: 'modelhex', title: 'Hex', position: { referencePanel: 'modelpickle', direction: 'right' } });
     a.addPanel({ id: 'agent', component: 'agent', title: 'Agent', position: { referencePanel: 'modelhex', direction: 'below' }, initialHeight: 340 });
@@ -714,8 +1098,9 @@ function defaultLayout(a: DockviewApi, gguf: boolean) {
   a.getPanel('modeloverview')?.api.setActive();
 }
 
-export function ModelDock({ gguf }: { gguf: boolean }) {
-  const layoutKey = gguf ? 'kw.layout.model.gguf.v1' : 'kw.layout.model.pickle.v1';
+export function ModelDock({ format }: { format: string }) {
+  const kind = modelLayoutFor(format);
+  const layoutKey = `kw.layout.model.${kind}.v2`;
   useEffect(() => () => { dockApi = null; }, []);
   const onReady = (e: DockviewReadyEvent) => {
     dockApi = e.api;
@@ -724,7 +1109,7 @@ export function ModelDock({ gguf }: { gguf: boolean }) {
       const saved = localStorage.getItem(layoutKey);
       if (saved) { e.api.fromJSON(JSON.parse(saved)); restored = e.api.panels.length > 0; }
     } catch { restored = false; }
-    if (!restored) defaultLayout(e.api, gguf);
+    if (!restored) defaultLayout(e.api, kind);
     e.api.onDidLayoutChange(() => {
       try { localStorage.setItem(layoutKey, JSON.stringify(e.api.toJSON())); } catch { /* ignore */ }
     });

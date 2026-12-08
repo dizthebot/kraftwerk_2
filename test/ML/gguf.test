@@ -5,6 +5,7 @@
 # RUN: kraftwerk-model %t/good-be.gguf | FileCheck %s --check-prefix=BE
 # RUN: kraftwerk-model %t/good-v1.gguf | FileCheck %s --check-prefix=V1
 # RUN: kraftwerk-model %t/no-template.gguf | FileCheck %s --check-prefix=NOTPL
+# RUN: kraftwerk-model %t/good.gguf --emit=stats | FileCheck %s --check-prefix=STATS
 # RUN: kraftwerk-model %t/good.gguf --emit=metadata --max-items=3 | FileCheck %s --check-prefix=META
 # RUN: kraftwerk-model %t/good.gguf --emit=tensors | FileCheck %s --check-prefix=TENS
 # RUN: kraftwerk-model %t/good.gguf --emit=structure | FileCheck %s --check-prefix=STRUCT
@@ -89,3 +90,13 @@
 # VISION-NEXT: 2 layers (0-1): 2 tensors: attn_qkv.weight ln1.weight
 # VISION-NEXT: 1 layer (2): +extra.weight
 # VISION-NEXT: outside the layers: v.patch_embd.weight
+
+# Each tensor's bytes are (index + 1): F16 0x0101, F32 0x02020202, Q8_0
+# with scale f16(0x0303) and quants 3.
+# STATS: tensors: 19, 78656 elements, 98192 bytes
+# STATS-NEXT: token_embd.weight F16 [64, 100]
+# STATS-NEXT: min 1.53184e-05 max 1.53184e-05 mean 1.53184e-05 std 0
+# STATS-NEXT: blk.0.attn_norm.weight F32
+# STATS-NEXT: min 9.55147e-38 max 9.55147e-38
+# STATS-NEXT: blk.0.attn_q.weight Q8_0 [64, 64]
+# STATS-NEXT: min 0.000137866 max 0.000137866 mean 0.000137866 std 0

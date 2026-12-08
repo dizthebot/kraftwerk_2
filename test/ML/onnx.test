@@ -1,0 +1,67 @@
+# ONNX models encoded by our own writer: graph with a subgraph and a local
+# function, external data paths, custom operator domains, graph errors,
+# initializer sizes and statistics, truncation.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-onnx.py %t
+# RUN: kraftwerk-model %t/good.onnx | FileCheck %s --check-prefix=GOOD
+# RUN: kraftwerk-model %t/good.onnx --emit=graph | FileCheck %s --check-prefix=GRAPH
+# RUN: kraftwerk-model %t/good.onnx --emit=stats | FileCheck %s --check-prefix=STATS
+# RUN: kraftwerk-model %t/external.onnx | FileCheck %s --check-prefix=EXT
+# RUN: not kraftwerk-model %t/external.onnx --fail-on=dangerous > /dev/null
+# RUN: kraftwerk-model %t/custom.onnx | FileCheck %s --check-prefix=CUSTOM
+# RUN: kraftwerk-model %t/graph-errors.onnx | FileCheck %s --check-prefix=BAD
+# RUN: kraftwerk-model %t/truncated.onnx | FileCheck %s --check-prefix=TRUNC
+
+# GOOD: format: ONNX
+# GOOD-NEXT: ir_version: 9
+# GOOD-NEXT: producer: kraftwerk-test 1.0
+# GOOD-NEXT: opsets: ai.onnx 17, local 1
+# GOOD-NEXT: metadata author: 'test'
+# GOOD-NEXT: graph: 'main', 1 inputs, 1 outputs, 11 nodes, 3 initializers, 2 subgraphs, 1 functions
+# GOOD-NEXT: input x: F32[batch, 4]
+# GOOD-NEXT: output out: F32[batch, 3]
+# GOOD-NEXT: operators: Add x1, Constant x1,
+# GOOD-NEXT: verdict: allowed (ONNX holds no code
+# GOOD-NOT: findings
+
+# GRAPH: input %x: F32[batch, 4]
+# GRAPH-NEXT: init %W: F32[4, 3]
+# GRAPH: %h = MatMul 'mm'(%x, %W)
+# GRAPH: %s = ReduceSum(%z) {keepdims=0}
+# GRAPH: %r = If 'branch'(%cond)
+# GRAPH-NEXT: then_branch: graph 'then' {
+# GRAPH-NEXT: %t_out = Identity(%z)
+# GRAPH: else_branch: graph 'else' {
+# GRAPH-NEXT: %e_out = Neg(%z)
+# GRAPH: %out = local.MyScale(%r)
+# GRAPH-NEXT: return %out: F32[batch, 3]
+# GRAPH: function local.MyScale(%a) {
+# GRAPH: %two = Constant() {value_float=2}
+# GRAPH-NEXT: %b = Mul(%a, %two)
+
+# STATS: tensors: 3, 16 elements, 64 bytes
+# STATS-NEXT: W F32 [4, 3] at 0x{{[0-9a-f]+}} (48 bytes)
+# STATS-NEXT: min 0 max 11 mean 5.5 std 3.45205 zeros 1 (8.3%)
+# STATS-NEXT: B F32 [3] at 0x{{[0-9a-f]+}} (12 bytes) float_data
+# STATS-NEXT: min -0.5 max 1 mean 0.333333 std 0.62361
+# STATS-NEXT: zero F32 [] at
+
+# EXT: verdict: dangerous
+# EXT-DAG: info: tensor 'a': data in the external file 'weights.bin' (offset 0, length 16)
+# EXT-DAG: error: tensor 'b': external data location '../../../../etc/passwd' leaves the model's directory ('..'): loading the model reads that file
+# EXT-DAG: error: tensor 'c': external data location '/etc/shadow' is an absolute path
+# EXT-DAG: error: tensor 'c': 16 bytes by shape, external data length 12
+
+# CUSTOM: verdict: unknown
+# CUSTOM-DAG: warning: node Backdoor: operator domain 'com.evil' is no standard or onnxruntime domain
+# CUSTOM-DAG: warning: node PyReverse: onnxruntime-extensions runs a Python function the loading program registered
+# CUSTOM-NOT: node Gelu
+
+# BAD-DAG: error: graph output 'missing' is never produced
+# BAD-DAG: warning: node Relu: input 'later' is computed by a later node
+# BAD-DAG: error: node Add: input 'ghost' is defined nowhere
+# BAD-DAG: error: node Neg: output 'b' is produced twice
+# BAD-DAG: warning: node Gelu: domain 'com.microsoft' has no opset import
+# BAD-DAG: error: tensor 'short': F32[2, 2] needs 16 bytes, raw_data holds 12
+
+# TRUNC: format: ONNX
+# TRUNC: error: malformed protobuf in the model

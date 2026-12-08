@@ -4285,6 +4285,46 @@ void addRoutes(httplib::Server &svr) {
     if (v.kind() == json::Value::Null) return sendError(res, "not a GGUF file", 404);
     sendJson(res, std::move(v));
   });
+  svr.Get("/api/model/tensors", [](const httplib::Request &, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    sendJson(res, m->tensors());
+  });
+  svr.Get("/api/model/tensor-stats", [](const httplib::Request &req, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    json::Value v = m->tensorStats(req.get_param_value("name"));
+    if (v.kind() == json::Value::Null) return sendError(res, "no such tensor", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get("/api/model/keras", [](const httplib::Request &, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    json::Value v = m->keras();
+    if (v.kind() == json::Value::Null) return sendError(res, "not a Keras model", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get("/api/model/onnx/graph", [](const httplib::Request &, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    json::Value v = m->onnxGraph();
+    if (v.kind() == json::Value::Null) return sendError(res, "not an ONNX model", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get("/api/model/torchscript", [](const httplib::Request &, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    json::Value v = m->torchScript();
+    if (v.kind() == json::Value::Null) return sendError(res, "not a TorchScript archive", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get("/api/model/code", [](const httplib::Request &req, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    json::Value v = m->codeFile(req.get_param_value("file"));
+    if (v.kind() == json::Value::Null) return sendError(res, "no such code file", 404);
+    sendJson(res, std::move(v));
+  });
   svr.Get("/api/model/template", [](const httplib::Request &req, httplib::Response &res) {
     auto m = state.currentModel();
     if (!m) return sendError(res, "no model file is open", 409);

@@ -4,6 +4,8 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
+
+#include <cmath>
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -84,7 +86,7 @@ bool ModelSession::looksLikeModel(StringRef path) {
   StringRef ext = llvm::sys::path::extension(path);
   static const char *exts[] = {".pkl", ".pickle", ".pt", ".pth", ".ckpt",
                                ".bin", ".npy", ".npz", ".joblib", ".gguf",
-                               ".sav", ".dat", ".model", ".safetensors"};
+                               ".sav", ".dat", ".model", ".safetensors", ".onnx", ".keras", ".h5", ".hdf5"};
   bool known = false;
   for (const char *e : exts)
     known |= ext.equals_insensitive(e);
@@ -116,6 +118,7 @@ ModelSession::open(const std::string &path) {
   s->filePath = path;
   s->buffer = std::move(*buf);
   s->model = analyzeModelFile(s->bytes(), path);
+  s->tensorTable = modelTensors(s->model);
   s->openDatabase();
   return s;
 }
@@ -196,11 +199,63 @@ json::Value ModelSession::overview() const {
                      c.why.empty() ? "" : " (" + c.why + ")")
                  .str()});
   }
-  for (const Finding &f : m.findings)
+  for (const Finding &f : m.findings) {
+    // "code/FILE:LINE: ..." from the TorchScript code analysis.
+    StringRef msg = f.message;
+    if (m.torchScript && msg.starts_with("code/")) {
+      StringRef rest = msg.drop_front(5);
+      size_t colon = rest.find(':');
+      unsigned line = 0;
+      if (colon != StringRef::npos &&
+          !rest.substr(colon + 1).take_while(llvm::isDigit).getAsInteger(10, line)) {
+        findings.push_back(finding(
+            f.offset, f.severity, f.message,
+            json::Object{{"kind", "code"}, {"file", u8(rest.take_front(colon))},
+                         {"line", int64_t(line)}}));
+        continue;
+      }
+    }
+    if (m.keras) {
+      // The JSON path in the message: a Lambda opens its code, anything
+      // else the config.
+      size_t p = msg.find("$.");
+      if (p == StringRef::npos)
+        p = msg.find("($)");
+      if (p != StringRef::npos) {
+        StringRef path = msg.substr(p).take_until(
+            [](char c) { return c == ' ' || c == ')' || c == ':'; });
+        bool isLambda = msg.starts_with("Lambda layer");
+        findings.push_back(finding(
+            f.offset, f.severity, f.message,
+            json::Object{{"kind", "keras"},
+                         {"path", u8(path)},
+                         {"lambda", isLambda}}));
+        continue;
+      }
+    }
+    if (m.onnx) {
+      // A tensor's finding opens the tensor, a node's its graph line.
+      size_t p = msg.find("tensor '");
+      if (p != StringRef::npos && p < 2) {
+        StringRef rest = msg.substr(p + 8);
+        findings.push_back(finding(
+            f.offset, f.severity, f.message,
+            json::Object{{"kind", "tensor"},
+                         {"name", u8(rest.take_front(rest.find('\'')))}}));
+        continue;
+      }
+      if (msg.starts_with("node ")) {
+        findings.push_back(finding(
+            f.offset, f.severity, f.message,
+            json::Object{{"kind", "graph"}, {"offset", int64_t(f.offset)}}));
+        continue;
+      }
+    }
     findings.push_back(finding(
         f.offset, f.severity, f.message,
         m.gguf ? ggufTarget(*m.gguf, f)
                : json::Object{{"kind", "hex"}, {"offset", int64_t(f.offset)}}));
+  }
   for (const ModelFile::ChatTemplate &t : m.templates) {
     templates.push_back(json::Object{{"name", u8(t.name)},
                                      {"length", int64_t(t.text.size())},
@@ -230,7 +285,8 @@ json::Value ModelSession::overview() const {
                  {"format", u8(m.format)},
                  {"size", int64_t(buffer->getBufferSize())},
                  {"verdict", verdictName(m.verdict)},
-                 {"noCode", m.noCode() && m.templates.empty()},
+                 {"noCode", m.noCode() && m.templates.empty() && !m.onnx &&
+                                !m.torchScript && !m.keras},
                  {"summary", u8(capture([&](llvm::raw_ostream &os) {
                     printModelSummary(m, os);
                   }))},
@@ -243,6 +299,36 @@ json::Value ModelSession::overview() const {
                            m.format.find("TorchScript") != std::string::npos)) {
     o["weightsOnly"] = m.weightsOnlyLoads;
     o["weightsOnlyReject"] = u8(m.weightsOnlyReject);
+  }
+  o["tensors"] = int64_t(tensorTable.size());
+  if (m.torchScript) {
+    const ts::Report &r = *m.torchScript;
+    json::Array files;
+    for (const ts::CodeFile &f : r.files)
+      files.push_back(json::Object{
+          {"name", u8(f.name)},
+          {"lines", int64_t(StringRef(f.text).count('\n'))},
+          {"bytes", int64_t(f.text.size())}});
+    o["torchScript"] = json::Object{{"files", std::move(files)},
+                                    {"lines", int64_t(r.lines)},
+                                    {"classes", int64_t(r.classes.size())},
+                                    {"verdict", verdictName(r.verdict)}};
+  }
+  if (m.keras)
+    o["keras"] = json::Object{{"lambdas", int64_t(m.keras->lambdas.size())},
+                              {"layers", int64_t(m.keras->layers.size())},
+                              {"source", u8(m.keras->source)},
+                              {"kerasVersion", u8(m.keras->kerasVersion)}};
+  if (m.onnx) {
+    unsigned nodes = 0;
+    for (const onnx::Graph &g : m.onnx->graphs)
+      nodes += g.nodes.size();
+    o["onnx"] = json::Object{{"irVersion", m.onnx->irVersion},
+                             {"producer", u8(m.onnx->producer + " " +
+                                             m.onnx->producerVersion)},
+                             {"nodes", int64_t(nodes)},
+                             {"graphs", int64_t(m.onnx->graphs.size())},
+                             {"parsed", m.onnx->parsed}};
   }
   if (m.gguf) {
     const GgufFile &g = *m.gguf;
@@ -362,6 +448,161 @@ json::Value ModelSession::ggufTensors() const {
                     : nullptr}});
   }
   return arr;
+}
+
+json::Value ModelSession::tensors() const {
+  json::Array arr;
+  for (const TensorInfo &t : tensorTable) {
+    json::Array dims;
+    for (int64_t d : t.shape)
+      dims.push_back(d);
+    bool sized = t.bytes || !t.elements;
+    arr.push_back(json::Object{
+        {"name", u8(t.name)},
+        {"dims", std::move(dims)},
+        {"type", u8(t.dtype)},
+        {"elements", int64_t(t.elements)},
+        {"bytes", sized ? json::Value(int64_t(t.bytes)) : nullptr},
+        {"offset", int64_t(t.offset)},
+        {"infoOffset", int64_t(t.infoOffset)},
+        {"readable", t.readable},
+        {"where", u8(t.where)},
+        {"bpw", sized && t.elements
+                    ? json::Value(double(t.bytes) * 8 / double(t.elements))
+                    : nullptr}});
+  }
+  return arr;
+}
+
+json::Value ModelSession::tensorStats(StringRef name) const {
+  for (const TensorInfo &t : tensorTable) {
+    if (t.name != name)
+      continue;
+    TensorStats st = ml::tensorStats(bytes(), t);
+    if (!st.ok)
+      return json::Object{{"name", u8(t.name)}, {"error", u8(st.error)}};
+    // JSON has no NaN/Inf: such fields are null.
+    auto num = [](double v) -> json::Value {
+      return std::isfinite(v) ? json::Value(v) : json::Value(nullptr);
+    };
+    return json::Object{{"name", u8(t.name)},
+                        {"count", int64_t(st.count)},
+                        {"nan", int64_t(st.nan)},
+                        {"inf", int64_t(st.inf)},
+                        {"zeros", int64_t(st.zeros)},
+                        {"min", num(st.min)},
+                        {"max", num(st.max)},
+                        {"mean", num(st.mean)},
+                        {"std", num(st.stddev)}};
+  }
+  return nullptr;
+}
+
+json::Value ModelSession::torchScript() const {
+  if (!model.torchScript)
+    return nullptr;
+  const ts::Report &r = *model.torchScript;
+  auto site = [&](ts::Site s) {
+    return json::Object{{"file", u8(r.files[s.file].name)},
+                        {"line", int64_t(s.line)}};
+  };
+  json::Array calls, methods, findings;
+  for (const ts::Call &c : r.calls) {
+    json::Array sites;
+    for (ts::Site x : c.sites)
+      sites.push_back(site(x));
+    calls.push_back(json::Object{{"name", u8(c.name)},
+                                 {"kind", c.kind},
+                                 {"verdict", verdictName(c.verdict)},
+                                 {"why", u8(c.why)},
+                                 {"count", int64_t(c.count)},
+                                 {"atLoad", c.atLoad},
+                                 {"sites", std::move(sites)}});
+  }
+  for (const ts::Method &mt : r.methods) {
+    json::Object o = site({mt.file, mt.line});
+    o["cls"] = u8(mt.cls);
+    o["name"] = u8(mt.name);
+    methods.push_back(std::move(o));
+  }
+  for (const ts::CodeFinding &f : r.findings) {
+    json::Object o = site(f.at);
+    o["severity"] = sevName(f.severity);
+    o["message"] = u8(f.message);
+    findings.push_back(std::move(o));
+  }
+  return json::Object{{"verdict", verdictName(r.verdict)},
+                      {"lines", int64_t(r.lines)},
+                      {"classes", int64_t(r.classes.size())},
+                      {"calls", std::move(calls)},
+                      {"methods", std::move(methods)},
+                      {"findings", std::move(findings)},
+                      {"report", u8(capture([&](llvm::raw_ostream &os) {
+                         ts::printReport(r, os, 500);
+                       }))}};
+}
+
+json::Value ModelSession::keras() const {
+  if (!model.keras)
+    return nullptr;
+  const keras::Report &r = *model.keras;
+  json::Array lambdas, refs;
+  for (const keras::Lambda &l : r.lambdas) {
+    std::string listing;
+    if (l.code)
+      listing = capture(
+          [&](llvm::raw_ostream &os) { py::disassemble(*l.code->code, os); });
+    json::Array names, reasons;
+    for (const std::string &n : l.report.names)
+      names.push_back(u8(n));
+    for (const std::string &x : l.report.reasons)
+      reasons.push_back(u8(x));
+    lambdas.push_back(json::Object{
+        {"layer", u8(l.layer)},
+        {"path", u8(l.path)},
+        {"bytes", int64_t(l.codeBytes)},
+        {"error", u8(l.error)},
+        {"python", l.code ? py::guessVersion(*l.code->code) : ""},
+        {"verdict", verdictName(l.code ? l.report.verdict : Verdict::Unknown)},
+        {"names", std::move(names)},
+        {"reasons", std::move(reasons)},
+        {"listing", u8(listing)}});
+  }
+  for (const keras::Ref &x : r.refs)
+    refs.push_back(json::Object{{"path", u8(x.path)},
+                                {"module", u8(x.module)},
+                                {"name", u8(x.name)},
+                                {"kind", x.kind},
+                                {"verdict", verdictName(x.verdict)},
+                                {"why", u8(x.why)}});
+  return json::Object{
+      {"source", u8(r.source)},
+      {"kerasVersion", u8(r.kerasVersion)},
+      {"modelClass", u8(r.modelClass)},
+      {"layers", int64_t(r.layers.size())},
+      {"verdict", verdictName(r.verdict)},
+      {"lambdas", std::move(lambdas)},
+      {"refs", std::move(refs)},
+      {"report", u8(capture(
+                     [&](llvm::raw_ostream &os) { keras::printReport(r, os); }))},
+      {"config", u8(r.config)}};
+}
+
+json::Value ModelSession::onnxGraph() const {
+  if (!model.onnx)
+    return nullptr;
+  return json::Object{{"text", u8(capture([&](llvm::raw_ostream &os) {
+                         onnx::printGraph(*model.onnx, os);
+                       }))}};
+}
+
+json::Value ModelSession::codeFile(StringRef name) const {
+  if (!model.torchScript)
+    return nullptr;
+  for (const ts::CodeFile &f : model.torchScript->files)
+    if (f.name == name)
+      return json::Object{{"name", u8(f.name)}, {"text", u8(f.text)}};
+  return nullptr;
 }
 
 json::Value ModelSession::ggufText(StringRef view) const {

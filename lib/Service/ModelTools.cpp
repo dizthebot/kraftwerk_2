@@ -169,6 +169,61 @@ json::Array kraftwerk::service::modelToolSchemas() {
       schema({{"name", prop("string", "template name (default: the "
                                       "default template)")}},
              {})));
+  arr.push_back(mk(
+      "torchscript_code",
+      "TorchScript archives: the code in code/ (it runs: __setstate__ while "
+      "loading, forward when used). Without 'file': files, classes, "
+      "__setstate__ methods and every operator, class and name the code "
+      "uses with a verdict. With 'file': that file's text with line numbers.",
+      schema({{"file", prop("string", "code file relative to code/, e.g. "
+                                      "__torch__/a/b.py")},
+              {"from_line", prop("integer", "first line (default 1)")},
+              {"max_lines", prop("integer", "at most this many lines "
+                                            "(default 400)")},
+              {"grep", prop("string", "only lines containing this text")}},
+             {})));
+  arr.push_back(mk(
+      "keras_config",
+      "Keras models (.keras, legacy .h5): layers, Lambda layers with the "
+      "names their code uses, and every module attribute the config makes "
+      "Keras import, with verdicts. With 'grep': matching lines of the "
+      "pretty-printed config instead.",
+      schema({{"grep", prop("string", "only config lines containing this "
+                                      "text")}},
+             {})));
+  arr.push_back(mk(
+      "keras_lambdas",
+      "Keras Lambda layers: each function's marshaled Python bytecode "
+      "disassembled (Python 3.14; other versions: names, locals and "
+      "constants), with a verdict.",
+      schema({{"layer", prop("string", "only the Lambda layer with this "
+                                       "name")}},
+             {})));
+  arr.push_back(mk(
+      "onnx_graph",
+      "ONNX models: the graph as text, one line per node (outputs = "
+      "domain.OpType 'name'(inputs) {attributes} @file offset), subgraphs "
+      "indented, local functions after it.",
+      schema({{"grep", prop("string", "only lines containing this text")},
+              {"from_line", prop("integer", "first line (default 1)")},
+              {"max_lines", prop("integer", "at most this many lines "
+                                            "(default 400)")}},
+             {})));
+  arr.push_back(mk(
+      "tensor_list",
+      "Tensors of any model file (safetensors, PyTorch state dicts by name, "
+      "GGUF): name, dtype, shape, file offset and bytes.",
+      schema({{"filter", prop("string", "substring of the name")}}, {})));
+  arr.push_back(mk(
+      "tensor_stats",
+      "Value statistics of tensors read from the file: min, max, mean, "
+      "standard deviation, zero/NaN/Inf counts (F64/F32/F16/BF16/FP8, "
+      "integers, GGUF Q8_0).",
+      schema({{"filter", prop("string", "substring of the name (default: "
+                                        "all)")},
+              {"max_tensors", prop("integer", "at most this many tensors "
+                                              "(default 50)")}},
+             {})));
   arr.push_back(mk("hexdump", "Hex dump of file bytes.",
                    schema({{"offset", prop("integer", "file offset")},
                            {"length", prop("integer", "bytes (default 256, "
@@ -360,6 +415,115 @@ std::string kraftwerk::service::runModelTool(ModelToolContext &ctx,
     });
   }
 
+  if (name == "torchscript_code") {
+    if (!m.torchScript)
+      return "error: not a TorchScript archive (format: " + m.format + ")";
+    const ts::Report &r = *m.torchScript;
+    std::string file = str("file");
+    if (file.empty())
+      return capture([&](llvm::raw_ostream &os) {
+        ts::printReport(r, os, 200);
+      });
+    for (const ts::CodeFile &f : r.files) {
+      if (f.name != file)
+        continue;
+      int64_t from = std::max<int64_t>(1, num("from_line", 1));
+      int64_t max = std::max<int64_t>(1, num("max_lines", 400));
+      std::string grep = str("grep"), out;
+      llvm::SmallVector<StringRef, 0> lines;
+      StringRef(f.text).split(lines, '\n');
+      int64_t shown = 0;
+      for (int64_t k = from - 1; k < int64_t(lines.size()) && shown < max; ++k) {
+        if (!grep.empty() && !lines[k].contains(grep))
+          continue;
+        out += formatv("{0,6}  {1}\n", k + 1, lines[k]).str();
+        ++shown;
+      }
+      return out.empty() ? "(no lines)\n"
+                         : formatv("# code/{0}: {1} lines\n", f.name,
+                                   lines.size())
+                                   .str() +
+                               out;
+    }
+    std::string names;
+    for (size_t k = 0; k < r.files.size() && k < 40; ++k)
+      names += (k ? ", " : "") + r.files[k].name;
+    return "error: no code file " + file + " (files: " + names + ")";
+  }
+  if (name == "keras_config" || name == "keras_lambdas") {
+    if (!m.keras)
+      return "error: not a Keras model (format: " + m.format + ")";
+    const keras::Report &r = *m.keras;
+    if (name == "keras_config") {
+      std::string grep = str("grep");
+      if (grep.empty())
+        return capture([&](llvm::raw_ostream &os) { keras::printReport(r, os); });
+      std::string out;
+      llvm::SmallVector<StringRef, 0> lines;
+      StringRef(r.config).split(lines, '\n');
+      for (size_t k = 0; k < lines.size(); ++k)
+        if (lines[k].contains(grep))
+          out += formatv("{0,6}  {1}\n", k + 1, lines[k]).str();
+      return out.empty() ? "(no lines)\n" : out;
+    }
+    std::string layer = str("layer");
+    keras::Report sub = r;
+    if (!layer.empty()) {
+      sub.lambdas.clear();
+      for (const keras::Lambda &l : r.lambdas)
+        if (l.layer == layer)
+          sub.lambdas.push_back(l);
+      if (sub.lambdas.empty())
+        return "error: no Lambda layer " + layer;
+    }
+    return capture([&](llvm::raw_ostream &os) { keras::printLambdas(sub, os); });
+  }
+  if (name == "onnx_graph") {
+    if (!m.onnx)
+      return "error: not an ONNX model (format: " + m.format + ")";
+    std::string text = capture(
+        [&](llvm::raw_ostream &os) { onnx::printGraph(*m.onnx, os); });
+    int64_t from = std::max<int64_t>(1, num("from_line", 1));
+    int64_t max = std::max<int64_t>(1, num("max_lines", 400));
+    std::string grep = str("grep"), out;
+    llvm::SmallVector<StringRef, 0> lines;
+    StringRef(text).split(lines, '\n');
+    int64_t shown = 0;
+    for (int64_t k = from - 1; k < int64_t(lines.size()) && shown < max; ++k) {
+      if (lines[k].empty() || (!grep.empty() && !lines[k].contains(grep)))
+        continue;
+      out += formatv("{0,6}  {1}\n", k + 1, lines[k]).str();
+      ++shown;
+    }
+    return out.empty() ? "(no lines)\n" : out;
+  }
+  if (name == "tensor_list" || name == "tensor_stats") {
+    std::vector<TensorInfo> all = modelTensors(m), sel;
+    std::string filter = str("filter");
+    for (TensorInfo &t : all)
+      if (filter.empty() || StringRef(t.name).contains(filter))
+        sel.push_back(std::move(t));
+    if (sel.empty())
+      return all.empty() ? "the file has no tensors this tool reads (format: " +
+                               m.format + ")\n"
+                         : "(no tensor matches)\n";
+    size_t total = sel.size();
+    if (name == "tensor_stats") {
+      size_t max = size_t(std::max<int64_t>(1, num("max_tensors", 50)));
+      if (sel.size() > max)
+        sel.resize(max);
+    }
+    std::string out = capture([&](llvm::raw_ostream &os) {
+      printTensors(s.bytes(), sel, name == "tensor_stats", os);
+    });
+    if (sel.size() < total)
+      out += formatv("({0} more tensors match; raise max_tensors or narrow "
+                     "the filter)\n",
+                     total - sel.size())
+                 .str();
+    return out;
+  }
+
   if (name == "hexdump") {
     int64_t off = num("offset", -1);
     if (off < 0)
@@ -380,8 +544,15 @@ std::string kraftwerk::service::modelAgentSystemPrompt(ModelSession &session) {
                    m.gguf->tensors.size(), m.gguf->kv.size(),
                    m.templates.size())
                .str();
+  else if (m.torchScript)
+    what = formatv("{0}, {1} pickles, {2} code files ({3} lines)", m.format,
+                   m.pickles.size(), m.torchScript->files.size(),
+                   m.torchScript->lines)
+               .str();
   else
-    what = formatv("{0}, {1} pickles", m.format, m.pickles.size()).str();
+    what = formatv("{0}, {1} pickles, {2} tensors", m.format,
+                   m.pickles.size(), m.tensors.size())
+               .str();
   return formatv(
              "You are a security analyst inside Kraftwerk Studio examining an "
              "ML model file ({0}: {1}; verdict {2}). Nothing in the file is "
@@ -391,7 +562,11 @@ std::string kraftwerk::service::modelAgentSystemPrompt(ModelSession &session) {
              "then pickle_calls, pickle_eval and pickle_disasm for pickles; "
              "gguf_validate, gguf_metadata, gguf_tensors, gguf_structure, "
              "gguf_tokenizer and template_lint/template_text/template_ast "
-             "for GGUF files; hexdump for raw bytes.",
+             "for GGUF files; torchscript_code for the code of TorchScript "
+             "archives; onnx_graph for ONNX models; keras_config and "
+             "keras_lambdas for Keras models; tensor_list and "
+             "tensor_stats for tensors of any "
+             "format; hexdump for raw bytes.",
              session.name(), what, verdictName(m.verdict))
       .str();
 }
