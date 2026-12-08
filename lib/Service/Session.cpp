@@ -611,7 +611,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 9; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls
+  constexpr int kLiftFormat = 10; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {

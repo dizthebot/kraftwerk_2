@@ -439,3 +439,38 @@ std::string kraftwerk::service::applyVarNames(StringRef text, const std::map<std
   }
   return out;
 }
+
+std::string kraftwerk::service::applyVarNamesIR(StringRef text, const std::map<std::string, std::string> &names) {
+  if (names.empty())
+    return text.str();
+  auto irChar = [](char c) {
+    return std::isalnum((unsigned char)c) || c == '_' || c == '.' || c == '$' || c == '-';
+  };
+  std::string out;
+  out.reserve(text.size() + 64);
+  size_t i = 0;
+  while (i < text.size()) {
+    char c = text[i];
+    // comments and string constants pass unchanged
+    if (c == ';' || c == '"') {
+      size_t e = c == ';' ? text.find('\n', i) : text.find('"', i + 1);
+      e = e == StringRef::npos ? text.size() : (c == ';' ? e : e + 1);
+      out += text.slice(i, e);
+      i = e;
+      continue;
+    }
+    if (c == '%' && (i == 0 || !irChar(text[i - 1]))) {
+      size_t j = i + 1;
+      while (j < text.size() && irChar(text[j]))
+        ++j;
+      auto it = names.find(text.slice(i + 1, j).str());
+      out += '%';
+      out += it != names.end() ? it->second : text.slice(i + 1, j).str();
+      i = j;
+      continue;
+    }
+    out += c;
+    ++i;
+  }
+  return out;
+}

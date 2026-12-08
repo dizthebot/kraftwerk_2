@@ -31,6 +31,9 @@ std::vector<std::string> pseudoVariables(llvm::StringRef text);
 /// only, not inside string or character literals or comments, not after
 /// `.` or `->` (fields), and not in helper functions printed before it.
 std::string applyVarNames(llvm::StringRef text, const std::map<std::string, std::string> &names);
+/// The same renames in LLVM IR text: local values `%FROM` (the lift gives
+/// the pseudo C's variables their C names in the optimized IR).
+std::string applyVarNamesIR(llvm::StringRef text, const std::map<std::string, std::string> &names);
 
 /// Checks renames against a function's pseudo C as the printer names it
 /// (`raw`). `current`: the names given so far (printer name -> name);

@@ -18,3 +18,12 @@
 # Removing it restores the integer.
 # RUN: kraftwerk-server %t/r.so --tool=apply_type --tool-args='{"target":"var:score:ret","decl":""}'
 # RUN: kraftwerk-server %t/r.so --tool=lift --tool-args='{"addr":"score","view":"c"}' | FileCheck %s --check-prefix=BEFORE
+# The optimized IR names the pseudo C's variables like the C, and renames
+# apply to it too.
+# RUN: kraftwerk-server %t/r.so --tool=lift --tool-args='{"addr":"score","view":"llvm_o2","abi":"sysv"}' | FileCheck %s --check-prefix=IR
+# IR: %ret = tail call i64 @find_item()
+# IR: %t1 = add i32
+# RUN: kraftwerk-server %t/r.so --tool=rename_variables --tool-args='{"addr":"score","names":{"ret":"item"}}'
+# RUN: kraftwerk-server %t/r.so --tool=lift --tool-args='{"addr":"score","view":"llvm_o2","abi":"sysv"}' | FileCheck %s --check-prefix=IRREN
+# IRREN: %item = tail call i64 @find_item()
+# IRREN: inttoptr i64 %item to ptr

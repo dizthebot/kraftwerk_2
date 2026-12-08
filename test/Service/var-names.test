@@ -13,14 +13,15 @@
 # RENAME-DAG: t4 -> end
 #
 # A later run (a new process) shows them in the pseudo C: the signature,
-# the declarations and the uses; other views keep the register names.
+# the declarations and the uses; the optimized IR names its values the
+# same way (the mach view keeps the register names).
 # RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=SHOWN
 # SHOWN: minilib_write(uint64_t b, uint64_t src, uint64_t n) {
 # SHOWN: end
 # SHOWN: end = {{.*}} + {{.*}};
 # SHOWN-NOT: rdi
 # RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"llvm_o2"}' | FileCheck %s --check-prefix=IR
-# IR-NOT: %b
+# IR: @minilib_write(i64 %b, i64 %src, i64 %n)
 #
 # Errors: not a variable (the list shows the current names), a clash, a
 # reserved word; the valid part of a request still applies.

@@ -52,6 +52,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/ValueSymbolTable.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfo.h"
@@ -4926,6 +4927,22 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         if (const TypeLibrary *lib = PrototypeDB::forImage(image).library();
             lib && lib->baseLibrary())
           makeSelfContained(pc.text, pc.lineAddrs, *lib, /*nonPlatformOnly=*/true);
+        // The optimized IR's values carry the pseudo C's variable names
+        // (%t3, %ret_2), so renames apply to it as well (applyVarNamesIR).
+        for (const auto &[n, cv] : pc.values) {
+          auto *v = const_cast<llvm::Value *>(cv);
+          if (!(llvm::isa<llvm::Instruction>(v) || llvm::isa<llvm::Argument>(v)) ||
+              v->getType()->isVoidTy() || v->getName() == n || n.empty() ||
+              !(std::isalpha((unsigned char)n[0]) || n[0] == '_') ||
+              n.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") !=
+                  std::string::npos)
+            continue;
+          // A name already taken keeps its value (no n1 suffixes that
+          // would not match the C name).
+          if (llvm::Value *other = cf->getValueSymbolTable()->lookup(n))
+            other->setName(n + ".ir");
+          v->setName(n);
+        }
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
       }
     res.llvmOpt = printLLVM(*optMod, base);

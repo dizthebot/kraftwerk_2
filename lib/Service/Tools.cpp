@@ -1163,6 +1163,14 @@ std::vector<Tool> makeTools() {
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string text = liftToolText(ctx, a);
+                 if (argStr(a, "view", "llvm_o2") == "llvm_o2" && !ctx.session.varNames(argAddr(ctx, a, "addr")).empty()) {
+                   // Renamed variables: the IR's values carry the C names.
+                   json::Object ca = a;
+                   ca["view"] = "c";
+                   std::string c = liftToolText(ctx, ca);
+                   text = applyVarNamesIR(
+                       text, resolveVarNames(ctx.session.varNames(argAddr(ctx, a, "addr")), parseVarKeys(c)));
+                 }
                  if (argStr(a, "view", "llvm_o2") == "c") {
                    auto keys = parseVarKeys(text);
                    text = applyVarNames(

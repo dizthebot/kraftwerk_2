@@ -4234,8 +4234,12 @@ void addRoutes(httplib::Server &svr) {
       if (const json::Array *as = pc->getArray("addrs"))
         for (const json::Value &v : *as)
           addrs.push_back(parseAddr(v.getAsString().value_or("")).value_or(0));
-      std::string text =
-          applyVarNames(*t, resolveVarNames(s->varNames(job->addr), stableVarKeys(*t, addrs)));
+      auto names = resolveVarNames(s->varNames(job->addr), stableVarKeys(*t, addrs));
+      std::string text = applyVarNames(*t, names);
+      // The optimized IR names its values after the C variables.
+      if (auto *lo = o.getObject("llvmOpt"))
+        if (auto lt = lo->getString("text"))
+          (*lo)["text"] = applyVarNamesIR(*lt, names);
       json::Array vars;
       for (const std::string &v : pseudoVariables(text))
         vars.push_back(v);

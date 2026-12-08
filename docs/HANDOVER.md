@@ -706,8 +706,13 @@ unpacking, Studio view.
    function whose every return gives one typed value returns that type
    (`BOOL`, `void *`; `inferred_ret`, the return prints without the
    widening); lift-format 9; test `param-types-from-calls.test`. Studio's
-   `y` on a parameter opens the prototype. Next: names in the mach/LLVM
-   views, locals in the DEX pseudo-Java.
+   `y` on a parameter opens the prototype. The optimized IR names the
+   pseudo C's variables like the C (`%t1`, `%ret`; values of `PseudoC::values`
+   renamed before printLLVM, a clashing name gets `.ir`), and renames
+   apply to it (`applyVarNamesIR`: the lift tool's llvm_o2 view, the
+   server's lift results); lift-format 10. Next: the mach view (pre-opt
+   module, other values: needs its own map), locals in the DEX
+   pseudo-Java.
 3. **CVE matching**: use the removed (vulnerable) guard as evidence for
    "vulnerable", also under inferred layouts; locate changed functions in
    stripped binaries without strings (call-graph and constant
