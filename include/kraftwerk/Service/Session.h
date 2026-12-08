@@ -160,6 +160,12 @@ public:
   void clearLifts();
   /// The addresses with at least one stored lift (any options).
   std::set<uint64_t> liftedFunctions() const;
+  /// MBA flags of a stored lift's JSON: MbaFound (SiMBA saw MBA slices or
+  /// a step simplified something), MbaDeobfuscated (something simplified).
+  enum { MbaFound = 1, MbaDeobfuscated = 2 };
+  static int mbaFlagsOf(const std::string &liftJson);
+  /// Per function, the flags of its stored lifts (or-ed); only nonzero.
+  std::map<uint64_t, int> liftMbaFlags() const;
   /// 0: the image as loaded, 1: after the loader emulation (kept apart in
   /// summaries and stored lifts); +2 when opened as a memory snapshot.
   int stateOfImage() const {

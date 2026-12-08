@@ -292,6 +292,17 @@ input[type='checkbox'] { accent-color: var(--accent); }
   border-color: color-mix(in srgb, var(--type) 45%, transparent);
   background: color-mix(in srgb, var(--type) 14%, transparent);
 }
+.ftag-mba {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+.ftag-deobf {
+  color: var(--type);
+  border-color: color-mix(in srgb, var(--type) 45%, transparent);
+  background: color-mix(in srgb, var(--type) 14%, transparent);
+  font-weight: 500;
+}
 .ftag-lifted {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 40%, transparent);

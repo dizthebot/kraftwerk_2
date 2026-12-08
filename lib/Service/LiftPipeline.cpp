@@ -3255,6 +3255,89 @@ void nameRegisterVars(std::string &text, const std::vector<uint64_t> &lineAddrs,
     text = applyVarNames(text, names);
 }
 
+/// Indirect calls whose target is a constant code address, or a value
+/// chosen from such constants (phi/select, e.g. per configuration): the
+/// constant call becomes a direct call of the function there, and the
+/// chosen constants become that function's address, so the pseudo C reads
+/// `t2 = sub_14006DC30` and `target_a(...)` instead of raw numbers. Names:
+/// the user's, else the symbol, else sub_<address>. Returns the number of
+/// constants named.
+unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
+                         const std::function<std::string(uint64_t)> &nameOf) {
+  llvm::Module &m = *f.getParent();
+  auto isCode = [&](uint64_t a) {
+    if (a < 0x1000 || image.importAt(a))
+      return false;
+    for (const BinaryImage::Segment &sg : image.segments())
+      if (a >= sg.addr && a < sg.addr + sg.bytes.size())
+        return sg.executable;
+    return false;
+  };
+  auto codeConst = [&](llvm::Value *v) -> llvm::ConstantInt * {
+    auto *k = llvm::dyn_cast<llvm::ConstantInt>(v);
+    return k && k->getBitWidth() <= 64 && isCode(k->getZExtValue()) ? k : nullptr;
+  };
+  auto functionAt = [&](uint64_t a, llvm::FunctionType *ty) {
+    if (auto al = image.pltAliasMap().find(a); al != image.pltAliasMap().end())
+      a = al->second;
+    std::string n = nameOf ? nameOf(a) : std::string();
+    if (n.empty())
+      n = image.symbolAt(a).value_or("");
+    for (char &c : n)
+      if (!(std::isalnum((unsigned char)c) || c == '_'))
+        c = '_';
+    if (n.empty() || std::isdigit((unsigned char)n[0]))
+      n = "sub_" + llvm::utohexstr(a, true);
+    if (llvm::Function *g = m.getFunction(n))
+      return g;
+    return llvm::Function::Create(ty, llvm::GlobalValue::ExternalLinkage, n, m);
+  };
+  llvm::FunctionType *plain =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(m.getContext()), false);
+  unsigned named = 0;
+  for (llvm::BasicBlock &bb : f)
+    for (llvm::Instruction &inst : bb) {
+      auto *c = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (!c || llvm::isa<llvm::Function>(c->getCalledOperand()->stripPointerCasts()))
+        continue;
+      llvm::Value *t = c->getCalledOperand();
+      if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(t);
+          ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+        t = ce->getOperand(0);
+      else if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(t))
+        t = ip->getOperand(0);
+      // call C: a direct call.
+      if (llvm::ConstantInt *k = codeConst(t)) {
+        c->setCalledOperand(functionAt(k->getZExtValue(), c->getFunctionType()));
+        ++named;
+        continue;
+      }
+      // A choice of constants: each one as the function's address.
+      llvm::SmallVector<llvm::Instruction *, 8> work;
+      llvm::SmallPtrSet<llvm::Instruction *, 8> seen;
+      if (auto *i = llvm::dyn_cast<llvm::Instruction>(t))
+        work.push_back(i);
+      while (!work.empty() && seen.size() < 32) {
+        llvm::Instruction *i = work.pop_back_val();
+        if (!seen.insert(i).second ||
+            !(llvm::isa<llvm::PHINode>(i) || llvm::isa<llvm::SelectInst>(i)))
+          continue;
+        for (unsigned o = llvm::isa<llvm::SelectInst>(i) ? 1 : 0;
+             o < i->getNumOperands(); ++o) {
+          llvm::Value *v = i->getOperand(o);
+          if (llvm::ConstantInt *k = codeConst(v)) {
+            llvm::Function *fn = functionAt(k->getZExtValue(), plain);
+            i->setOperand(o, llvm::ConstantExpr::getPtrToInt(fn, k->getType()));
+            ++named;
+          } else if (auto *vi = llvm::dyn_cast<llvm::Instruction>(v)) {
+            work.push_back(vi);
+          }
+        }
+      }
+    }
+  return named;
+}
+
 /// Constant addresses of writable data in `f` (load and store addresses,
 /// call arguments) as named external globals, so the pseudo C reads
 /// `g_tm_api = x` and `copy(&buf_6430790, ...)` instead of raw addresses:
@@ -5325,6 +5408,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                                  req.name.empty() ? "function" : req.name,
                                  req.addr)
                        .str();
+        res.lean->title = lo.title;
+        res.lean->satTimeoutSec = lo.satTimeoutSec;
         res.lean->run = lean::run(res.lean->recording, lo);
       }
     }
@@ -5628,8 +5713,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         if (csig->variadic)
           cf->addFnAttr("kraftwerk.variadic");
       }
-      if (llvm::Function *cf = optMod->getFunction(name))
+      if (llvm::Function *cf = optMod->getFunction(name)) {
         nameDataGlobals(*cf, image, PrototypeDB::forImage(image), req.nameOf);
+        nameCodeTargets(*cf, image, req.nameOf);
+      }
     }
     // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
     // strips the debug lines that give its lines their addresses.

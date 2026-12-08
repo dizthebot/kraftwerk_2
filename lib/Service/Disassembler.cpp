@@ -1345,8 +1345,9 @@ struct TagDetector {
     if (isVm)
       add("vm");
 
-    // Obfuscation detection: encrypted indirect-jump thunks, multiple dynamic
-    // indirect branches, or dense mixed Boolean-arithmetic (MBA).
+    // Obfuscation detection: encrypted indirect-jump thunks or multiple
+    // dynamic indirect branches ("obf"); dense mixed Boolean-arithmetic gets
+    // its own tag ("mba").
     bool isObf = false;
     if (!isImportThunk) {
       bool encryptedThunk = indirectJumps >= 1 && rets == 0 && insns >= 5 &&
@@ -1357,8 +1358,10 @@ struct TagDetector {
       bool denseMba = !hasSpecificCrypto && !isCrc32 && insns >= 25 &&
                       bitwiseOps >= 12 && (bitwiseOps * 100 / insns >= 45) &&
                       (muls >= 2 || (xors >= 4 && ands >= 4 && addSubs >= 6));
-      if (encryptedThunk || multiIndirect || denseMba)
+      if (encryptedThunk || multiIndirect)
         isObf = true;
+      if (denseMba)
+        add("mba");
     }
     if (isObf)
       add("obf");

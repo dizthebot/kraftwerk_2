@@ -22,7 +22,9 @@ const TAG_META: Record<string, { label?: string; cls: string; desc: string }> = 
   crc32:    { cls: 'crypto', desc: 'CRC32 checksum (CRC32 instructions, polynomial, or lookup table)' },
   crypto:   { cls: 'crypto', desc: 'Cryptographic primitive or crypto API call (GHASH/PMULL/RNG/SM3/SM4/CommonCrypto/OpenSSL)' },
   vm:       { label: 'VM', cls: 'vm', desc: 'Virtual machine interpreter or bytecode dispatch loop' },
-  obf:      { cls: 'obf', desc: 'Obfuscated control flow, encrypted indirect thunk, or dense MBA' },
+  obf:      { cls: 'obf', desc: 'Obfuscated control flow or encrypted indirect thunk' },
+  mba:      { label: 'MBA', cls: 'mba', desc: 'Mixed Boolean-arithmetic (MBA) expressions: dense bitwise/arithmetic code, or a lift found MBA slices' },
+  deobf:    { label: 'deobf', cls: 'deobf', desc: 'Deobfuscated: a stored lift simplified MBA expressions or proved opaque predicates' },
   simd:     { cls: 'simd', desc: 'Vectorized SIMD arithmetic (AVX/SSE/NEON)' },
   syscall:  { cls: 'sys', desc: 'Direct system call instruction (syscall / svc / int 0x80)' },
   'anti-dbg': { cls: 'obf', desc: 'Timing or anti-debugging check (rdtsc / cntvct / ptrace / IsDebuggerPresent)' },
@@ -30,7 +32,7 @@ const TAG_META: Record<string, { label?: string; cls: string; desc: string }> = 
 };
 
 /** Tags from the analysis (not the "lifted" state). */
-const isAnalysisTag = (t: string) => t !== 'lifted';
+const isAnalysisTag = (t: string) => t !== 'lifted' && t !== 'deobf';
 
 function tagMatches(tags: string[] | undefined, query: string): boolean {
   if (!tags || tags.length === 0) return false;

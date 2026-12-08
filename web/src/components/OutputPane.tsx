@@ -100,7 +100,23 @@ function LeanView({ lean }: { lean: LeanResult | null }) {
           <ul style={{ margin: '4px 0' }}>{lean.skipped.map((s, i) => <li key={i}>{s}</li>)}</ul>
         </div>
       )}
-      <div className="stats" style={{ color: 'var(--fg-dim)' }}>Files: {lean.dir}</div>
+      {lean.theorems.length > 0 && (
+        <div className="stats" style={{ color: 'var(--fg-dim)' }}>
+          {lean.file && (
+            <button className="btn small" style={{ marginRight: 8 }} onClick={() => {
+              const url = URL.createObjectURL(new Blob([lean.file], { type: 'text/plain' }));
+              const a = document.createElement('a');
+              a.href = url; a.download = 'obligations.lean'; a.click();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }}>Download .lean</button>
+          )}
+          {lean.dir
+            ? <>Files: {lean.dir}</>
+            : lean.ran && lean.proven === lean.theorems.length
+              ? <>All proven: the .lean files were removed (click a theorem for its text, or download them).</>
+              : null}
+        </div>
+      )}
     </div>
   );
 }

@@ -3490,12 +3490,21 @@ void addRoutes(httplib::Server &svr) {
     json::Array arr;
     // Functions with a stored lift carry the tag "lifted".
     std::set<uint64_t> lifted = s->liftedFunctions();
+    // "mba" (also from the static scan), "deobf" from stored lifts.
+    std::map<uint64_t, int> mbaFlags = s->liftMbaFlags();
     for (const FunctionInfo &f : s->functions()) {
       // The demangled name (C++ Itanium/MSVC), when it differs.
       std::string dm = llvm::demangle(f.name);
       json::Array row{hex(f.addr), f.name, int64_t(f.size),
                       int64_t(f.instructions)};
       std::vector<std::string> ftags = f.tags;
+      if (auto it = mbaFlags.find(f.addr); it != mbaFlags.end()) {
+        if ((it->second & service::Session::MbaFound) &&
+            std::find(ftags.begin(), ftags.end(), "mba") == ftags.end())
+          ftags.push_back("mba");
+        if (it->second & service::Session::MbaDeobfuscated)
+          ftags.push_back("deobf");
+      }
       if (lifted.count(f.addr))
         ftags.push_back("lifted");
       if (dm != f.name || !ftags.empty())
@@ -5290,6 +5299,18 @@ bool fetchToFile(const std::string &url, const std::string &path, DebugProgress 
   return true;
 }
 
+/// All theorems as one .lean file (also after the run removed its files
+/// because everything was proven), for the Proofs tab's download.
+std::string leanFileText(const LeanVerification &v) {
+  if (v.recording.theorems.empty())
+    return "";
+  std::vector<lean::Theorem> copy = v.recording.theorems;
+  std::vector<lean::Theorem *> ptrs;
+  for (lean::Theorem &t : copy)
+    ptrs.push_back(&t);
+  return lean::fileText(ptrs, v.title, v.satTimeoutSec);
+}
+
 json::Value leanJson(const LiftResult &r) {
   if (!r.lean)
     return nullptr;
@@ -5320,6 +5341,7 @@ json::Value leanJson(const LiftResult &r) {
                       {"timeout", run.timeout},
                       {"errors", run.errors},
                       {"dropped", rec.dropped},
+                      {"file", leanFileText(*r.lean)},
                       {"theorems", std::move(theorems)},
                       {"skipped", std::move(skipped)}};
 }

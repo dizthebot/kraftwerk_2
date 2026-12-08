@@ -374,7 +374,7 @@ scripts.
 serves the UI; nothing leaves your machine.
 
 - Functions (with automatic feature tags: `aes`, `sha256`, `sha512`, `rc4`,
-  `tea`, `crc32`, `crypto`, `VM`, `obf`, `simd`, `syscall`, `anti-dbg`),
+  `tea`, `crc32`, `crypto`, `VM`, `obf`, `MBA` (and `deobf` once a lift simplified it), `simd`, `syscall`, `anti-dbg`),
   strings, imports and exports; linear disassembly, graph and hex views with
   rename (`n`, also variables and parameters in the pseudo C), comment (`;`),
   xrefs (`x`), clickable callee navigation in pseudo C, and back/forward.

@@ -90,7 +90,7 @@ export interface LeanTheorem {
 }
 /** Lean verification of a lift (LiftRequest::lean). */
 export interface LeanResult {
-  ran: boolean; error: string; lean: string; version: string; dir: string; seconds: number;
+  ran: boolean; error: string; lean: string; version: string; dir: string; file: string; seconds: number;
   proven: number; failed: number; timeout: number; errors: number; dropped: number;
   theorems: LeanTheorem[]; skipped: string[];
 }

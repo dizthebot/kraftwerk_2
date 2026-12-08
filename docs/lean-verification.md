@@ -64,7 +64,26 @@ that was proven).
   not close (or a false one, which needs a counterexample) still goes to
   bv_decide. The lemma t = 1 * t for a t that is already an AND is kept:
   without it grind does not close the product identity (Lean 4.36).
-  Not used when subterms were hoisted (large statements).
+  Not used when subterms were hoisted (large statements). A coefficient
+  c is written as |c| repeated additions (negated when c < 0), not as a
+  product: bv_decide blasts a full multiplier for any constant factor
+  other than +-1 (the XOR lemma x^y = x+y-2(x&y) at 64 bits timed out).
+  Coefficients are built at 64 bits and truncated to the width (a 1-bit
+  vector crashed an APInt assertion before).
+
+## Speed (Lean 4.36.0, this machine, 2026-12-08)
+
+| statement | SiMBA | Z3 | bv_decide | ring route |
+|---|---|---|---|---|
+| (x\|y)-(x&y) = x^y, 32 bit | <1 ms | 0.03 s | 0.56 s | 0.36 s |
+| 5-input linear MBA (tags.c), 32 bit | 2 ms | 0.14 s | 79 s | 0.34 s |
+| (x&y)*(x\|y)+(x&~y)*(~x&y) = x*y, 64 bit | not linear | >300 s | >300 s | 0.34 s |
+
+Lean's start (`import Std.Tactic.BVDecide`) is 0.26 s of each run; files
+of 40 theorems share it, run in parallel. SiMBA simplifies (by
+construction exact for linear MBA), Z3 checks; Lean is an independent
+check of both and costs most where SAT has to do the arithmetic, which
+the ring route avoids.
 - The runner removes a file's old `.out` before running Lean and reports
   a Lean that could not be started as an error (it once read an earlier
   run's output as this run's).

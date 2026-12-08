@@ -102,6 +102,8 @@ struct MBAStats {
 struct LeanVerification {
   lean::Recording recording;
   lean::RunResult run;
+  std::string title;           ///< of the .lean file
+  unsigned satTimeoutSec = 120;
 };
 
 struct LiftResult {

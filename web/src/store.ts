@@ -147,7 +147,9 @@ const savedTheme = (() => {
 const savedLiftOptions = (() => {
   try {
     const s = localStorage.getItem('kw.liftOptions');
-    if (s) return JSON.parse(s) as LiftOptions;
+    // Lean verification is expensive: never carried over from an earlier
+    // session (older versions saved it).
+    if (s) return { ...(JSON.parse(s) as LiftOptions), lean: false };
   } catch { /* ignore */ }
   return null;
 })();
@@ -226,7 +228,7 @@ export function applyTheme(t: ThemeName) {
 
 export function setLiftOptions(o: Partial<LiftOptions>) {
   const liftOptions = { ...state.liftOptions, ...o };
-  try { localStorage.setItem('kw.liftOptions', JSON.stringify(liftOptions)); } catch { /* ignore */ }
+  try { localStorage.setItem('kw.liftOptions', JSON.stringify({ ...liftOptions, lean: false })); } catch { /* ignore */ }
   setState({ liftOptions });
 }
 
@@ -497,14 +499,23 @@ export async function liftCurrent(force = false) {
 }
 
 /** Tags the function at `addr` "lifted" in the function list (the server
- *  stored its lift; /api/functions says so from then on). */
-function markLifted(addr: bigint) {
+ *  stored its lift; /api/functions says so from then on), and "mba" /
+ *  "deobf" when the lift found or simplified MBA. */
+function markLifted(addr: bigint, r?: LiftResult) {
   const a = hex(addr);
+  const m = r?.mba;
+  const done = m ? m.simplified + m.llvmSimplified + m.llvmOpaque : 0;
+  const add = ['lifted'];
+  if (m && (m.candidates > 0 || done > 0)) add.push('mba');
+  if (done > 0) add.push('deobf');
   setState((st) => {
     const i = st.functions.findIndex((f) => f.addr === a);
-    if (i < 0 || st.functions[i].tags?.includes('lifted')) return {};
+    if (i < 0) return {};
+    const tags = st.functions[i].tags ?? [];
+    const missing = add.filter((t) => !tags.includes(t));
+    if (missing.length === 0) return {};
     const functions = st.functions.slice();
-    functions[i] = { ...functions[i], tags: [...(functions[i].tags ?? []), 'lifted'] };
+    functions[i] = { ...functions[i], tags: [...tags, ...missing] };
     return { functions };
   });
 }
@@ -518,7 +529,7 @@ async function pollJob(key: string, addr: bigint, job: string, options: LiftOpti
       if (r.done) {
         runningJobs.delete(key);
         if ((r as LiftResult).ok !== undefined) liftCache.set(key, r as LiftResult);
-        if ((r as LiftResult).ok) markLifted(addr);
+        if ((r as LiftResult).ok) markLifted(addr, r as LiftResult);
         if (state.lift?.key === key) {
           const ok = (r as LiftResult).ok;
           const patch: Partial<State> = { lift: { key, addr, job, running: false, elapsed: (r as LiftResult).seconds, result: r as LiftResult, options } };

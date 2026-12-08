@@ -440,6 +440,43 @@ std::set<uint64_t> Session::liftedFunctions() const {
   return out;
 }
 
+int Session::mbaFlagsOf(const std::string &liftJson) {
+  auto v = llvm::json::parse(liftJson);
+  if (!v) {
+    llvm::consumeError(v.takeError());
+    return 0;
+  }
+  const llvm::json::Object *o = v->getAsObject();
+  const llvm::json::Object *m = o ? o->getObject("mba") : nullptr;
+  if (!m)
+    return 0;
+  auto n = [&](const char *k) { return m->getInteger(k).value_or(0); };
+  int64_t done = n("simplified") + n("llvmSimplified") + n("llvmOpaque");
+  int flags = 0;
+  if (n("candidates") > 0 || done > 0)
+    flags |= MbaFound;
+  if (done > 0)
+    flags |= MbaDeobfuscated;
+  return flags;
+}
+
+std::map<uint64_t, int> Session::liftMbaFlags() const {
+  std::map<uint64_t, int> out;
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return out;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db,
+                     "SELECT addr, MAX(mba & 1), MAX(mba & 2) FROM lifts"
+                     " WHERE mba > 0 GROUP BY addr",
+                     -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    out[uint64_t(sqlite3_column_int64(st, 0))] =
+        sqlite3_column_int(st, 1) | sqlite3_column_int(st, 2);
+  sqlite3_finalize(st);
+  return out;
+}
+
 void Session::storeLift(const std::string &key, uint64_t addr,
                         const std::set<uint64_t> &deps,
                         const std::string &json) {
@@ -450,12 +487,15 @@ void Session::storeLift(const std::string &key, uint64_t addr,
   if (!db)
     return;
   sqlite3_stmt *st = nullptr;
-  sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO lifts VALUES(?,?,?,?)", -1, &st,
-                     nullptr);
+  sqlite3_prepare_v2(db,
+                     "INSERT OR REPLACE INTO lifts(key, addr, deps, json, mba)"
+                     " VALUES(?,?,?,?,?)",
+                     -1, &st, nullptr);
   sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_int64(st, 2, int64_t(addr));
   sqlite3_bind_text(st, 3, d.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(st, 4, json.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(st, 5, mbaFlagsOf(json));
   sqlite3_step(st);
   sqlite3_finalize(st);
 }
@@ -702,6 +742,39 @@ void Session::openDatabase() {
          " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
          " returns_rax INTEGER, complete INTEGER, source TEXT,"
          " PRIMARY KEY(conv, state, addr));");
+  // MBA flags of each stored lift (mbaFlagsOf), for the function tags;
+  // filled from the stored JSON for databases of earlier versions.
+  {
+    bool hasMba = false;
+    sqlite3_stmt *ci = nullptr;
+    sqlite3_prepare_v2(db, "PRAGMA table_info(lifts)", -1, &ci, nullptr);
+    while (sqlite3_step(ci) == SQLITE_ROW)
+      if (const unsigned char *n = sqlite3_column_text(ci, 1))
+        hasMba |= std::string(reinterpret_cast<const char *>(n)) == "mba";
+    sqlite3_finalize(ci);
+    if (!hasMba)
+      dbExec("ALTER TABLE lifts ADD COLUMN mba INTEGER;");
+  }
+  {
+    std::vector<std::pair<std::string, int>> fill;
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT key, json FROM lifts WHERE mba IS NULL", -1,
+                       &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const char *k = reinterpret_cast<const char *>(sqlite3_column_text(st, 0));
+      const char *j = reinterpret_cast<const char *>(sqlite3_column_text(st, 1));
+      fill.push_back({k ? k : "", mbaFlagsOf(j ? j : "")});
+    }
+    sqlite3_finalize(st);
+    for (auto &[k, f] : fill) {
+      sqlite3_prepare_v2(db, "UPDATE lifts SET mba=? WHERE key=?", -1, &st,
+                         nullptr);
+      sqlite3_bind_int(st, 1, f);
+      sqlite3_bind_text(st, 2, k.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_step(st);
+      sqlite3_finalize(st);
+    }
+  }
   // Derived data (summaries, stored lifts) belongs to the exact bytes and
   // to the Kraftwerk build that computed it: drop it when either changed.
   // User annotations (names, comments, types, functions) stay.
@@ -711,7 +784,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 14; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields
+  constexpr int kLiftFormat = 15; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {

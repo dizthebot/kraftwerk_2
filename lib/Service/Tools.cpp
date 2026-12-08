@@ -375,6 +375,20 @@ std::vector<Tool> makeTools() {
                  llvm::raw_string_ostream os(out);
                  int64_t seen = 0, shown = 0;
                  auto fs = ctx.session.functions();
+                 // Tags from stored lifts: "mba" (MBA found), "deobf"
+                 // (simplified), as in Studio's function list.
+                 std::map<uint64_t, int> mbaFlags = ctx.session.liftMbaFlags();
+                 for (FunctionInfo &f : fs) {
+                   auto it = mbaFlags.find(f.addr);
+                   if (it == mbaFlags.end())
+                     continue;
+                   if ((it->second & Session::MbaFound) &&
+                       std::find(f.tags.begin(), f.tags.end(), "mba") ==
+                           f.tags.end())
+                     f.tags.push_back("mba");
+                   if (it->second & Session::MbaDeobfuscated)
+                     f.tags.push_back("deobf");
+                 }
                  x86::Convention conv = ctx.session.defaultConvention();
                  auto sums = ctx.session.summaries(conv);
                  auto matchesFilter = [&](const FunctionInfo &f) {

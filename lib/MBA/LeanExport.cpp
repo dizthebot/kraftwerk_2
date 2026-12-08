@@ -384,7 +384,7 @@ std::vector<std::string> ringLemmas(Translator &t,
     // c_S = sum over T subset of S of (-1)^{|S|-|T|} f[T].
     std::string sum;
     auto num = [&](int64_t c) {
-      APInt v(w, uint64_t(c), /*isSigned=*/true);
+      APInt v = APInt(64, uint64_t(c), /*isSigned=*/true).sextOrTrunc(w);
       return "(" + decU(v) + "#" + std::to_string(w) + ")";
     };
     for (unsigned S = 0; S < (1u << k); ++S) {
@@ -409,7 +409,15 @@ std::vector<std::string> ringLemmas(Translator &t,
           }
         if (n > 1)
           atom = "(" + atom + ")";
-        term = "(" + num(c) + " * " + atom + ")";
+        // c * t as repeated additions (|c| <= 2^(k-1) <= 16): bv_decide
+        // blasts a full multiplier for a constant factor other than +-1
+        // (x^y = x+y-2(x&y) at 64 bits timed out), adders are cheap, and
+        // grind reads sums as ring terms all the same.
+        int64_t m = c < 0 ? -c : c;
+        std::string rep;
+        for (int64_t i = 0; i < m; ++i)
+          rep += (i ? " + " : "") + atom;
+        term = c < 0 ? "(-(" + rep + "))" : "(" + rep + ")";
       }
       sum += (sum.empty() ? "" : " + ") + term;
     }
@@ -418,8 +426,8 @@ std::vector<std::string> ringLemmas(Translator &t,
     auto lhs = t.text(r);
     if (!lhs)
       return {};
-    // Kept even when t is itself an AND of its inputs (t = 1 * t): without
-    // it grind's ring solver does not close the 64-bit product identity
+    // Kept even when t is itself an AND of its inputs (t = t): without it
+    // grind's ring solver did not close the 64-bit product identity
     // (checked with Lean 4.36).
     lemmas.push_back("have e_" + std::to_string(lemmas.size()) + " : " + *lhs +
                      " = (" + sum + ") := by bv_decide");

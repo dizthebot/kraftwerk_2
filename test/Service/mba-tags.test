@@ -1,0 +1,13 @@
+# Function tags "mba" and "deobf" from stored lifts (Session::liftMbaFlags):
+# a stored lift's MBA statistics tag its function in list_functions and in
+# Studio's function list. The row is written as an earlier version did
+# (no mba column value): opening the project fills it from the JSON.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/mba.c -o %t
+# RUN: rm -f %t.kraftwerk.db %t.kraftwerk.db-wal %t.kraftwerk.db-shm
+# RUN: kraftwerk-server %t --tool=list_functions --tool-args='{"filter":"mba_"}' | FileCheck %s --check-prefix=BEFORE
+# RUN: %python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE lifts SET mba=NULL'); c.execute(\"INSERT INTO lifts(key,addr,deps,json) VALUES('k1',4198400,',','{\\\"ok\\\":true,\\\"mba\\\":{\\\"candidates\\\":2,\\\"simplified\\\":1,\\\"llvmSimplified\\\":0,\\\"llvmOpaque\\\":0}}')\"); c.execute(\"INSERT INTO lifts(key,addr,deps,json) VALUES('k2',4198432,',','{\\\"ok\\\":true,\\\"mba\\\":{\\\"candidates\\\":1,\\\"simplified\\\":0}}')\"); c.commit()" %t.kraftwerk.db
+# RUN: kraftwerk-server %t --tool=list_functions --tool-args='{"filter":"mba_"}' | FileCheck %s --check-prefix=AFTER
+# BEFORE-NOT: deobf
+# AFTER: mba_add {{.*}}[mba,deobf]
+# AFTER: mba_sub {{.*}}[mba]
+# AFTER-NOT: deobf

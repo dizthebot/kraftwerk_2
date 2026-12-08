@@ -1,0 +1,9 @@
+# Call targets chosen from constant code addresses (nameCodeTargets): the
+# constants print as the functions there, not as raw addresses.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,_start -fno-asynchronous-unwind-tables %S/../Inputs/fnptr-call.c -o %t
+# RUN: rm -f %t.kraftwerk.db %t.kraftwerk.db-wal %t.kraftwerk.db-shm
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"dispatch","view":"c"}' | FileCheck %s
+# CHECK: t2 = {{.*}} ? &target_c : &target_a;
+# CHECK: (*(void (*)())t2)(
+# CHECK: t2 = &target_b;
+# CHECK-NOT: 0x401
