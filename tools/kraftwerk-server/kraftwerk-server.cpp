@@ -346,6 +346,96 @@ struct Job {
 
 json::Object liftResultJson(const Job &job);
 
+/// Lifting every function with the same options (Analyze all > lift all):
+/// first the signatures (the whole analysis), then the lifts in parallel,
+/// each stored in the project database. Its counts while it runs.
+struct LiftAllJob {
+  std::atomic<bool> running{false}, cancel{false};
+  std::atomic<unsigned> total{0}, done{0}, failed{0}, already{0};
+  std::chrono::steady_clock::time_point started;
+  double seconds = 0;
+  std::mutex mu;
+  std::string phase; // "signatures", "lifting", "done", "cancelled"
+  AnalysisProgress analysis;
+};
+
+/// A lift's request from the /api/lift body (also /api/liftall: the same
+/// options for every function), the key it is stored under and the names
+/// its result contains.
+struct LiftSetup {
+  LiftRequest lr;
+  std::string key;
+  std::shared_ptr<std::pair<std::mutex, std::set<uint64_t>>> deps;
+  bool calleeArity = true;
+  unsigned calleeDepth = 2;
+};
+
+LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
+                      const json::Object &bodyRef, uint64_t addrValue) {
+  const json::Object *body = &bodyRef;
+  const uint64_t *addr = &addrValue;
+  LiftSetup out;
+  LiftRequest lr;
+  lr.addr = *addr;
+  lr.name = s->displayName(*addr);
+  lr.abi = body->getString("abi").value_or("").str();
+  lr.optimize = body->getBoolean("optimize").value_or(true);
+  lr.resolve = body->getBoolean("resolve").value_or(false);
+  lr.resolveIterations =
+      unsigned(body->getInteger("resolveIterations").value_or(256));
+  lr.mba = body->getBoolean("mba").value_or(false);
+  lr.devirtualize = body->getBoolean("devirtualize").value_or(false);
+  lr.snapshot = body->getBoolean("snapshot");
+  lr.vectorize = body->getBoolean("vectorize").value_or(true);
+  lr.returnRax = body->getString("returns").value_or("state") == "rax";
+  lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
+  // The names the result contains (kept with the stored lift, so renames
+  // update it).
+  auto deps = std::make_shared<std::pair<std::mutex, std::set<uint64_t>>>();
+  deps->second.insert(*addr);
+  lr.nameOf = [s, deps](uint64_t t) {
+    {
+      std::lock_guard<std::mutex> g(deps->first);
+      deps->second.insert(t);
+    }
+    return s->nameAt(t);
+  };
+  lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
+  bool calleeArityOpt = body->getBoolean("calleeArity").value_or(true);
+  unsigned calleeDepthOpt =
+      unsigned(body->getInteger("calleeDepth").value_or(2));
+  // Stored lifts: the address and every option that changes the result.
+  std::string key = formatv("api:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}:{8}:{9}:{10}:"
+                            "{11}",
+                            s->stateOfImage(), *addr, lr.abi, lr.optimize,
+                            lr.resolve, lr.resolveIterations, lr.mba,
+                            lr.vectorize, lr.returnRax, lr.llvmOptLevel,
+                            calleeArityOpt, calleeDepthOpt)
+                        .str() + (lr.devirtualize ? ":devirt" : "") +
+                        (lr.snapshot.has_value()
+                             ? (*lr.snapshot ? ":snap" : ":nosnap")
+                             : "");
+  out.lr = lr;
+  out.key = key;
+  out.deps = deps;
+  out.calleeArity = calleeArityOpt;
+  out.calleeDepth = calleeDepthOpt;
+  return out;
+}
+
+/// Stores a finished lift job's response (the project database's lifts).
+void storeJobLift(Session &s, const Job &job,
+                  std::pair<std::mutex, std::set<uint64_t>> &deps,
+                  const std::string &key) {
+  json::Object o = liftResultJson(job);
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  os << json::Value(std::move(o));
+  std::lock_guard<std::mutex> g(deps.first);
+  s.storeLift(key, job.addr, deps.second, text);
+}
+
+
 /// Loading debug info in the background (docs/debuginfo-design.md, phase
 /// 5): one at a time per server; its phase and counts while it runs.
 struct DebugLoadJob {
@@ -379,6 +469,7 @@ struct State {
   ResultStore results;
   std::atomic<bool> agentCancel{false};
   std::shared_ptr<AnalysisProgress> analysis; // whole-binary analysis
+  std::shared_ptr<LiftAllJob> liftAll;        // lifting every function
   std::shared_ptr<struct NamingJob> naming;   // agent naming of all functions
   std::shared_ptr<struct PatchJob> patch;      // recompiling into the binary
   x86::Convention analysisConv = x86::Convention::Win64;
@@ -641,6 +732,8 @@ bool openSession(const std::string &path, std::string &err) {
     state.dex = nullptr;
     state.session = nullptr;
     state.results = {};
+    if (state.liftAll) // lifts of the file that was open
+      state.liftAll->cancel = true;
     return true;
   }
   if (JsSession::looksLikeJs(path)) {
@@ -657,6 +750,8 @@ bool openSession(const std::string &path, std::string &err) {
     state.dex = nullptr;
     state.session = nullptr;
     state.results = {};
+    if (state.liftAll) // lifts of the file that was open
+      state.liftAll->cancel = true;
     return true;
   }
   if (DexSession::looksLikeDex(path)) {
@@ -673,6 +768,8 @@ bool openSession(const std::string &path, std::string &err) {
     state.js = nullptr;
     state.session = nullptr;
     state.results = {};
+    if (state.liftAll) // lifts of the file that was open
+      state.liftAll->cancel = true;
     return true;
   }
   auto s = Session::open(path);
@@ -692,6 +789,8 @@ bool openSession(const std::string &path, std::string &err) {
     state.dex = nullptr;
     state.js = nullptr;
     state.results = {};
+    if (state.liftAll) // lifts of the file that was open
+      state.liftAll->cancel = true;
   }
   // Build the indexes in the background so the first requests are fast.
   std::thread([sp] {
@@ -4083,47 +4182,11 @@ void addRoutes(httplib::Server &svr) {
     auto job = std::make_shared<Job>();
     job->addr = *addr;
     job->started = std::chrono::steady_clock::now();
-    LiftRequest lr;
-    lr.addr = *addr;
-    lr.name = s->displayName(*addr);
-    lr.abi = body->getString("abi").value_or("").str();
-    lr.optimize = body->getBoolean("optimize").value_or(true);
-    lr.resolve = body->getBoolean("resolve").value_or(false);
-    lr.resolveIterations =
-        unsigned(body->getInteger("resolveIterations").value_or(256));
-    lr.mba = body->getBoolean("mba").value_or(false);
-    lr.devirtualize = body->getBoolean("devirtualize").value_or(false);
-    lr.snapshot = body->getBoolean("snapshot");
-    lr.vectorize = body->getBoolean("vectorize").value_or(true);
-    lr.returnRax = body->getString("returns").value_or("state") == "rax";
-    lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
+    LiftSetup setup = makeLiftSetup(s, *body, *addr);
+    LiftRequest lr = setup.lr;
     lr.cancel = &job->cancel;
-    // The names the result contains (kept with the stored lift, so renames
-    // update it).
-    auto deps = std::make_shared<std::pair<std::mutex, std::set<uint64_t>>>();
-    deps->second.insert(*addr);
-    lr.nameOf = [s, deps](uint64_t t) {
-      {
-        std::lock_guard<std::mutex> g(deps->first);
-        deps->second.insert(t);
-      }
-      return s->nameAt(t);
-    };
-    lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
-    bool calleeArityOpt = body->getBoolean("calleeArity").value_or(true);
-    unsigned calleeDepthOpt =
-        unsigned(body->getInteger("calleeDepth").value_or(2));
-    // Stored lifts: the address and every option that changes the result.
-    std::string key = formatv("api:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}:{8}:{9}:{10}:"
-                              "{11}",
-                              s->stateOfImage(), *addr, lr.abi, lr.optimize,
-                              lr.resolve, lr.resolveIterations, lr.mba,
-                              lr.vectorize, lr.returnRax, lr.llvmOptLevel,
-                              calleeArityOpt, calleeDepthOpt)
-                          .str() + (lr.devirtualize ? ":devirt" : "") +
-                          (lr.snapshot.has_value()
-                               ? (*lr.snapshot ? ":snap" : ":nosnap")
-                               : "");
+    auto deps = setup.deps;
+    std::string key = setup.key;
     bool fresh = body->getBoolean("fresh").value_or(false);
     if (!fresh)
       if (auto stored = s->cachedLift(key)) {
@@ -4153,9 +4216,8 @@ void addRoutes(httplib::Server &svr) {
         state.jobOrder.pop_front();
       }
     }
-    bool calleeArity = body->getBoolean("calleeArity").value_or(true);
-    unsigned calleeDepth =
-        unsigned(body->getInteger("calleeDepth").value_or(2));
+    bool calleeArity = setup.calleeArity;
+    unsigned calleeDepth = setup.calleeDepth;
     if (job->done)
       return sendJson(res, json::Object{{"job", id}, {"cached", true}});
     auto img = s->image();
@@ -4185,14 +4247,8 @@ void addRoutes(httplib::Server &svr) {
         lr.callees = [s, c](uint64_t t) { return s->summary(c, t); };
       }
       job->result = runLift(*img, lr);
-      if (job->result.ok && !job->cancel) {
-        json::Object o = liftResultJson(*job);
-        std::string text;
-        llvm::raw_string_ostream os(text);
-        os << json::Value(std::move(o));
-        std::lock_guard<std::mutex> g(deps->first);
-        s->storeLift(key, job->addr, deps->second, text);
-      }
+      if (job->result.ok && !job->cancel)
+        storeJobLift(*s, *job, *deps, key);
       job->done = true;
     }).detach();
     sendJson(res, json::Object{{"job", id}});
@@ -4391,6 +4447,133 @@ void addRoutes(httplib::Server &svr) {
     std::lock_guard<std::mutex> g(state.mu);
     if (state.analysis)
       state.analysis->cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  // Lift every function with the lift options of the body (as /api/lift
+  // takes them): the signatures first (the whole analysis, reused where
+  // stored), then the functions without a stored lift, in parallel.
+  svr.Post("/api/liftall", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto job = std::make_shared<LiftAllJob>();
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      if (state.liftAll && state.liftAll->running)
+        return sendError(res, "lifting all functions is already running", 409);
+      if (state.analysis && state.analysis->running)
+        return sendError(res, "an analysis is running", 409);
+      job->running = true;
+      job->started = std::chrono::steady_clock::now();
+      state.liftAll = job;
+    }
+    json::Object opts = *body;
+    std::thread([s, job, opts] {
+      auto setPhase = [&](const char *p) {
+        std::lock_guard<std::mutex> g(job->mu);
+        job->phase = p;
+      };
+      auto img = s->image();
+      std::vector<uint64_t> addrs;
+      for (const FunctionInfo &f : s->functions())
+        addrs.push_back(f.addr);
+      job->total = unsigned(addrs.size());
+      LiftSetup probe = makeLiftSetup(s, opts, addrs.empty() ? 0 : addrs[0]);
+      auto conv = common::parseConvention(probe.lr.abi);
+      bool sigs = probe.lr.returnRax && probe.calleeArity && conv &&
+                  *conv != x86::Convention::None;
+      if (sigs) {
+        setPhase("signatures");
+        AnalysisOptions ao;
+        ao.convention = *conv;
+        ao.reuse = true;
+        ao.snapshot = probe.lr.snapshot;
+        std::thread watch([job] {
+          while (!job->analysis.cancel) {
+            if (job->cancel)
+              job->analysis.cancel = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+        });
+        runAnalysis(*s, ao, job->analysis);
+        job->analysis.cancel = true; // ends the watcher
+        watch.join();
+      }
+      setPhase("lifting");
+      std::atomic<size_t> next{0};
+      unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+      std::vector<std::thread> workers;
+      for (unsigned w = 0; w < n; ++w)
+        workers.emplace_back([&] {
+          for (size_t i; !job->cancel && (i = next++) < addrs.size();) {
+            LiftSetup st = makeLiftSetup(s, opts, addrs[i]);
+            if (s->cachedLift(st.key)) {
+              ++job->already;
+              ++job->done;
+              continue;
+            }
+            Job one;
+            one.addr = addrs[i];
+            one.name = st.lr.name;
+            st.lr.cancel = &job->cancel;
+            if (sigs) {
+              x86::Convention c = *conv;
+              st.lr.callees = [s, c](uint64_t t) { return s->summary(c, t); };
+            }
+            one.result = runLift(*img, st.lr);
+            if (one.result.ok && !job->cancel)
+              storeJobLift(*s, one, *st.deps, st.key);
+            else if (!one.result.ok && !job->cancel)
+              ++job->failed;
+            if (!job->cancel)
+              ++job->done;
+          }
+        });
+      for (std::thread &t : workers)
+        t.join();
+      job->seconds = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - job->started)
+                         .count();
+      setPhase(job->cancel ? "cancelled" : "done");
+      job->running = false;
+    }).detach();
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/liftall", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<LiftAllJob> j;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      j = state.liftAll;
+    }
+    if (!j)
+      return sendJson(res, json::Object{{"running", false}});
+    std::string phase;
+    {
+      std::lock_guard<std::mutex> g(j->mu);
+      phase = j->phase;
+    }
+    double secs = j->running ? std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - j->started)
+                                   .count()
+                             : j->seconds;
+    sendJson(res, json::Object{{"running", j->running.load()},
+                               {"phase", phase},
+                               {"total", j->total.load()},
+                               {"done", j->done.load()},
+                               {"failed", j->failed.load()},
+                               {"already", j->already.load()},
+                               {"signaturesTotal", j->analysis.total.load()},
+                               {"signaturesDone", j->analysis.done.load()},
+                               {"seconds", secs}});
+  });
+
+  svr.Delete("/api/liftall", [](const httplib::Request &, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.liftAll)
+      state.liftAll->cancel = true;
     sendJson(res, json::Object{{"ok", true}});
   });
 

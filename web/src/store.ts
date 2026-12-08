@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
-  type CveResult,
+  type CveResult, type LiftAllStatus,
 } from './api';
 import { demangledOf } from './demangle';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
@@ -130,6 +130,7 @@ export interface State {
   importNames: Map<bigint, string>;
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
+  liftAll: LiftAllStatus | null;
   naming: NamingStatus | null;
   dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo'; addr?: bigint; word?: string };
   /** Bumped when the user types change (the Types pane searches again). */
@@ -187,6 +188,7 @@ let state: State = {
   importNames: new Map(),
   summaries: new Map(),
   analysis: null,
+  liftAll: null,
   naming: null,
   dialog: null,
   typesVersion: 0,
@@ -297,6 +299,7 @@ export async function loadSession(session: SessionInfo | null) {
     start = entry !== 0n ? entry : functions.length ? big(functions[0].addr) : null;
   }
   if (start !== null) navigate(start, false);
+  pollLiftAll(); // a lift of all functions still running (page reloaded)
 }
 
 export async function refreshAnnotations() {
@@ -376,6 +379,20 @@ export function followAddress(a: bigint) {
 export async function openFunction(addr: bigint) {
   await navigate(addr);
   showLiftAt(addr, true);
+}
+
+let walkTimer: number | undefined;
+let walking = false;
+
+/** A step through the function list (arrow keys): moves at once, shows the
+ *  lift once the keys rest (holding a key starts no lift per function);
+ *  one history entry per walk (Esc goes back to where it started). */
+export async function walkToFunction(addr: bigint) {
+  const record = !walking;
+  walking = true;
+  window.clearTimeout(walkTimer);
+  walkTimer = window.setTimeout(() => { walking = false; showLiftAt(addr, true); }, 300);
+  await navigate(addr, record);
 }
 
 /** After a move to `addr`: the lift of its function (cached, running or
@@ -622,6 +639,52 @@ export function pollAnalysis() {
 }
 
 export function cancelAnalysis() { api.cancelAnalysis().catch(() => {}); }
+
+let liftAllTimer: number | undefined;
+let liftAllRefreshed = 0;
+
+/** Lifts every function with the toolbar's lift options (stored in the
+ *  project database: the functions open without lifting again). */
+export async function startLiftAll() {
+  try {
+    await api.liftAll({ ...getState().liftOptions });
+  } catch (e: any) {
+    setStatus(String(e.message ?? e));
+  }
+  liftAllRefreshed = Date.now();
+  pollLiftAll();
+}
+
+export function pollLiftAll() {
+  window.clearTimeout(liftAllTimer);
+  api.liftAllStatus().then((a) => {
+    const was = getState().liftAll;
+    setState({ liftAll: a.phase ? a : null });
+    if (a.running) {
+      // The lifted tags and signatures as they come.
+      if (Date.now() - liftAllRefreshed > 3000) {
+        liftAllRefreshed = Date.now();
+        refreshFunctions();
+        refreshSummaries();
+      }
+      liftAllTimer = window.setTimeout(pollLiftAll, 700);
+    } else if (was?.running) {
+      refreshFunctions();
+      refreshSummaries();
+      setStatus(`lift all ${a.phase}: ${a.done}/${a.total} functions in ${(a.seconds ?? 0).toFixed(1)}s` +
+                (a.already ? `, ${a.already} were stored` : '') + (a.failed ? `, ${a.failed} failed` : ''));
+    }
+  }).catch(() => {});
+}
+
+export function cancelLiftAll() { api.cancelLiftAll().catch(() => {}); }
+
+/** Progress of lifting all functions, 0-100 (the signatures phase counts
+ *  on its own). */
+export function liftAllPercent(a: LiftAllStatus): number {
+  const [d, t] = a.phase === 'signatures' ? [a.signaturesDone ?? 0, a.signaturesTotal ?? 0] : [a.done ?? 0, a.total ?? 0];
+  return t ? Math.min(100, Math.floor((100 * d) / t)) : 0;
+}
 
 /** Short argument column text: "2", "1+s2", "?" (not reliable). */
 export function argText(s: Summary | undefined): string {

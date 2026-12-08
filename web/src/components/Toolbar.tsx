@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { COPYRIGHT, Logo } from './Logo';
 import { api, type RecentFile } from '../api';
 import { PANES, showPane, resetLayout } from '../App';
-import { cancelAnalysis, clearLiftCache, loadSession, setStatus, startAnalysis } from '../store';
+import { cancelAnalysis, cancelLiftAll, clearLiftCache, liftAllPercent, loadSession, setStatus, startAnalysis, startLiftAll } from '../store';
 import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLiftOptions, setState, useStore } from '../store';
 
 export function Toolbar() {
@@ -22,6 +22,22 @@ export function Toolbar() {
   const [recent, setRecent] = useState<RecentFile[]>([]);
   const [deobfOpen, setDeobfOpen] = useState(false);
   const deobfRef = useRef<HTMLDivElement>(null);
+  const liftAll = useStore((s) => s.liftAll);
+  const [analyzeOpen, setAnalyzeOpen] = useState(false);
+  const analyzeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!analyzeOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (analyzeRef.current && !analyzeRef.current.contains(e.target as Node)) setAnalyzeOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAnalyzeOpen(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [analyzeOpen]);
   useEffect(() => { api.recent().then(setRecent).catch(() => {}); }, [session?.path]);
   useEffect(() => {
     if (!deobfOpen) return;
@@ -135,10 +151,35 @@ export function Toolbar() {
       {lift?.running
         ? <button className="btn" onClick={cancelLift}>Cancel lift</button>
         : <button className="btn primary" disabled={!session} onClick={() => liftCurrent(true)} title="Lift the current function (F5)">Lift (F5)</button>}
-      {analysis?.running
+      {liftAll?.running
+        ? <button className="btn" onClick={cancelLiftAll} title="Cancel lifting all functions (the lifts done so far stay stored)">
+            {liftAll.phase === 'signatures' ? 'Signatures' : 'Lifting'} {liftAllPercent(liftAll)}%…
+          </button>
+        : analysis?.running
         ? <button className="btn" onClick={cancelAnalysis} title="Cancel the analysis">Analyzing {analysis.done}/{analysis.total}…</button>
-        : <button className="btn" disabled={!session} onClick={(e) => startAnalysis(e.shiftKey)}
-                  title="Lift every function bottom-up over the call graph, in parallel, and record argument counts and return values (Shift: redo all)">Analyze all</button>}
+        : <div className="menu-wrap" ref={analyzeRef}>
+            <button className={`btn${analyzeOpen ? ' active' : ''}`} disabled={!session} aria-expanded={analyzeOpen}
+                    onClick={(e) => { if (e.shiftKey) startAnalysis(true); else setAnalyzeOpen((v) => !v); }}
+                    title="Analyze every function: signatures, or full lifts (Shift: redo the signatures)">Analyze all ▾</button>
+            {analyzeOpen && (
+              <div className="menu-panel" role="menu">
+                <div className="menu-title">Analyze all</div>
+                <div className="menu-item" role="menuitem" onClick={() => { setAnalyzeOpen(false); startAnalysis(false); }}
+                     title="Lift every function bottom-up over the call graph, in parallel, and record argument counts and return values">
+                  Signatures <span className="menu-hint">args and returns</span>
+                </div>
+                <div className="menu-item" role="menuitem" onClick={() => { setAnalyzeOpen(false); startAnalysis(true); }}
+                     title="The same, computing every signature again instead of reusing the stored ones">
+                  Signatures, redo all
+                </div>
+                <div className="menu-sep" />
+                <div className="menu-item" role="menuitem" onClick={() => { setAnalyzeOpen(false); startLiftAll(); }}
+                     title="Signatures first, then a full lift (pseudo C and the other views) of every function with the current lift options, stored in the project database: they open without lifting again. Progress in the Jobs window.">
+                  Lift all functions <span className="menu-hint">pseudo C, current options</span>
+                </div>
+              </div>
+            )}
+          </div>}
       {session && !session.kind &&
         <button className="btn" onClick={() => setState({ dialog: { kind: 'debugInfo' } })}
                 title="PDB or DWARF: where it is, load or unload it">Debug info…</button>}

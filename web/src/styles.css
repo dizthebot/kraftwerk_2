@@ -180,6 +180,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .toolbar .menu-item:hover { background: var(--cur); }
 .menu-sep { height: 1px; background: var(--border); margin: 5px 0; }
+.menu-hint { margin-left: auto; padding-left: 14px; color: var(--fg-dim); font-size: 11px; }
+.progress { height: 6px; border-radius: 3px; background: var(--bg3); overflow: hidden; flex: 1; min-width: 60px; }
+.progress > div { height: 100%; background: var(--accent); transition: width 0.4s ease; }
+.liftall-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .btn {
   background: var(--bg3); border: 1px solid var(--border); border-radius: 4px;
   padding: 3px 9px; cursor: pointer; color: var(--fg); white-space: nowrap;

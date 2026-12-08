@@ -121,6 +121,11 @@ export interface LiftOptions {
   fresh?: boolean;
 }
 export interface Summary { addr: Hex; intArgs: number; fpArgs: number; stackArgs: number; returnsRax: boolean; complete: boolean; source: string; proto: string; returnsFP?: number }
+/** Lifting every function (Analyze all > Lift all functions). */
+export interface LiftAllStatus {
+  running: boolean; phase?: string; total?: number; done?: number; failed?: number; already?: number;
+  signaturesTotal?: number; signaturesDone?: number; seconds?: number;
+}
 export interface AnalysisStatus { running: boolean; phase?: string; total?: number; done?: number; incomplete?: number; failed?: number; seconds?: number }
 export interface NamingStatus {
   running: boolean; phase?: string; current?: string; error?: string;
@@ -198,6 +203,9 @@ export const api = {
   analyze: (abi: string, redo = false, snapshot = false) => req<{ ok: boolean }>('POST', '/api/analyze', { abi, redo, snapshot }),
   analysis: () => req<AnalysisStatus>('GET', '/api/analyze'),
   cancelAnalysis: () => req<{ ok: boolean }>('DELETE', '/api/analyze'),
+  liftAll: (o: LiftOptions) => req<{ ok: boolean }>('POST', '/api/liftall', o),
+  liftAllStatus: () => req<LiftAllStatus>('GET', '/api/liftall'),
+  cancelLiftAll: () => req<{ ok: boolean }>('DELETE', '/api/liftall'),
   recent: () => req<RecentFile[]>('GET', '/api/recent'),
   open: (path: string) => req<SessionInfo>('POST', '/api/open', { path }),
   /** Define or undefine data: 1, 2, 4, 8 bytes (db/dw/dd/dq), 0 undefines. */

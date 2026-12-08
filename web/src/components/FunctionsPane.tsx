@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { big } from '../api';
-import { argText, openFunction, setDemangle, setState, useStore } from '../store';
-import { VirtualList } from './VirtualList';
+import { argText, openFunction, setDemangle, setState, useStore, walkToFunction } from '../store';
+import { VirtualList, type VirtualListHandle } from './VirtualList';
 
 type Sort = 'addr' | 'name' | 'size' | 'args';
 
@@ -77,12 +77,48 @@ export function FunctionsPane() {
   }, [functions, filter, sort, summaries, demangle]);
 
   const rename = (addr: string) => setState({ dialog: { kind: 'rename', addr: big(addr) } });
+
+  // Arrow keys walk the list (PageUp/PageDown by a page, Home/End), Enter
+  // opens the function at once.
+  const list = useRef<VirtualListHandle>(null);
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!rows.length || e.altKey || e.ctrlKey || e.metaKey) return;
+    const cur = func ? rows.findIndex((r) => r.addr === func.addr) : -1;
+    const el = list.current?.element();
+    const page = Math.max(1, Math.floor((el?.clientHeight ?? 400) / 20) - 1);
+    let i: number;
+    switch (e.key) {
+      case 'ArrowDown': i = cur < 0 ? 0 : cur + 1; break;
+      case 'ArrowUp': i = cur < 0 ? 0 : cur - 1; break;
+      case 'PageDown': i = cur < 0 ? 0 : cur + page; break;
+      case 'PageUp': i = cur < 0 ? 0 : cur - page; break;
+      case 'Home': i = 0; break;
+      case 'End': i = rows.length - 1; break;
+      case 'Enter':
+        if (cur >= 0) { e.preventDefault(); openFunction(big(rows[cur].addr)); }
+        return;
+      default: return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    i = Math.max(0, Math.min(rows.length - 1, i));
+    if (i === cur) return;
+    list.current?.reveal(i);
+    walkToFunction(big(rows[i].addr));
+  };
   const toggleTagFilter = (tag: string) => setFilter((cur) => cur.trim().toLowerCase() === tag ? '' : tag);
 
   return (
     <div className="pane">
       <div className="pane-header">
-        <input type="text" placeholder="Filter functions or tags…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <input type="text" placeholder="Filter functions or tags…" value={filter} onChange={(e) => setFilter(e.target.value)}
+               onKeyDown={(e) => {
+                 // down/up from the filter: into the (filtered) list
+                 if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                   onKeyDown(e);
+                   list.current?.element()?.focus();
+                 }
+               }} />
         <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} title="Sort">
           <option value="addr">by address</option>
           <option value="name">by name</option>
@@ -103,6 +139,8 @@ export function FunctionsPane() {
       <div className="pane-body mono">
         {functions.length === 0 ? <div className="empty">No functions</div> : (
           <VirtualList
+            ref={list}
+            onKeyDown={onKeyDown}
             count={rows.length}
             render={(i, style) => {
               const f = rows[i];
@@ -117,7 +155,11 @@ export function FunctionsPane() {
                 '\nDouble-click or right-click to rename';
               return (
                 <div key={f.addr} style={style} className={'vrow frow' + (current ? ' cursor current' : '')}
-                     onClick={() => openFunction(big(f.addr))}
+                     onClick={(e) => {
+                       // the list keeps the keyboard focus for the arrow keys
+                       (e.currentTarget.closest('[tabindex]') as HTMLElement | null)?.focus();
+                       openFunction(big(f.addr));
+                     }}
                      onDoubleClick={() => rename(f.addr)}
                      onContextMenu={(e) => { e.preventDefault(); rename(f.addr); }}
                      title={tip}>

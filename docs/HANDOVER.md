@@ -550,6 +550,24 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   crashes on them too). A bad lookup table falls back to the IAT; a table
   stops at its first entry that is neither a name reference nor a clean
   ordinal. Test `pe-damaged-imports.test`.
+- Analyze all opens a menu: Signatures (as before), Signatures redo all
+  (Shift-click still does it directly), Lift all functions. Lift all
+  (`/api/liftall` POST with the /api/lift options, GET status, DELETE
+  cancel; `LiftAllJob`): the whole signature analysis (reused where
+  stored), then every function without a stored lift, in parallel (up to
+  16 threads), each stored under the key /api/lift uses (`makeLiftSetup`,
+  shared with /api/lift; `storeJobLift`). Opening another file cancels it.
+  Progress: the toolbar button ("Lifting 42%…", click cancels) and a bar
+  on top of the Jobs pane; the client refreshes functions (lifted tags)
+  and summaries every 3 s while it runs. Not tested in lit (no HTTP in the
+  tool mode); tried by hand on a 168-function PE (2 s, all tagged).
+- Functions pane keys: arrow keys, PageUp/PageDown, Home/End walk the
+  (filtered) list; the move is immediate, the lift shows once the keys
+  rest 300 ms (`walkToFunction`, one history entry per walk); Enter opens;
+  down/up in the filter box go into the list. Clicking a row focuses the
+  list. Not driven in a browser: this machine's Firefox 161 has no remote
+  agent (neither --marionette nor --remote-debugging-port is recognized),
+  so the scratch Marionette/BiDi drivers do not work; `--screenshot` does.
 - Functions pane: a "lifted" tag on functions with a stored lift
   (`Session::liftedFunctions`, added to the `/api/functions` tags; the
   client tags a function when its lift job ends ok). Not counted as

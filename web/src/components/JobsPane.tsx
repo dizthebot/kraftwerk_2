@@ -1,13 +1,15 @@
 // Lift jobs running in the background (and recent ones): click to open the
-// function, cancel a running one.
+// function, cancel a running one. On top, lifting all functions (Analyze
+// all > Lift all functions) with a progress bar.
 
 import { useEffect, useState } from 'react';
 import { api, big, type JobInfo } from '../api';
-import { cancelJob, openFunction, useStore } from '../store';
+import { cancelJob, cancelLiftAll, liftAllPercent, openFunction, useStore } from '../store';
 
 export function JobsPane() {
   const session = useStore((s) => s.session);
   const [jobs, setJobs] = useState<JobInfo[]>([]);
+  const liftAll = useStore((s) => s.liftAll);
   useEffect(() => {
     if (!session) return;
     let live = true;
@@ -29,6 +31,26 @@ export function JobsPane() {
       <div className="pane-header" style={{ color: 'var(--fg-dim)' }}>
         {running ? `${running} running` : 'No lift running'} · {jobs.length} jobs
       </div>
+      {liftAll && (() => {
+        const pct = liftAll.running ? liftAllPercent(liftAll) : liftAll.phase === 'done' ? 100 : liftAllPercent(liftAll);
+        const what = liftAll.phase === 'signatures'
+          ? `signatures ${liftAll.signaturesDone ?? 0}/${liftAll.signaturesTotal ?? 0}`
+          : `${liftAll.done ?? 0}/${liftAll.total ?? 0} functions`;
+        return (
+          <div className="liftall-row mono" title={`Lift all functions: ${liftAll.phase}` +
+               (liftAll.already ? `\n${liftAll.already} were already stored` : '') +
+               (liftAll.failed ? `\n${liftAll.failed} failed` : '')}>
+            <span style={{ color: 'var(--func)' }}>Lift all</span>
+            <div className="progress"><div style={{ width: `${pct}%` }} /></div>
+            <span style={{ color: liftAll.running ? 'var(--accent)' : 'var(--fg-dim)', minWidth: '4ch', textAlign: 'right' }}>{pct}%</span>
+            <span style={{ color: 'var(--fg-dim)' }}>
+              {liftAll.running ? what : `${liftAll.phase} · ${what}`} · {(liftAll.seconds ?? 0).toFixed(0)} s
+              {liftAll.failed ? <span style={{ color: 'var(--danger)' }}> · {liftAll.failed} failed</span> : null}
+            </span>
+            {liftAll.running && <button className="btn small" onClick={cancelLiftAll}>Cancel</button>}
+          </div>
+        );
+      })()}
       <div className="pane-body mono">
         {jobs.length === 0 ? <div className="empty">Lifts run here in the background.</div> :
           [...jobs].reverse().map((j) => (
