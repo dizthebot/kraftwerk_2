@@ -83,6 +83,9 @@ export function Toolbar() {
       </select>
       <button className="btn" disabled={!session || session.format !== 'PE'} title="Run the PE loader stub in the emulator and lift from its state"
               onClick={() => setState({ dialog: { kind: 'loader' } })}>Emulate loader…</button>
+      <button className={'btn' + (session?.memoryDump ? ' active' : '')} disabled={!session || session.format !== 'PE'}
+              title={session?.memoryDump ? 'Memory state from ' + session.memoryDump.path : 'Lift with the memory of the running program from a Windows minidump (.dmp)'}
+              onClick={() => setState({ dialog: { kind: 'memoryDump' } })}>Memory dump{session?.memoryDump ? ' ✓' : '…'}</button>
       <div className="sep" />
       <button className="btn ghost" disabled={!history} onClick={goBack} title="Back (Esc)">◀</button>
       <button className="btn ghost" disabled={!future} onClick={goForward} title="Forward (Alt+→)">▶</button>

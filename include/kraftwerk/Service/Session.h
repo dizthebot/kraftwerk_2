@@ -156,7 +156,21 @@ public:
   /// summaries and stored lifts); +2 when opened as a memory snapshot.
   int stateOfImage() const {
     std::lock_guard<std::mutex> g(mu);
-    return imageState + (snapshotOpen ? 2 : 0);
+    return imageState + (snapshotOpen ? 2 : 0) + (dumpPath.empty() ? 0 : 4);
+  }
+  /// Attaches a Windows minidump of the running program
+  /// (BinaryImage::attachMemoryDump): the image's sections take the dumped
+  /// bytes, other addresses read from the dump, lifts treat the memory as
+  /// a snapshot. Kept in the project (extra "memoryDump": reopening
+  /// attaches it again); lifts are stored apart from the plain image's.
+  /// An empty path detaches. The dump must have the binary's module at its
+  /// image base (else open the .dmp itself).
+  llvm::Error attachMemoryDump(const std::string &path);
+  /// The attached dump's path (empty: none; also when the binary opened is
+  /// a .dmp itself: memoryDumpOpened()).
+  std::string memoryDumpPath() const {
+    std::lock_guard<std::mutex> g(mu);
+    return dumpPath;
   }
   /// Sessions opened from now on treat their image as a memory snapshot
   /// (BinaryImage::setSnapshot; kraftwerk-server --snapshot).
@@ -359,6 +373,9 @@ private:
   /// emulation) -> address.
   std::map<std::pair<int, int>, std::map<uint64_t, CallSummary>> sums;
   int imageState = 0;
+  std::string dumpPath;
+  /// The image before a dump was attached (to detach it).
+  std::optional<BinaryImage> beforeDump;
 
   std::string dbPath;
   ::sqlite3 *db = nullptr;

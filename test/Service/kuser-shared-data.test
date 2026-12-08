@@ -1,0 +1,28 @@
+# Windows maps KUSER_SHARED_DATA read-only at 0x7FFE0000 in every process;
+# reads from it print as SharedUserData->Field (the WDK's pointer), with
+# the union member of the access's width, bytes inside a field through the
+# field's address, and variable indexes into arrays. Self-contained C
+# defines the record and the pointer, and compiles.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/kuser.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"major","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=MAJOR
+# MAJOR: return SharedUserData->NtMajorVersion;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"major_byte1","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=BYTE
+# BYTE: return (uint64_t)((uint8_t *)&SharedUserData->NtMajorVersion)[1];
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ticks","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=TICKS
+# TICKS: return SharedUserData->TickCountQuad;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"debugger","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=DBG
+# DBG: return SharedUserData->KdDebuggerEnabled;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"feature","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=FEAT
+# FEAT: SharedUserData->ProcessorFeatures[{{.*}}]
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"major_byte1","abi":"win64","view":"c","self_contained":true}' | grep -v '^;' > %t.byte.c
+# RUN: FileCheck %s --check-prefix=SELF < %t.byte.c
+# SELF: struct _KUSER_SHARED_DATA {
+# SELF: #define SharedUserData ((KUSER_SHARED_DATA *const)0x7FFE0000)
+# RUN: clang --target=x86_64-windows-msvc -fsyntax-only -Wno-int-conversion -Werror %t.byte.c
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"feature","abi":"win64","view":"c","self_contained":true}' | grep -v '^;' > %t.feat.c
+# RUN: clang --target=x86_64-windows-msvc -fsyntax-only -Wno-int-conversion -Werror %t.feat.c
+# The same address in an ELF is no Windows structure.
+# RUN: kraftwerk-server %t.elf --tool=lift --tool-args='{"addr":"major","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=ELF
+# ELF-NOT: SharedUserData
+# ELF: 0x7ffe026c

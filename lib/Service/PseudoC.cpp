@@ -868,7 +868,7 @@ class Printer {
                      std::vector<const llvm::Instruction *> parts) {
       for (const RecObj &o : RecordObjects())
         if (o.frame == frame && a >= o.at && a < o.at + int64_t(o.rec->size))
-          out.push_back({names.count(o.v) ? names[o.v] + "." : o.v->getName().str() + ".", o.rec, a - o.at, x, parts});
+          out.push_back({(names.count(o.v) ? names[o.v] : o.v->getName().str()) + Member(o.v), o.rec, a - o.at, x, parts});
     };
     if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
       auto *sum = llvm::dyn_cast<llvm::BinaryOperator>(ip->getOperand(0));
@@ -1040,7 +1040,7 @@ class Printer {
     if (auto f = StructName(ptr); f && IsField(*f))
       return {*f, kPrimary};
     if (auto f = StructName(ptr); f && !FirstField(ptr).empty())
-      return {*f + "." + FirstField(ptr), kPrimary};  // offset 0: the first field
+      return {*f + Member(ptr) + FirstField(ptr), kPrimary};  // offset 0: the first field
     // Kraftwerk: a declared scalar on the stack, accessed as a whole.
     if (auto sc = Scalar(ptr); sc && sc->second == DL.getTypeStoreSize(t).getFixedValue())
       return {*StructName(ptr), kPrimary};
@@ -1074,6 +1074,12 @@ class Printer {
   bool TypedPointerArg(const llvm::Value *v) const {
     auto *a = llvm::dyn_cast<llvm::Argument>(v);
     return a && a->getType()->isPointerTy();
+  }
+  // Kraftwerk: how a record object's fields are named: "->" for one
+  // reached through a pointer (kraftwerk.pointer_object, SharedUserData).
+  static const char *Member(const llvm::Value *v) {
+    auto *g = llvm::dyn_cast<llvm::GlobalVariable>(v);
+    return g && g->getMetadata("kraftwerk.pointer_object") ? "->" : ".";
   }
   static std::string FirstField(const llvm::Value *v) {
     const llvm::MDNode *md = nullptr;

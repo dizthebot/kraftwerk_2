@@ -574,6 +574,61 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   list. Not driven in a browser: this machine's Firefox 161 has no remote
   agent (neither --marionette nor --remote-debugging-port is recognized),
   so the scratch Marionette/BiDi drivers do not work; `--screenshot` does.
+- PE dumps in memory layout (every section at its virtual address in the
+  file with all its bytes, file size >= SizeOfImage: what dumpers write)
+  open as memory snapshots (`BinaryImage::isMemoryLayoutDump`, a load
+  note; the toolbar's snapshot switch is on and can be turned off): loads
+  from writable sections fold to the dumped bytes. A protected game dump
+  stopped at `jump_indirect(*(uint64_t *)0x14a1129be - 0x50bd82f)` because
+  that key sits in a writable, executable section. Test
+  `pe-memory-dump.test` (`test/Inputs/pe-to-memory-layout.py`).
+- Go to (g) keeps the targets that worked in the project database (extra
+  `gotoHistory`, newest first, 50): Up/Down in the input walk them like a
+  shell history (Down past the newest gives back what was typed), the
+  latest 8 are listed while the input is empty. Not driven in a browser.
+- KUSER_SHARED_DATA: in PE lifts, constant addresses in 0x7FFE0000 +
+  size print as `SharedUserData->Field` (the WDK's pointer;
+  `kraftwerk.pointer_object` makes the printer use `->`). The record and
+  KSYSTEM_TIME / NT_PRODUCT_TYPE / ALTERNATIVE_ARCHITECTURE_TYPE are not in
+  the user-mode SDK: `lib/Service/WindowsBuiltinTypes.inc` declares them in
+  C, parsed with CDecl into every windows-* library when it loads. Layout
+  of ntddk.h, WDK 10.0.26100, x64 (size 0xA80, all 122 field offsets
+  checked with clang against the header; the online docs list the tail in
+  the wrong order). Union member by access width (`fieldAt(off, bytes)`:
+  8 bytes at 0x320 is TickCountQuad), bytes inside a field
+  (`containingField`) as `((uint8_t *)&SharedUserData->NtMajorVersion)[1]`
+  or `(*(uint64_t *)((uint8_t *)&... + 1))`. Field addresses of all record
+  globals are now made once each at the top of the entry block (no more
+  `Field498`, `Field500` duplicates). Self-contained C defines the record
+  and `#define SharedUserData ((KUSER_SHARED_DATA *const)0x7FFE0000)`;
+  enum typedefs now follow their definitions there. A user type applied at
+  0x7FFE0000 wins. Lift format 13. Test `kuser-shared-data.test`.
+  Not done: the whole WDK (km headers of 26100 exist in the installed SDK)
+  as type library entries.
+- Windows minidumps (.dmp) as the memory state (`include/kraftwerk/Support/
+  MiniDump.h`, our own reader, nothing vendored: the file mapped, ranges as
+  views into it, sorted, adjacent ones merged, binary search; the memory
+  info list for protections; modules; threads with TEB, rip, rsp). Two
+  ways in: open the .dmp itself (BinaryImage::load builds its main module
+  in memory layout at the run-time base, `moduleImageFromDump`;
+  `setPreferredDumpModule` picks another, no option wired yet), or attach
+  it to the opened binary (toolbar "Memory dump…", `/api/memorydump`, tool
+  `attach_memory_dump`, kept in extra `memoryDump`, re-attached on open;
+  the binary must be at its image base in the dump). The image's sections
+  take the dumped bytes; outside them `bytesAt` / `mappedBytes` /
+  `isExecutable` read the dump, `readOnlyBytes` only read-only MEM_IMAGE
+  pages (system DLL code and constants). Snapshot on; lifts stored apart
+  (`stateOfImage` +4). A 900 MB full dump of a game (module 565 MB)
+  opens in 0.5 s, lifts 0x140119350 as the dumped .exe does. Saturn's
+  reference (`udmp-parser`) does a map lookup and a copy per read and
+  retries once across a range boundary. Not done: gsbase = the dump's TEB
+  (saturn uses the lowest TEB) and thread contexts as entry state; the
+  module choice in the UI. Test `minidump.test`
+  (`test/Inputs/make-minidump.py` writes a dump of our own test PE).
+- Sections pane (Windows > Sections, next to Functions in a new layout):
+  name, range, size, permissions (W+X red), file offset and bytes in the
+  file; click goes to the start, the cursor's section is marked. The
+  session JSON's segments carry `read`, `fileOffset`, `fileSize`.
 - Uploads (`/api/upload`, the Open dialog's file picker) stream to the
   upload cache (`.part`, renamed when complete) instead of holding the file
   in memory; the HTTP limit is 64 GiB for them, every other request body

@@ -1,6 +1,7 @@
 //===- Tools.cpp - Tools the agent can call on a session ------------------===//
 
 #include "kraftwerk/Service/Tools.h"
+#include "kraftwerk/Support/MiniDump.h"
 #include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/CVE.h"
@@ -969,6 +970,34 @@ std::vector<Tool> makeTools() {
                        out += "; " + std::to_string(i + 1) + " " +
                               p->getString("name").value_or("").str() + ":" + notes + "\n";
                    }
+                 return out;
+               }});
+
+  t.push_back({"attach_memory_dump",
+               "Attach a Windows minidump (.dmp) of the running program as its memory "
+               "state: the binary's sections take the dumped bytes, reads elsewhere (heap, "
+               "stacks, other modules, KUSER_SHARED_DATA) come from the dump, and lifts fold "
+               "loads as from a memory snapshot. The dump must have the binary loaded at its "
+               "image base (else open the .dmp itself). Kept in the project. An empty path "
+               "detaches. Without a path argument: what is attached, with the dump's modules.",
+               schema({{"path", prop("string", "path of the .dmp file; empty to detach")}}, {}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 if (a.get("path")) {
+                   if (llvm::Error e = ctx.session.attachMemoryDump(argStr(a, "path")))
+                     return "error: " + llvm::toString(std::move(e));
+                 }
+                 auto img = ctx.session.image();
+                 const MiniDump *d = img->memoryDump();
+                 if (!d)
+                   return "no memory dump attached\n";
+                 std::string out = "memory dump " + d->path() + ": " +
+                                   std::to_string(d->ranges().size()) + " ranges, " +
+                                   std::to_string(d->memoryBytes() >> 10) + " KiB, " +
+                                   std::to_string(d->threads().size()) + " threads\n";
+                 for (const MiniDump::Module &m : d->modules())
+                   out += "  0x" + llvm::utohexstr(m.base, true) + " +0x" +
+                          llvm::utohexstr(m.size, true) + " " + m.name().str() +
+                          (m.base == img->imageBase() ? "  (this binary)" : "") + "\n";
                  return out;
                }});
 

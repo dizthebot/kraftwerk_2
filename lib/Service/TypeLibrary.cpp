@@ -1,6 +1,7 @@
 //===- TypeLibrary.cpp - Platform type libraries (format v2) --------------===//
 
 #include "kraftwerk/Service/TypeLibrary.h"
+#include "kraftwerk/Service/CDecl.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/ADT/StringExtras.h"
@@ -159,7 +160,24 @@ const TypeLibrary *TypeLibrary::get(llvm::StringRef name) {
     std::string text;
     if (!gunzip(e->begin, size_t(e->end - e->begin), text, lib->loadError))
       break;
-    lib->load(std::move(text));
+    lib->load(text);
+    // Windows: types user-mode code meets that the SDK headers lack
+    // (KUSER_SHARED_DATA), declared in C and added as platform entries.
+    if (lib->ok() && name.starts_with("windows-")) {
+      static const char *const kWindowsBuiltin =
+#include "WindowsBuiltinTypes.inc"
+          ;
+      CDeclResult r = parseCDeclarations(kWindowsBuiltin, *lib);
+      for (const CDeclError &e : r.errors)
+        llvm::errs() << "built-in Windows types, line " << e.line << ": " << e.message << "\n";
+      if (!r.entries.empty()) {
+        std::unique_ptr<TypeLibrary> full(new TypeLibrary());
+        full->libName = e->name;
+        full->load(text + (text.empty() || text.back() == '\n' ? "" : "\n") + r.entries);
+        if (full->ok())
+          lib = std::move(full);
+      }
+    }
     break;
   }
   const TypeLibrary *out = lib && lib->ok() ? lib.get() : nullptr;

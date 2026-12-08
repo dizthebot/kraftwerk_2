@@ -1,4 +1,5 @@
 #include "kraftwerk/Support/BinaryImage.h"
+#include "kraftwerk/Support/MiniDump.h"
 
 #include <set>
 
@@ -32,6 +33,102 @@ static std::string &preferredSliceName() {
 }
 void kraftwerk::BinaryImage::setPreferredSlice(StringRef arch) {
   preferredSliceName() = arch.str();
+}
+static std::string &preferredDumpModuleName() {
+  static std::string name;
+  return name;
+}
+void kraftwerk::BinaryImage::setPreferredDumpModule(StringRef name) {
+  preferredDumpModuleName() = name.str();
+}
+
+Expected<std::vector<uint8_t>>
+kraftwerk::BinaryImage::moduleImageFromDump(const MiniDump &dump, StringRef module) {
+  const MiniDump::Module *mod = nullptr;
+  if (module.empty())
+    mod = dump.mainModule();
+  else
+    for (const MiniDump::Module &m : dump.modules())
+      if (m.name().equals_insensitive(module) || StringRef(m.path).equals_insensitive(module))
+        mod = &m;
+  if (!mod) {
+    std::vector<std::string> names;
+    for (const MiniDump::Module &m : dump.modules())
+      names.push_back(m.name().str());
+    return createStringError(std::errc::invalid_argument,
+                             module.empty() ? "the dump lists no modules"
+                                            : ("no module '" + module.str() + "' in the dump (it has " +
+                                               llvm::join(names, ", ") + ")")
+                                                  .c_str());
+  }
+  ArrayRef<uint8_t> head = dump.bytes(mod->base, 0x200);
+  auto u16 = [](const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; };
+  auto u32 = [](const uint8_t *p) {
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+  };
+  if (head.size() < 0x40 || head[0] != 'M' || head[1] != 'Z')
+    return createStringError(std::errc::invalid_argument,
+                             "the dump has no PE header of %s at 0x%s", mod->name().str().c_str(),
+                             utohexstr(mod->base).c_str());
+  uint32_t nt = u32(head.data() + 0x3c);
+  ArrayRef<uint8_t> ntHead = dump.bytes(mod->base + nt, 24 + 0xf0);
+  if (ntHead.size() < 24 + 0x70 || u32(ntHead.data()) != 0x4550)
+    return createStringError(std::errc::invalid_argument, "%s: no PE signature in the dump",
+                             mod->name().str().c_str());
+  uint32_t nSecs = u16(ntHead.data() + 6), optSize = u16(ntHead.data() + 20);
+  uint32_t magic = u16(ntHead.data() + 24);
+  uint32_t sizeOfImage = u32(ntHead.data() + 24 + 56);
+  uint64_t size = std::max<uint64_t>(mod->size, sizeOfImage);
+  if (!size || size > (uint64_t(4) << 30))
+    return createStringError(std::errc::invalid_argument, "%s: implausible image size",
+                             mod->name().str().c_str());
+  // Every page of the module the dump holds; the rest stays zero.
+  std::vector<uint8_t> img(size, 0);
+  for (uint64_t a = 0; a < size;) {
+    ArrayRef<uint8_t> b = dump.bytesAt(mod->base + a);
+    if (b.empty()) {
+      a = (a | 0xfff) + 1;
+      continue;
+    }
+    uint64_t n = std::min<uint64_t>(b.size(), size - a);
+    std::copy(b.begin(), b.begin() + n, img.begin() + a);
+    a += n;
+  }
+  uint64_t opt = nt + 24, secs = opt + optSize;
+  if (secs + uint64_t(nSecs) * 40 > size)
+    return createStringError(std::errc::invalid_argument, "%s: section table outside the image",
+                             mod->name().str().c_str());
+  auto put32 = [&](uint64_t off, uint32_t v) {
+    for (unsigned k = 0; k < 4; ++k)
+      img[off + k] = uint8_t(v >> (8 * k));
+  };
+  // ImageBase: where the process had it.
+  if (magic == 0x20b) {
+    put32(opt + 24, uint32_t(mod->base));
+    put32(opt + 28, uint32_t(mod->base >> 32));
+  } else {
+    put32(opt + 28, uint32_t(mod->base));
+  }
+  // The certificate directory is a file offset, meaningless here.
+  uint64_t dirs = opt + (magic == 0x20b ? 112 : 96);
+  if (optSize >= (magic == 0x20b ? 112 : 96) + 5 * 8)
+    put32(dirs + 4 * 8, 0), put32(dirs + 4 * 8 + 4, 0);
+  // Sections at their virtual addresses, all their bytes in the "file".
+  for (uint32_t k = 0; k < nSecs; ++k) {
+    uint64_t sh = secs + uint64_t(k) * 40;
+    uint32_t vsize = u32(img.data() + sh + 8), va = u32(img.data() + sh + 12);
+    uint32_t rawSize = u32(img.data() + sh + 16);
+    uint32_t len = std::max(vsize, rawSize);
+    if (va >= size)
+      len = 0;
+    else
+      len = uint32_t(std::min<uint64_t>(len, size - va));
+    put32(sh + 16, len);
+    put32(sh + 20, len ? va : 0);
+    if (!vsize)
+      put32(sh + 8, len);
+  }
+  return img;
 }
 
 namespace kraftwerk {
@@ -179,6 +276,40 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   if (!buf)
     return errorCodeToError(buf.getError());
   std::unique_ptr<MemoryBuffer> data = std::move(*buf);
+  // A Windows minidump: a module of it (the main executable unless
+  // setPreferredDumpModule says otherwise) at its run-time address, the
+  // dump behind it.
+  if (MiniDump::isMiniDump(ArrayRef<uint8_t>(
+          reinterpret_cast<const uint8_t *>(data->getBufferStart()), data->getBufferSize()))) {
+    data.reset();
+    auto dump = MiniDump::open(path);
+    if (!dump)
+      return dump.takeError();
+    std::shared_ptr<const MiniDump> d = std::move(*dump);
+    auto pe = moduleImageFromDump(*d, preferredDumpModuleName());
+    if (!pe)
+      return pe.takeError();
+    auto img = loadBuffer(MemoryBuffer::getMemBufferCopy(
+                              StringRef(reinterpret_cast<const char *>(pe->data()), pe->size()), path),
+                          path);
+    if (!img)
+      return img.takeError();
+    // Not a dump file of the image's own: the module's memory layout is
+    // how the dump holds it (no "dump in memory layout" note).
+    llvm::erase_if(img->notes, [](const std::string &n) { return StringRef(n).starts_with("a dump in memory layout"); });
+    const MiniDump::Module *mod = d->moduleFor(img->peBase);
+    img->notes.insert(img->notes.begin(),
+                      "Windows minidump: module " + (mod ? mod->name().str() : std::string("?")) +
+                          " at 0x" + utohexstr(img->peBase) + " (" + std::to_string(d->modules().size()) +
+                          " modules, " + std::to_string(d->threads().size()) + " threads)");
+    if (Error e = img->attachMemoryDump(std::move(d)))
+      return std::move(e);
+    return img;
+  }
+  return loadBuffer(std::move(data), path);
+}
+
+Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data, StringRef path) {
   // A universal (fat) Mach-O file: one slice, the preferred one (see
   // setPreferredSlice), said in a load note.
   std::string sliceNote;
@@ -303,6 +434,10 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     seg.name = secName;
     if (isa<ELFObjectFileBase>(obj)) {
       uint64_t flags = ELFSectionRef(sec).getFlags();
+      if (ELFSectionRef(sec).getType() != ELF::SHT_NOBITS) {
+        seg.fileOffset = ELFSectionRef(sec).getOffset();
+        seg.fileSize = sec.getSize();
+      }
       seg.executable = flags & ELF::SHF_EXECINSTR;
       seg.writable = flags & ELF::SHF_WRITE;
       // RELRO sections (filled once at load, then protected); not
@@ -318,6 +453,9 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       uint32_t ch = cs->Characteristics;
       seg.executable = ch & COFF::IMAGE_SCN_MEM_EXECUTE;
       seg.writable = ch & COFF::IMAGE_SCN_MEM_WRITE;
+      seg.readable = ch & COFF::IMAGE_SCN_MEM_READ;
+      seg.fileOffset = cs->PointerToRawData;
+      seg.fileSize = cs->SizeOfRawData;
       if (cs->VirtualSize > seg.bytes.size())
         seg.bytes.resize(cs->VirtualSize, 0);
     }
@@ -446,6 +584,30 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       }
     }
   if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
+    // A dump in memory layout (see isMemoryLayoutDump).
+    {
+      uint64_t sizeOfImage = 0;
+      if (const pe32plus_header *h = coff->getPE32PlusHeader())
+        sizeOfImage = h->SizeOfImage;
+      else if (const pe32_header *h = coff->getPE32Header())
+        sizeOfImage = h->SizeOfImage;
+      unsigned n = 0;
+      bool all = true;
+      for (const SectionRef &sec : coff->sections()) {
+        const coff_section *cs = coff->getCOFFSection(sec);
+        if (!cs || !cs->VirtualSize)
+          continue;
+        ++n;
+        all &= cs->PointerToRawData == cs->VirtualAddress &&
+               cs->SizeOfRawData >= cs->VirtualSize;
+      }
+      img.memoryLayoutDump = n && all && sizeOfImage &&
+                             coff->getData().size() >= sizeOfImage;
+      if (img.memoryLayoutDump)
+        img.notes.push_back("a dump in memory layout (sections at their "
+                            "virtual addresses): lifted as a memory snapshot "
+                            "(writable data folded), see Deobfuscation");
+    }
     addPEFunctions(img, *coff);
     // Import address table slots. Read by hand, every access checked:
     // LLVM's lookup_table_symbols() aborts (cantFail) on an entry that is
@@ -1377,10 +1539,25 @@ const BinaryImage::Segment *BinaryImage::segmentFor(uint64_t addr) const {
   return &*it;
 }
 
+/// The dump's bytes at `addr` where its memory is readable (all of them
+/// if the dump lists no protections).
+static ArrayRef<uint8_t> dumpBytes(const MiniDump *d, uint64_t addr) {
+  if (!d)
+    return {};
+  if (!d->regions().empty()) {
+    const MiniDump::Region *g = d->regionFor(addr);
+    if (!g || !g->readable())
+      return {};
+    ArrayRef<uint8_t> b = d->bytesAt(addr);
+    return b.take_front(std::min<uint64_t>(b.size(), g->addr + g->size - addr));
+  }
+  return d->bytesAt(addr);
+}
+
 ArrayRef<uint8_t> BinaryImage::bytesAt(uint64_t addr) const {
   const Segment *s = segmentFor(addr);
   if (!s)
-    return {};
+    return dumpBytes(dumpMem.get(), addr);
   return ArrayRef<uint8_t>(s->bytes).drop_front(addr - s->addr);
 }
 
@@ -1396,6 +1573,15 @@ ArrayRef<uint8_t> BinaryImage::readOnlyBytes(uint64_t addr,
   if (mayProtect)
     return {};
   const Segment *s = segmentFor(addr);
+  if (!s && dumpMem) {
+    // Outside the image: read-only pages of a loaded image (system DLL
+    // code and constants: the same bytes on every run of that machine).
+    const MiniDump::Region *g = dumpMem->regionFor(addr);
+    if (!g || g->type != MiniDump::kMemImage || g->writable() || !g->readable() ||
+        addr + size > g->addr + g->size)
+      return {};
+    return dumpMem->bytes(addr, size);
+  }
   if (!s || addr - s->addr + size > s->bytes.size())
     return {};
   if (s->writable) {
@@ -1415,7 +1601,11 @@ ArrayRef<uint8_t> BinaryImage::readOnlyBytes(uint64_t addr,
 
 ArrayRef<uint8_t> BinaryImage::mappedBytes(uint64_t addr, size_t size) const {
   const Segment *s = segmentFor(addr);
-  if (!s || addr - s->addr + size > s->bytes.size())
+  if (!s) {
+    ArrayRef<uint8_t> b = dumpBytes(dumpMem.get(), addr);
+    return b.size() >= size ? b.take_front(size) : ArrayRef<uint8_t>();
+  }
+  if (addr - s->addr + size > s->bytes.size())
     return {};
   auto it = imports.upper_bound(addr + size - 1);
   if (it != imports.begin() && std::prev(it)->first + 8 > addr)
@@ -1462,7 +1652,62 @@ void BinaryImage::markWritable(uint64_t addr, uint64_t size) {
 
 bool BinaryImage::isExecutable(uint64_t addr) const {
   const Segment *s = segmentFor(addr);
+  if (!s && dumpMem) {
+    const MiniDump::Region *g = dumpMem->regionFor(addr);
+    return g && g->executable() && !dumpMem->bytesAt(addr).empty();
+  }
   return s && s->executable;
+}
+
+llvm::Error BinaryImage::attachMemoryDump(std::shared_ptr<const MiniDump> dump) {
+  if (!dump) {
+    dumpMem.reset();
+    return llvm::Error::success();
+  }
+  if (!peFormat)
+    return llvm::createStringError(std::errc::invalid_argument,
+                                   "a Windows memory dump needs a PE image");
+  if ((dump->arch() == MiniDump::Arch::X86_64 && archKind != Arch::X86_64) ||
+      (dump->arch() == MiniDump::Arch::X86 && archKind != Arch::X86_32) ||
+      (dump->arch() == MiniDump::Arch::ARM64 && archKind != Arch::AArch64))
+    return llvm::createStringError(std::errc::invalid_argument,
+                                   "the dump is of another architecture than the binary");
+  // The image's module in the dump: loaded at the image base.
+  const MiniDump::Module *mod = dump->moduleFor(peBase);
+  if (!mod || mod->base != peBase) {
+    std::string where;
+    if (const MiniDump::Module *main = dump->mainModule())
+      where = " (" + main->name().str() + " is at 0x" + llvm::utohexstr(main->base) + ")";
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "the dump has no module at the binary's image base 0x%s%s: open the dump itself, "
+        "which takes the module from the dump at its run-time address",
+        llvm::utohexstr(peBase).c_str(), where.c_str());
+  }
+  // The sections take the bytes the process had.
+  unsigned changed = 0;
+  for (Segment &s : segs)
+    for (uint64_t a = s.addr; a < s.addr + s.bytes.size();) {
+      ArrayRef<uint8_t> b = dump->bytesAt(a);
+      if (b.empty()) {
+        a = (a | 0xfff) + 1; // a page not in the dump
+        continue;
+      }
+      uint64_t n = std::min<uint64_t>(b.size(), s.addr + s.bytes.size() - a);
+      if (!std::equal(b.begin(), b.begin() + n, s.bytes.begin() + (a - s.addr))) {
+        std::copy(b.begin(), b.begin() + n, s.bytes.begin() + (a - s.addr));
+        ++changed;
+      }
+      a += n;
+    }
+  dumpMem = std::move(dump);
+  notes.push_back("memory of a running process from " +
+                  llvm::sys::path::filename(dumpMem->path()).str() + " (" +
+                  std::to_string(dumpMem->ranges().size()) + " ranges, " +
+                  std::to_string(dumpMem->memoryBytes() >> 20) + " MiB" +
+                  (changed ? ", sections updated from it" : "") +
+                  "): lifted as a memory snapshot, see Deobfuscation");
+  return llvm::Error::success();
 }
 
 std::optional<uint64_t> BinaryImage::symbolAddress(StringRef name) const {

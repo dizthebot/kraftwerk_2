@@ -233,6 +233,14 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .xrow { display: flex; gap: 6px; height: 20px; line-height: 20px; padding: 0 8px; white-space: pre; }
 .xrow:hover { background: var(--cur); }
 .xrow.link { cursor: pointer; }
+.sec-body { overflow: auto; }
+.sec-row { gap: 8px; min-width: max-content; }
+.sec-head { position: sticky; top: 0; z-index: 1; background: var(--bg2); }
+.sec-row.current { background: var(--sel); }
+.sec-row .sec-name { width: 10ch; flex: none; overflow: hidden; text-overflow: ellipsis; }
+.sec-row .sec-addr { width: 10ch; flex: none; text-align: right; }
+.sec-row .sec-size { width: 7ch; flex: none; text-align: right; }
+.sec-row .sec-perm { width: 4ch; flex: none; }
 .xrow.dim { opacity: 0.6; }
 .xrow .faddr { color: var(--addr); width: 5ch; flex: none; }
 .xrow .fname { color: var(--func); overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
@@ -723,3 +731,8 @@ textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertic
 .type-hover .types-text { margin: 2px 0 6px; }
 .type-hover-foot { display: flex; justify-content: space-between; gap: 12px; border-top: 1px solid var(--border);
   padding-top: 3px; margin-top: 2px; }
+
+/* Memory dump dialog: the dump's modules, this binary's marked. */
+.md-modules { max-height: 220px; overflow: auto; margin-top: 6px; font-size: 12px; }
+.md-row { display: grid; grid-template-columns: 150px 80px 1fr; gap: 8px; padding: 1px 4px; }
+.md-row.current { background: var(--sel, rgba(120, 160, 255, 0.18)); }

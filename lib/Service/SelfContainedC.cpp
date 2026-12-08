@@ -211,6 +211,20 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
         body += line.str() + "\n";
       rest = tail;
     }
+    // "typedef enum _X X;" before "enum _X {...}": C knows no forward
+    // enum, so the typedef goes after the definition.
+    {
+      static const std::regex enumTypedef(R"(^typedef\s+enum\s+([A-Za-z_]\w*)\s+[A-Za-z_]\w*\s*;\n)");
+      std::smatch m;
+      if (std::regex_search(body, m, enumTypedef) &&
+          std::regex_search(body, std::regex("\\benum\\s+" + m[1].str() + "\\s*\\{"))) {
+        std::string first = m[0].str();
+        body = body.substr(first.size());
+        while (!body.empty() && body.back() == '\n')
+          body.pop_back();
+        body += "\n" + first;
+      }
+    }
     std::string c = stripComments(body);
     // The tags this text defines ("struct _X {").
     static const std::regex tag(R"((struct|union|enum)\s+([A-Za-z_]\w*)\s*(\{|\*)?)");
@@ -269,6 +283,12 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
         roots.push_back(tn);
     }
   }
+  // KUSER_SHARED_DATA as the pseudo C names it (SharedUserData->Field):
+  // the WDK's pointer at its fixed address.
+  bool sharedUserData = !userOnly && seenIds.count("SharedUserData") && !present.count("SharedUserData") &&
+                        isType("KUSER_SHARED_DATA");
+  if (sharedUserData)
+    roots.push_back("KUSER_SHARED_DATA");
   for (const std::string &r : roots)
     emit(r);
 
@@ -363,6 +383,11 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
     if (c == "INVALID_HANDLE_VALUE" && done.count("HANDLE"))
       vs = "((HANDLE)(intptr_t)" + std::to_string(v) + ")";
     out.push_back("#define " + c + " " + vs);
+  }
+  if (sharedUserData) {
+    if (constValues.empty() && !out.back().empty())
+      out.push_back("");
+    out.push_back("#define SharedUserData ((KUSER_SHARED_DATA *const)0x7FFE0000)");
   }
   if (!decls.empty() && !out.back().empty())
     out.push_back("");

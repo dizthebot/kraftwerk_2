@@ -9,6 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "kraftwerk/Support/MiniDump.h"
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/DexSession.h"
@@ -562,7 +563,10 @@ json::Value sessionJson(Session &s) {
                                 {"name", seg.name},
                                 {"size", int64_t(seg.bytes.size())},
                                 {"exec", seg.executable},
-                                {"write", seg.writable}});
+                                {"write", seg.writable},
+                                {"read", seg.readable},
+                                {"fileOffset", hex(seg.fileOffset)},
+                                {"fileSize", int64_t(seg.fileSize)}});
   auto loader = s.loaderRun();
   json::Object o{{"path", s.path()},
                  {"name", llvm::sys::path::filename(s.path()).str()},
@@ -581,6 +585,22 @@ json::Value sessionJson(Session &s) {
     o["notes"] = std::move(notes);
   }
   o["debugInfo"] = debugInfoJson(s);
+  // The memory of a running process behind the image (a Windows minidump):
+  // attached to the binary, or the opened file itself.
+  if (const MiniDump *d = img->memoryDump()) {
+    json::Array mods;
+    for (const MiniDump::Module &m : d->modules())
+      mods.push_back(json::Object{{"name", m.name().str()}, {"path", m.path},
+                                  {"base", hex(m.base)}, {"size", int64_t(m.size)}});
+    o["memoryDump"] = json::Object{{"path", d->path()},
+                                   {"opened", s.memoryDumpPath().empty()},
+                                   {"ranges", int64_t(d->ranges().size())},
+                                   {"bytes", int64_t(d->memoryBytes())},
+                                   {"threads", int64_t(d->threads().size())},
+                                   {"modules", std::move(mods)}};
+  } else {
+    o["memoryDump"] = nullptr;
+  }
   if (loader)
     o["loader"] = json::Object{{"stopReason", loader->stopReason},
                                {"stoppedAt", hex(loader->stoppedAt)},
@@ -3301,6 +3321,24 @@ void addRoutes(httplib::Server &svr) {
                                {"api", std::move(api)},
                                {"slots", std::move(slots)},
                                {"session", sessionJson(*s)}});
+  });
+
+  // Attach (path) or detach (empty path) a Windows minidump as the
+  // binary's memory state (Session::attachMemoryDump).
+  svr.Post("/api/memorydump", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    if (!s->isPE())
+      return sendError(res, "a Windows memory dump needs a PE binary");
+    std::string path = body->getString("path").value_or("").str();
+    if (!path.empty() && path[0] == '~')
+      if (const char *home = getenv("HOME"))
+        path = home + path.substr(1);
+    if (llvm::Error e = s->attachMemoryDump(path))
+      return sendError(res, llvm::toString(std::move(e)));
+    sendJson(res, json::Object{{"session", sessionJson(*s)}});
   });
 
   svr.Get("/api/functions", [](const httplib::Request &, httplib::Response &res) {

@@ -1,6 +1,7 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Support/MiniDump.h"
 #include "kraftwerk/Support/Copyright.h"
 #include <atomic>
 #include "llvm/Support/FileSystem.h"
@@ -72,10 +73,12 @@ Session::open(const std::string &path) {
   std::unique_ptr<Session> s(new Session());
   s->filePath = path;
   s->snapshotOpen = openAsSnapshot;
-  img->setSnapshot(openAsSnapshot);
+  // A dumper's output is a snapshot of the running program by nature.
+  img->setSnapshot(openAsSnapshot || img->isMemoryLayoutDump() || img->memoryDump());
   if (auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
                                              /*RequiresNullTerminator=*/false))
-    s->pe = (*buf)->getBufferSize() > 2 && (*buf)->getBuffer().starts_with("MZ");
+    s->pe = ((*buf)->getBufferSize() > 2 && (*buf)->getBuffer().starts_with("MZ")) ||
+            img->memoryDump(); // a .dmp: its module
   s->original = std::move(*img);
   if (!s->original.btfSection().empty()) {
     bpf::BtfInfo btf = bpf::parseBTF(s->original.btfSection());
@@ -97,6 +100,17 @@ Session::open(const std::string &path) {
   }
   s->current = std::make_shared<const BinaryImage>(s->original);
   s->openDatabase();
+  // The dump attached in an earlier session.
+  if (std::string d = s->extra("memoryDump"); d.size() > 2 && !s->original.memoryDump()) {
+    llvm::Expected<llvm::json::Value> v = llvm::json::parse(d);
+    if (v && v->getAsString() && !v->getAsString()->empty()) {
+      if (llvm::Error e = s->attachMemoryDump(v->getAsString()->str()))
+        s->original.addNote("the memory dump attached before (" + v->getAsString()->str() +
+                            ") does not load: " + llvm::toString(std::move(e)));
+    } else if (!v) {
+      llvm::consumeError(v.takeError());
+    }
+  }
   s->rebuildUserTypes();
   s->locateDebug();
   s->autoLoadDebug();
@@ -119,6 +133,36 @@ uint64_t Session::imageBase() const {
     return b;
   return img->segments().empty() ? 0
                                  : img->segments().front().addr & ~0xFFFFull;
+}
+
+llvm::Error Session::attachMemoryDump(const std::string &path) {
+  BinaryImage img = beforeDump ? *beforeDump : original;
+  if (!path.empty()) {
+    auto d = MiniDump::open(path);
+    if (!d)
+      return d.takeError();
+    if (llvm::Error e = img.attachMemoryDump(std::shared_ptr<const MiniDump>(std::move(*d))))
+      return e;
+    img.setSnapshot(true);
+  }
+  {
+    std::lock_guard<std::mutex> g(mu);
+    if (!path.empty() && !beforeDump)
+      beforeDump = original;
+    if (path.empty())
+      beforeDump.reset();
+    original = std::move(img);
+    current = std::make_shared<const BinaryImage>(original);
+    if (!userLibrary.empty())
+      setTypeLibraryFor(current.get(), userLibrary);
+    loader.reset();
+    imageState = 0;
+    dumpPath = path;
+  }
+  setExtra("memoryDump", llvm::formatv("{0}", llvm::json::Value(path)).str());
+  std::lock_guard<std::mutex> g(indexMu);
+  functionsBuilt = xrefsBuilt = stringsBuilt = false;
+  return llvm::Error::success();
 }
 
 llvm::Expected<LoaderRun> Session::runLoader(const EmulateOptions &opts,
@@ -624,7 +668,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 12; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address
+  constexpr int kLiftFormat = 13; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {

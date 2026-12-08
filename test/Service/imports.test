@@ -100,8 +100,9 @@
 
 # A global passed as a struct pointer: a named object, field addresses on it.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"spawn_global","abi":"win64"}' | FileCheck %s --check-prefix=GLOBAL
-# GLOBAL: store i32 104, ptr @[[G:_STARTUPINFOW_[0-9a-f]+]]
-# GLOBAL: %[[G]].dwFlags = getelementptr i8, ptr @[[G]], i64 60
+# (Field addresses once each, at the top of the entry block.)
+# GLOBAL: %[[G:_STARTUPINFOW_[0-9a-f]+]].dwFlags = getelementptr i8, ptr @[[G]], i64 60
+# GLOBAL: store i32 104, ptr @[[G]]
 # GLOBAL: store i32 1, ptr %[[G]].dwFlags
 # GLOBAL: call i32 @CreateProcessW({{.*}}, ptr {{.*}}@[[G]], ptr
 

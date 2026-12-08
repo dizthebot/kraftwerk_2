@@ -132,7 +132,7 @@ export interface State {
   analysis: AnalysisStatus | null;
   liftAll: LiftAllStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo'; addr?: bigint; word?: string };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo'; addr?: bigint; word?: string };
   /** Bumped when the user types change (the Types pane searches again). */
   typesVersion: number;
 }

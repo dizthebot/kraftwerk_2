@@ -22,7 +22,14 @@ class COFFObjectFile;
 class MachOObjectFile;
 }
 
+namespace llvm {
+class MemoryBuffer;
+}
+
 namespace kraftwerk {
+
+class MiniDump;
+
 
 /// A flat view of an executable's mapped segments and symbols. Works for
 /// ELF, PE/COFF and Mach-O through llvm::object.
@@ -35,10 +42,18 @@ public:
     std::vector<uint8_t> bytes; // size == mapped size (zero-filled bss)
     bool executable = false;
     bool writable = false;
+    bool readable = true;
     std::string name; // section name (".text"), empty if unknown
+    /// Where the section's bytes are in the file (0/0: none, e.g. .bss).
+    uint64_t fileOffset = 0, fileSize = 0;
   };
 
   static llvm::Expected<BinaryImage> load(llvm::StringRef path);
+  /// A module's image from a minidump, in memory layout at its run-time
+  /// base (ImageBase patched, sections' raw data at their RVAs): a PE file
+  /// load() reads as a memory-layout dump.
+  static llvm::Expected<std::vector<uint8_t>> moduleImageFromDump(const MiniDump &dump,
+                                                                  llvm::StringRef module);
   /// A single executable segment of raw x86-64 code (tests, shellcode).
   static BinaryImage fromBytes(uint64_t addr, std::vector<uint8_t> bytes,
                                Arch arch = Arch::X86_64);
@@ -64,9 +79,22 @@ public:
   /// arm64, then arm64e, then x86_64, then the first slice. Process-wide
   /// (set once by the tools' --slice option).
   static void setPreferredSlice(llvm::StringRef arch);
+  /// Which module of a Windows minidump load() takes when it is given a
+  /// .dmp: a module file name ("game.exe", "engine.dll", any case); empty
+  /// takes the main executable. The module is lifted at its run-time
+  /// address with the dump attached (attachMemoryDump). Process-wide (the
+  /// tools' --dump-module option).
+  static void setPreferredDumpModule(llvm::StringRef name);
   /// What the loader wants the user to know: the slice it took from a fat
   /// file, encrypted text (App Store binaries), ... One line each.
   const std::vector<std::string> &loadNotes() const { return notes; }
+  void addNote(std::string n) { notes.push_back(std::move(n)); }
+  /// A PE written out from memory by a dumper: every section at its
+  /// virtual address in the file, with all its bytes (also the ones a
+  /// linker leaves zero-filled), and the file as large as SizeOfImage.
+  /// Its writable data is the state of the running program, so sessions
+  /// treat it as a memory snapshot by default.
+  bool isMemoryLayoutDump() const { return memoryLayoutDump; }
   /// ARM: code at `addr` is Thumb (T32); else A32. From the function
   /// symbols (bit 0 / mapping symbols $t) and code pointers seen.
   bool isThumb(uint64_t addr) const;
@@ -204,6 +232,16 @@ public:
   /// whatever the protection (for snapshots).
   llvm::ArrayRef<uint8_t> mappedBytes(uint64_t addr, size_t size) const;
 
+  /// The memory of a running process behind the image (a Windows minidump,
+  /// see MiniDump.h): the image's sections take the dumped bytes, and
+  /// addresses outside them (heap, stacks, other modules, KUSER_SHARED_DATA)
+  /// read from the dump: bytesAt, mappedBytes (snapshots), isExecutable;
+  /// readOnlyBytes for read-only pages of loaded images (other modules'
+  /// code and constants). The image must be loaded where the dump has its
+  /// module (same base and size), else an error.
+  llvm::Error attachMemoryDump(std::shared_ptr<const MiniDump> dump);
+  const MiniDump *memoryDump() const { return dumpMem.get(); }
+
   /// C++ virtual function tables found in the image (MSVC: through the
   /// RTTI complete object locator before each table and ??_7 symbols;
   /// Itanium: _ZTV symbols): slot i -> the functions some table has there
@@ -234,6 +272,9 @@ public:
   std::optional<uint64_t> unwindInfoFor(uint64_t func) const;
 
 private:
+  static llvm::Expected<BinaryImage> loadBuffer(std::unique_ptr<llvm::MemoryBuffer> data,
+                                                llvm::StringRef path);
+  std::shared_ptr<const MiniDump> dumpMem;
   Arch archKind = Arch::Unknown;
   bool bpfBigEndian = false;
   std::vector<uint8_t> btfBytes;
@@ -279,6 +320,7 @@ private:
   std::vector<Export> exportList;
   bool mayProtect = false;
   bool snapshot = false;
+  bool memoryLayoutDump = false;
   uint64_t entry = 0;
 
   const Segment *segmentFor(uint64_t addr) const;

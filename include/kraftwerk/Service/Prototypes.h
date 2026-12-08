@@ -84,6 +84,13 @@ struct RecordType {
   std::string fieldAt(int64_t offset) const;
   /// fieldAt over a field list (a record's, or an array element's).
   static std::string fieldAt(const std::vector<RecordField> &fields, int64_t offset);
+  /// fieldAt for an access of `bytes`: of union members starting there,
+  /// the scalar one of that size ("TickCountQuad" for 8 bytes at a union
+  /// of KSYSTEM_TIME and ULONG64); else as fieldAt.
+  std::string fieldAt(int64_t offset, unsigned bytes) const;
+  /// The scalar field whose bytes hold `offset` past its start (a byte of
+  /// "NtMajorVersion"): its path and how far in; nullopt if none.
+  std::optional<std::pair<std::string, int64_t>> containingField(int64_t offset) const;
   /// Multi-line C definition with offsets as comments.
   std::string text() const;
 };

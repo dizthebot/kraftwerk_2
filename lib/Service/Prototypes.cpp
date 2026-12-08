@@ -132,6 +132,28 @@ std::string Prototype::text() const {
 
 std::string RecordType::fieldAt(int64_t offset) const { return fieldAt(fields, offset); }
 
+std::string RecordType::fieldAt(int64_t offset, unsigned bytes) const {
+  if (bytes)
+    for (const RecordField &f : fields)
+      if (f.bitOffset == offset * 8 && !f.name.empty() && !f.count && f.type.size == bytes &&
+          !f.type.pointer)
+        return f.name;
+  return fieldAt(fields, offset);
+}
+
+std::optional<std::pair<std::string, int64_t>> RecordType::containingField(int64_t offset) const {
+  // The first one listed: of union members over the same bytes, the
+  // declared first (the whole word, not a bit-field inside it).
+  for (const RecordField &f : fields) {
+    if (f.name.empty() || f.count || f.bitOffset < 0 || f.bitOffset % 8 || !f.type.size)
+      continue;
+    int64_t start = f.bitOffset / 8;
+    if (offset > start && offset < start + int64_t(f.type.size))
+      return std::make_pair(f.name, offset - start);
+  }
+  return std::nullopt;
+}
+
 std::string RecordType::fieldAt(const std::vector<RecordField> &fields, int64_t offset) {
   std::string exact;
   for (const RecordField &f : fields)

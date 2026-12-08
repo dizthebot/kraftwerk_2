@@ -35,7 +35,7 @@ function OpenDialog() {
     <Modal title="Open binary" onClose={close}>
       <div className="row">
         <label>Path on disk</label>
-        <input type="text" autoFocus value={path} placeholder="/path/to/binary.dll"
+        <input type="text" autoFocus value={path} placeholder="/path/to/binary.dll or process.dmp"
                onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && path) done(api.open(path)); }} />
         <button className="btn primary" disabled={!path || busy} onClick={() => done(api.open(path))}>Open</button>
       </div>
@@ -68,28 +68,72 @@ function OpenDialog() {
   );
 }
 
+/** Go to (g). The targets that worked are kept in the project database
+ *  (extra "gotoHistory", newest first, at most 50): Up/Down in the input
+ *  walk them like a shell history, and the latest are listed while the
+ *  input is empty. */
+const GOTO_HISTORY = 'gotoHistory';
+const GOTO_HISTORY_MAX = 50;
+
 function GotoDialog() {
   const functions = useStore((s) => s.functions);
   const [q, setQ] = useState('');
   const [err, setErr] = useState('');
+  const [history, setHistory] = useState<string[]>([]);
+  // -1: what the user typed (kept in typed); 0..: history entries.
+  const [pos, setPos] = useState(-1);
+  const typed = useRef('');
+  useEffect(() => {
+    api.getExtra(GOTO_HISTORY)
+      .then((h) => { if (Array.isArray(h)) setHistory(h.filter((x) => typeof x === 'string')); })
+      .catch(() => {});
+  }, []);
   const matches = q && !/^(0x)?[0-9a-f]+$/i.test(q)
     ? functions.filter((f) => f.name.toLowerCase().includes(q.toLowerCase())).slice(0, 12) : [];
-  const go = () => {
-    const t = q.trim();
-    if (/^(0x)?[0-9a-f]+$/i.test(t)) { goTo(big(t)); close(); return; }
+  const remember = (entry: string) => {
+    const h = [entry, ...history.filter((x) => x !== entry)].slice(0, GOTO_HISTORY_MAX);
+    api.setExtra(GOTO_HISTORY, h).catch(() => {});
+  };
+  const jump = (addr: bigint, entry: string) => { remember(entry); goTo(addr); close(); };
+  const go = (text = q) => {
+    const t = text.trim();
+    if (/^(0x)?[0-9a-f]+$/i.test(t)) { const a = big(t); jump(a, hex(a)); return; }
     const f = functions.find((x) => x.name === t) ?? matches[0];
-    if (f) { goTo(big(f.addr)); close(); } else setErr('not found');
+    if (f) jump(big(f.addr), f.name); else setErr('not found');
+  };
+  const step = (d: number) => {
+    if (!history.length) return;
+    const n = Math.max(-1, Math.min(history.length - 1, pos + d));
+    if (n === pos) return;
+    if (pos === -1) typed.current = q;
+    setPos(n);
+    setQ(n === -1 ? typed.current : history[n]);
+    setErr('');
   };
   return (
     <Modal title="Go to address or name" onClose={close}>
-      <input type="text" autoFocus value={q} onChange={(e) => { setQ(e.target.value); setErr(''); }}
-             onKeyDown={(e) => { if (e.key === 'Enter') go(); }} placeholder="0x180001000 or name" />
+      <input type="text" autoFocus value={q}
+             onChange={(e) => { setQ(e.target.value); setErr(''); setPos(-1); }}
+             onKeyDown={(e) => {
+               if (e.key === 'Enter') go();
+               else if (e.key === 'ArrowUp') { e.preventDefault(); step(1); }
+               else if (e.key === 'ArrowDown') { e.preventDefault(); step(-1); }
+             }}
+             placeholder={history.length ? '0x180001000 or name · ↑↓ earlier targets' : '0x180001000 or name'} />
       {matches.map((f) => (
         <div key={f.addr} className="addr-link" style={{ fontFamily: 'var(--font-mono)' }}
-             onClick={() => { goTo(big(f.addr)); close(); }}>{f.addr} {f.name}</div>
+             onClick={() => jump(big(f.addr), f.name)}>{f.addr} {f.name}</div>
       ))}
+      {!q && history.length > 0 && (
+        <div className="goto-recent">
+          <div className="hint">Recent (↑↓)</div>
+          {history.slice(0, 8).map((h) => (
+            <div key={h} className="addr-link" style={{ fontFamily: 'var(--font-mono)' }} onClick={() => go(h)}>{h}</div>
+          ))}
+        </div>
+      )}
       {err && <div className="warn">{err}</div>}
-      <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={go}>Go</button></div>
+      <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={() => go()}>Go</button></div>
     </Modal>
   );
 }
@@ -170,6 +214,63 @@ function LoaderDialog() {
         </div>
       )}
       <div className="actions"><button className="btn" onClick={close}>Close</button><button className="btn primary" disabled={busy} onClick={run}>Run</button></div>
+    </Modal>
+  );
+}
+
+/** A Windows minidump (.dmp) of the running program as the memory state:
+ *  attach to the opened binary (loaded at the same base in the dump), or
+ *  detach. Opening a .dmp itself takes its main module from the dump. */
+function MemoryDumpDialog() {
+  const session = useStore((s) => s.session);
+  const md = session?.memoryDump ?? null;
+  const [path, setPath] = useState(md && !md.opened ? md.path : '');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const run = async (p: string) => {
+    setBusy(true); setErr('');
+    try {
+      const r = await api.memoryDump(p);
+      clearLiftCache(); setState({ session: r.session, lift: null }); await refreshFunctions();
+      if (p) setStatus('memory dump attached'); else setStatus('memory dump detached');
+    } catch (e: any) { setErr(String(e.message ?? e)); }
+    finally { setBusy(false); }
+  };
+  const mib = (n: number) => (n / (1 << 20)).toFixed(n < 10 << 20 ? 1 : 0) + ' MiB';
+  return (
+    <Modal title="Memory dump" onClose={close}>
+      <div className="hint">A Windows minidump (.dmp: procdump, Task Manager, WinDbg <code>.dump</code>) of the running program:
+        the binary's sections take the bytes the process had, reads elsewhere (heap, stacks, other modules, KUSER_SHARED_DATA)
+        come from the dump, and lifts fold loads as from a memory snapshot. The dump must have the binary loaded at its image
+        base; otherwise open the .dmp itself (Open…), which lifts its main module at its run-time address.</div>
+      {md?.opened ? (
+        <div className="hint">This session is the dump itself: {md.path}</div>
+      ) : (
+        <div className="row">
+          <label>Dump file</label>
+          <input type="text" autoFocus value={path} placeholder="/path/to/process.dmp"
+                 onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && path) run(path); }} />
+          <button className="btn primary" disabled={!path || busy} onClick={() => run(path)}>Attach</button>
+        </div>
+      )}
+      {md && (
+        <div>
+          <div style={{ color: 'var(--ok)' }}>{md.ranges} ranges · {mib(md.bytes)} · {md.threads} threads · {md.modules.length} modules</div>
+          <div className="md-modules">
+            {md.modules.map((m) => (
+              <div key={m.base + m.name} className={'md-row' + (m.base === session?.base ? ' current' : '')} title={m.path}>
+                <span className="addr">{m.base}</span><span className="hint">+{m.size.toString(16)}</span><span>{m.name}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {busy && <div className="progress"><div className="spinner" /> Reading the dump…</div>}
+      {err && <div className="error-box">{err}</div>}
+      <div className="actions">
+        {md && !md.opened && <button className="btn" disabled={busy} onClick={() => run('')}>Detach</button>}
+        <button className="btn" onClick={close}>Close</button>
+      </div>
     </Modal>
   );
 }
@@ -348,6 +449,7 @@ export function Dialogs() {
     case 'comment': return <TextDialog kind="comment" addr={d.addr ?? getState().cursor ?? 0n} />;
     case 'renameVar': return <VarDialog func={d.addr ?? 0n} word={d.word ?? ''} />;
     case 'loader': return <LoaderDialog />;
+    case 'memoryDump': return <MemoryDumpDialog />;
     case 'agentSettings': return <AgentSettingsDialog />;
     case 'nameAll': return getState().session?.kind === 'js' ? <NameAllJsDialog /> : <NameAllDialog />;
     case 'nameAllDex': return <NameAllDexDialog />;

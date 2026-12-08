@@ -21,6 +21,7 @@ import { DexDock } from './components/DexPanes';
 import { JsDock, useJsStatus } from './components/JsPanes';
 import { WasmDock, useWasmStatus } from './components/WasmPanes';
 import { JobsPane } from './components/JobsPane';
+import { SectionsPane } from './components/SectionsPane';
 import { CvePane } from './components/CvePane';
 import { CveDiffPopup } from './components/CveBubble';
 
@@ -38,6 +39,7 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   exports: () => <ExportsPane />,
   types: () => <TypesPane />,
   jobs: () => <JobsPane />,
+  sections: () => <SectionsPane />,
   cve: () => <CvePane />,
 };
 
@@ -50,6 +52,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'strings', title: 'Strings', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'imports', title: 'Imports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'exports', title: 'Exports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
+  { id: 'sections', title: 'Sections', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'types', title: 'Types', place: () => ({ referencePanel: 'disasm', direction: 'within' }) },
   { id: 'output', title: 'Lifted', place: () => ({ referencePanel: 'disasm', direction: 'right' }) },
   { id: 'hex', title: 'Hex View', place: () => ({ referencePanel: 'disasm', direction: 'below' }) },
@@ -90,6 +93,7 @@ function defaultLayout(a: DockviewApi) {
   a.addPanel({ id: 'strings', component: 'strings', title: 'Strings', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'imports', component: 'imports', title: 'Imports', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'exports', component: 'exports', title: 'Exports', position: { referencePanel: 'functions', direction: 'within' } });
+  a.addPanel({ id: 'sections', component: 'sections', title: 'Sections', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'output', component: 'output', title: 'Lifted', position: { referencePanel: 'disasm', direction: 'right' } });
   a.addPanel({ id: 'hex', component: 'hex', title: 'Hex View', position: { referencePanel: 'disasm', direction: 'below' }, initialHeight: 240 });
   a.addPanel({ id: 'xrefs', component: 'xrefs', title: 'Xrefs', position: { referencePanel: 'hex', direction: 'within' } });

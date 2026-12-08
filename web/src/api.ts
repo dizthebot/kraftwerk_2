@@ -5,7 +5,11 @@ import { noteDemangled, noteDemangledMap } from './demangle';
 
 export type Hex = string;
 
-export interface Segment { addr: Hex; name: string; size: number; exec: boolean; write: boolean }
+export interface Segment {
+  addr: Hex; name: string; size: number; exec: boolean; write: boolean; read?: boolean;
+  /** Where the bytes are in the file (fileSize 0: none). */
+  fileOffset?: Hex; fileSize?: number;
+}
 export interface SessionInfo {
   /** 'dex' for a DEX/APK (then only path, name, format, dexFiles, classes, methods);
    *  'js' for a JavaScript file (path, name, format, module, functions, lines);
@@ -20,8 +24,15 @@ export interface SessionInfo {
   snapshot?: boolean;
   segments: Segment[];
   loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };
+  /** A Windows minidump behind the image: attached to the binary, or the
+   *  opened .dmp itself (opened). */
+  memoryDump?: null | MemoryDumpInfo;
   /** Debug info (docs/debuginfo-design.md): the PDB a PE names, or DWARF. */
   debugInfo?: DebugInfo;
+}
+export interface MemoryDumpInfo {
+  path: string; opened: boolean; ranges: number; bytes: number; threads: number;
+  modules: { name: string; path: string; base: Hex; size: number }[];
 }
 export interface DebugCandidate { path: string; exists: boolean; matches: boolean; note?: string }
 export interface DebugInfo {
@@ -234,6 +245,8 @@ export const api = {
     req<CveResult>('POST', '/api/cve', body),
   loader: (args: string, stopAt: string, anyway: boolean) =>
     req<any>('POST', '/api/loader', { args, stopAt, anyway }),
+  /** Attach a Windows minidump as the memory state; '' detaches. */
+  memoryDump: (path: string) => req<{ session: SessionInfo }>('POST', '/api/memorydump', { path }),
   functions: async () => {
     const rows = await req<[Hex, string, number, number, string?, string[]?][]>('GET', '/api/functions');
     return rows.map(([addr, name, size, insns, demangled, tags]) => {

@@ -1,0 +1,13 @@
+# A PE in memory layout (a dumper's output: sections at their virtual
+# addresses, the file as large as SizeOfImage) is lifted as a memory
+# snapshot: loads from its writable data fold to the dumped bytes. A normal
+# PE keeps them as loads.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/dump-key.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError
+# RUN: %python %S/../Inputs/pe-to-memory-layout.py %t.exe %t.dump.exe
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"get_key","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=PE
+# PE: return (uint64_t)(g_{{[0-9a-f]+}} ^ 0x55);
+# RUN: kraftwerk-server %t.dump.exe --tool=lift --tool-args='{"addr":"get_key","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=DUMP
+# DUMP: return 0x1261;
+# Snapshot off by request: the load again.
+# RUN: kraftwerk-server %t.dump.exe --tool=lift --tool-args='{"addr":"get_key","abi":"win64","view":"c","returns":"rax","snapshot":false}' | FileCheck %s --check-prefix=PE

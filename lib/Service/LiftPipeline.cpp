@@ -2629,6 +2629,12 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
 
 /// `kraftwerk.field` metadata on a named field address: the record and the
 /// field ("_STARTUPINFOW", "dwFlags"), for the pseudo C's constant names.
+/// How a record object's fields are named: "." for an object, "->" for one
+/// reached through a pointer (kraftwerk.pointer_object: SharedUserData).
+static const char *memberSep(const llvm::GlobalVariable *gv) {
+  return gv->getMetadata("kraftwerk.pointer_object") ? "->" : ".";
+}
+
 static void markField(llvm::Instruction *i, llvm::StringRef record, llvm::StringRef field) {
   llvm::LLVMContext &ctx = i->getContext();
   i->setMetadata("kraftwerk.field", llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, record),
@@ -3280,7 +3286,7 @@ unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const Prot
 /// entry at `entrySp` in its frame): it also gets the stack variables and
 /// globals the user typed.
 unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef mainName = "",
-                        uint64_t entry = 0, int64_t entrySp = 0) {
+                        uint64_t entry = 0, int64_t entrySp = 0, bool windows = false) {
   unsigned named = 0;
   for (llvm::Function &f : m) {
     if (f.isDeclaration())
@@ -3478,6 +3484,51 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
       llvm::erase_if(globals, [&](const GlobalObj &g) { return g.addr == v.addr; });
       globals.push_back({v.addr, v.rec, gv});
     }
+    // Windows: KUSER_SHARED_DATA, mapped read-only at 0x7FFE0000 in every
+    // process (SharedUserData in the WDK), unless the user typed that
+    // address otherwise.
+    constexpr uint64_t kSharedUserData = 0x7ffe0000;
+    if (windows && llvm::none_of(globals, [&](const GlobalObj &g) { return g.addr == kSharedUserData; }))
+      if (const RecordType *rec = db.recordForType("KUSER_SHARED_DATA"); rec && !rec->fields.empty()) {
+        llvm::GlobalVariable *gv = m.getGlobalVariable("SharedUserData");
+        if (!gv)
+          gv = new llvm::GlobalVariable(
+              m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), rec->size), false,
+              llvm::GlobalValue::ExternalLinkage, nullptr, "SharedUserData");
+        gv->setMetadata("kraftwerk.struct",
+                        llvm::MDNode::get(m.getContext(),
+                                          {llvm::MDString::get(m.getContext(), rec->fieldAt(0))}));
+        // A pointer, as the WDK declares it: SharedUserData->NtMajorVersion.
+        gv->setMetadata("kraftwerk.pointer_object", llvm::MDNode::get(m.getContext(), {}));
+        gv->setMetadata("kraftwerk.record",
+                        llvm::MDNode::get(m.getContext(),
+                                          {llvm::MDString::get(m.getContext(), rec->name),
+                                           llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                               llvm::Type::getInt64Ty(m.getContext()), kSharedUserData))}));
+        globals.push_back({kSharedUserData, rec, gv});
+      }
+    // Each named address once, at the top of the entry block (it dominates
+    // every use; one instruction per name, not "Field" "Field1" ...).
+    std::map<std::tuple<llvm::Value *, int64_t, std::string>, llvm::Instruction *> entryAddrs;
+    llvm::Instruction *lastEntryAddr = nullptr;
+    auto entryAddr = [&](llvm::Value *base, int64_t off, const std::string &name,
+                         bool asStruct) -> llvm::Instruction * {
+      auto key = std::make_tuple(base, off, name);
+      if (auto it = entryAddrs.find(key); it != entryAddrs.end())
+        return it->second;
+      llvm::Type *i8 = llvm::Type::getInt8Ty(m.getContext());
+      auto *gep = llvm::GetElementPtrInst::Create(
+          i8, base, {llvm::ConstantInt::get(llvm::Type::getInt64Ty(m.getContext()), off)}, name);
+      if (lastEntryAddr)
+        gep->insertAfter(lastEntryAddr->getIterator());
+      else
+        gep->insertBefore(f.getEntryBlock().getFirstInsertionPt());
+      lastEntryAddr = gep;
+      if (asStruct)
+        gep->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+      entryAddrs[key] = gep;
+      return gep;
+    };
     for (llvm::Instruction &i : llvm::instructions(f))
       for (llvm::Use &u : i.operands()) {
         auto addr = constAddr(u.get());
@@ -3488,20 +3539,39 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
             continue;
           int64_t rel = int64_t(*addr - g.addr);
           llvm::Value *r = g.gv;
+          // The access's width (picks the union member of that size).
+          unsigned bytes = 0;
+          const llvm::DataLayout &dl = m.getDataLayout();
+          if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i); ld && u.getOperandNo() == 0)
+            bytes = unsigned(dl.getTypeStoreSize(ld->getType()));
+          else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i); st && u.getOperandNo() == 1)
+            bytes = unsigned(dl.getTypeStoreSize(st->getValueOperand()->getType()));
           if (rel) {
-            std::string field = g.rec->fieldAt(rel);
-            // An instruction, not a folded constant: it carries the name.
-            llvm::Type *i8 = llvm::Type::getInt8Ty(m.getContext());
-            auto *gep = llvm::GetElementPtrInst::Create(
-                i8, g.gv,
-                {llvm::ConstantInt::get(llvm::Type::getInt64Ty(m.getContext()), rel)},
-                g.gv->getName() + "." + (field.empty() ? std::to_string(rel) : field),
-                i.getIterator());
-            if (!field.empty()) {
-              gep->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
-              markField(gep, g.rec->name, field);
-            }
-            r = gep;
+            std::string field = g.rec->fieldAt(rel, bytes);
+            std::string sep = memberSep(g.gv);
+            if (field.empty())
+              if (auto in = g.rec->containingField(rel)) {
+                // Inside a scalar field (a byte of a ULONG): the field's
+                // address, then the bytes into it, named as C reads them
+                // (the printer prints the name as the lvalue).
+                std::string path = g.gv->getName().str() + sep + in->first;
+                llvm::Instruction *fieldAddr = entryAddr(g.gv, rel - in->second, path, true);
+                markField(fieldAddr, g.rec->name, in->first);
+                std::string k = std::to_string(in->second), name;
+                if (bytes == 1)
+                  name = "((uint8_t *)&" + path + ")[" + k + "]";
+                else if (bytes == 2 || bytes == 4 || bytes == 8)
+                  name = "(*(uint" + std::to_string(bytes * 8) + "_t *)((uint8_t *)&" + path + " + " + k + "))";
+                r = name.empty() ? entryAddr(fieldAddr, in->second, "", false)
+                                 : entryAddr(fieldAddr, in->second, name, true);
+                u.set(r);
+                ++named;
+                break;
+              }
+            r = field.empty() ? entryAddr(g.gv, rel, g.gv->getName().str() + sep + std::to_string(rel), false)
+                              : entryAddr(g.gv, rel, g.gv->getName().str() + sep + field, true);
+            if (!field.empty())
+              markField(llvm::cast<llvm::Instruction>(r), g.rec->name, field);
           } else if ((llvm::isa<llvm::LoadInst>(i) && u.getOperandNo() == 0) ||
                      (llvm::isa<llvm::StoreInst>(i) && u.getOperandNo() == 1)) {
             std::string first = g.rec->fieldAt(0);
@@ -5348,7 +5418,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       unsigned push = image.arch() == BinaryImage::Arch::X86_64 ? 8
                       : image.arch() == BinaryImage::Arch::X86_32 ? 4 : 0;
       nameStructArgs(*optMod, PrototypeDB::forImage(image), name, req.addr,
-                     int64_t(0x10000 - 64 - push));
+                     int64_t(0x10000 - 64 - push), image.isPE());
       // The printer names slots local_N from the same point.
       if (llvm::Function *cf = optMod->getFunction(name)) {
         cf->addFnAttr("kraftwerk.entry_sp", std::to_string(0x10000 - 64 - push));
