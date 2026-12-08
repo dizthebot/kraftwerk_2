@@ -784,7 +784,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 16; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls)
+  constexpr int kLiftFormat = 18; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -1055,11 +1055,61 @@ std::optional<FunctionInfo> Session::createFunction(uint64_t addr) {
     }
   }
   std::lock_guard<std::mutex> g(indexMu);
-  functionsBuilt = xrefsBuilt = false;
-  buildFunctions();
-  for (const FunctionInfo &f : funcs)
-    if (f.addr == addr)
-      return f;
+  auto find = [&](uint64_t a) -> FunctionInfo * {
+    auto it = std::lower_bound(funcs.begin(), funcs.end(), a,
+                               [](const FunctionInfo &f, uint64_t x) { return f.addr < x; });
+    return it != funcs.end() && it->addr == a ? &*it : nullptr;
+  };
+  if (!functionsBuilt) {
+    buildFunctions(); // includes userFunctions
+    if (FunctionInfo *f = find(addr))
+      return *f;
+    return std::nullopt;
+  }
+  if (FunctionInfo *f = find(addr))
+    return *f;
+  // Only what is new (a full rebuild walks every function of the image:
+  // seconds on a large dump, with every index request waiting): the new
+  // function and the direct call targets it reaches that are not known.
+  std::vector<FunctionInfo> added;
+  std::set<uint64_t> seen{addr};
+  std::vector<uint64_t> work{addr};
+  while (!work.empty() && added.size() < 10000) {
+    uint64_t a = work.back();
+    work.pop_back();
+    FunctionExtent ext = disasm.walk(*img, a, 5000, /*detectTags=*/true);
+    FunctionInfo f;
+    f.addr = a;
+    f.size = ext.end - a;
+    f.instructions = unsigned(ext.instructions.size());
+    f.name = displayName(a);
+    f.tags = std::move(ext.tags);
+    added.push_back(std::move(f));
+    for (uint64_t c : ext.calls)
+      if (img->isExecutable(c) && !find(c) && seen.insert(c).second)
+        work.push_back(c);
+  }
+  if (auto layer = debugLayer())
+    for (FunctionInfo &f : added)
+      if (auto it = layer->byAddr.find(f.addr); it != layer->byAddr.end()) {
+        const DebugImport::Symbol &sym = layer->imp->symbols[it->second];
+        if (sym.isFunction && sym.size)
+          f.size = sym.size;
+      }
+  llvm::sort(added, [](auto &x, auto &y) { return x.addr < y.addr; });
+  size_t old = funcs.size();
+  funcs.insert(funcs.end(), added.begin(), added.end());
+  std::inplace_merge(funcs.begin(), funcs.begin() + old, funcs.end(),
+                     [](auto &x, auto &y) { return x.addr < y.addr; });
+  if (xrefsBuilt) {
+    std::set<uint64_t> touched;
+    for (const FunctionInfo &f : added)
+      addXrefsOf(f, &touched);
+    for (uint64_t t : touched)
+      sortXrefs(xrefs[t]);
+  }
+  if (FunctionInfo *f = find(addr))
+    return *f;
   return std::nullopt;
 }
 
@@ -1098,15 +1148,18 @@ std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
   return std::nullopt;
 }
 
-void Session::buildXrefs() {
-  if (xrefsBuilt)
-    return;
-  buildFunctions();
+/// The references from one function's code into `xrefs` (unsorted; the
+/// targets it touched in `touched`). Caller holds indexMu.
+void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched) {
   auto img = image();
-  xrefs.clear();
   bool a64 = img->arch() == BinaryImage::Arch::AArch64;
   auto mapped = [&](uint64_t t) { return !img->bytesAt(t).empty(); };
-  for (const FunctionInfo &f : funcs) {
+  auto add = [&](uint64_t to, Xref x) {
+    xrefs[to].push_back(x);
+    if (touched)
+      touched->insert(to);
+  };
+  {
     FunctionExtent ext = disasm.walk(*img, f.addr, 5000);
     // AArch64: adrp gives a page; the add / ldr / str with an offset on the
     // same register that follows gives the address (string and global
@@ -1118,7 +1171,7 @@ void Session::buildXrefs() {
       if (in.target) {
         XrefKind k = in.kind == Insn::Kind::Call ? XrefKind::Call
                                                  : XrefKind::Jump;
-        xrefs[*in.target].push_back({a, f.addr, k});
+        add(*in.target, {a, f.addr, k});
       }
       if (a64) {
         llvm::StringRef t = in.text;
@@ -1140,7 +1193,7 @@ void Session::buildXrefs() {
           if (auto it = pages.find(ops[1].str()); it != pages.end() && num(ops[2], off)) {
             uint64_t r = it->second + off;
             if (mapped(r))
-              xrefs[r].push_back({a, f.addr, XrefKind::Data});
+              add(r, {a, f.addr, XrefKind::Data});
           }
         } else if ((mn.starts_with("ldr") || mn.starts_with("str")) && ops.size() >= 3 &&
                    ops[1].starts_with("[")) {
@@ -1148,28 +1201,40 @@ void Session::buildXrefs() {
           if (auto it = pages.find(base.str()); it != pages.end() && num(ops[2], off)) {
             uint64_t r = it->second + off;
             if (mapped(r))
-              xrefs[r].push_back({a, f.addr, XrefKind::Data});
+              add(r, {a, f.addr, XrefKind::Data});
           }
         }
         if (!ops.empty() && mn != "str" && !mn.starts_with("st") && !mn.starts_with("b") &&
             !mn.starts_with("cmp") && !mn.starts_with("tst"))
           pages.erase(ops[0].str()); // the register was overwritten
         if (in.memRef && mn != "adrp")
-          xrefs[*in.memRef].push_back({a, f.addr, XrefKind::Data});
+          add(*in.memRef, {a, f.addr, XrefKind::Data});
         continue;
       }
       if (in.memRef)
-        xrefs[*in.memRef].push_back({a, f.addr, XrefKind::Data});
+        add(*in.memRef, {a, f.addr, XrefKind::Data});
       if (in.absRef && mapped(*in.absRef))
-        xrefs[*in.absRef].push_back({a, f.addr, XrefKind::Data});
+        add(*in.absRef, {a, f.addr, XrefKind::Data});
     }
   }
-  for (auto &[t, v] : xrefs) {
-    llvm::sort(v, [](auto &x, auto &y) { return x.from < y.from; });
-    v.erase(std::unique(v.begin(), v.end(),
-                        [](auto &x, auto &y) { return x.from == y.from; }),
-            v.end());
-  }
+}
+
+void Session::sortXrefs(std::vector<Xref> &v) {
+  llvm::sort(v, [](auto &x, auto &y) { return x.from < y.from; });
+  v.erase(std::unique(v.begin(), v.end(),
+                      [](auto &x, auto &y) { return x.from == y.from; }),
+          v.end());
+}
+
+void Session::buildXrefs() {
+  if (xrefsBuilt)
+    return;
+  buildFunctions();
+  xrefs.clear();
+  for (const FunctionInfo &f : funcs)
+    addXrefsOf(f, nullptr);
+  for (auto &[t, v] : xrefs)
+    sortXrefs(v);
   xrefsBuilt = true;
 }
 

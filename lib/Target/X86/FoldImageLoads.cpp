@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <functional>
 #include "kraftwerk/Target/X86/Passes.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
@@ -985,9 +986,54 @@ static bool tryFoldUniqueBiasedOuterTable(
   return true;
 }
 
+/// An add/sub tree whose non-constant terms cancel ((c1 - sp) + (sp + c2),
+/// as protected code computes table addresses through the stack pointer):
+/// its constant value.
+static std::optional<APInt> cancellingSum(Value v) {
+  auto ty = dyn_cast<IntegerType>(v.getType());
+  if (!ty || ty.getWidth() > 64 ||
+      !(v.getDefiningOp<arith::AddIOp>() || v.getDefiningOp<arith::SubIOp>()))
+    return std::nullopt;
+  APInt c(ty.getWidth(), 0);
+  llvm::SmallDenseMap<Value, APInt, 8> terms;
+  unsigned budget = 64;
+  std::function<bool(Value, const APInt &)> walk = [&](Value x, const APInt &scale) {
+    if (!budget--)
+      return false;
+    APInt k;
+    if (matchPattern(x, m_ConstantInt(&k))) {
+      if (k.getBitWidth() != ty.getWidth())
+        return false;
+      c += scale * k;
+      return true;
+    }
+    if (auto a = x.getDefiningOp<arith::AddIOp>())
+      return walk(a.getLhs(), scale) && walk(a.getRhs(), scale);
+    if (auto a = x.getDefiningOp<arith::SubIOp>())
+      return walk(a.getLhs(), scale) && walk(a.getRhs(), -scale);
+    if (auto m = x.getDefiningOp<arith::MulIOp>()) {
+      if (matchPattern(m.getRhs(), m_ConstantInt(&k)) && k.getBitWidth() == ty.getWidth())
+        return walk(m.getLhs(), scale * k);
+      if (matchPattern(m.getLhs(), m_ConstantInt(&k)) && k.getBitWidth() == ty.getWidth())
+        return walk(m.getRhs(), scale * k);
+    }
+    auto [it, fresh] = terms.try_emplace(x, APInt(ty.getWidth(), 0));
+    it->second += scale;
+    return true;
+  };
+  if (!walk(v, APInt(ty.getWidth(), 1)))
+    return std::nullopt;
+  for (auto &[x, k] : terms)
+    if (!k.isZero())
+      return std::nullopt;
+  return c;
+}
+
 static std::optional<APInt> evalConstAddr(Value v, unsigned depth = 0) {
   if (!v || depth > 8)
     return std::nullopt;
+  if (auto k = cancellingSum(v))
+    return k;
   APInt k;
   if (matchPattern(v, m_ConstantInt(&k)))
     return k.getBitWidth() <= 64 ? std::optional<APInt>(k) : std::nullopt;

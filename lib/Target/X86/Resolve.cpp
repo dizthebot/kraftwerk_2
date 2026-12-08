@@ -1979,6 +1979,51 @@ reachable(func::FuncOp fn, const llvm::DenseMap<Operation *, Block *> &forced) {
   return seen;
 }
 
+/// A sum whose terms cancel: (c1 - x) + (x + c2) is c1 + c2 (stack
+/// addresses computed through the entry stack pointer and back, as
+/// protected code does for its table loads). arith's own patterns do not
+/// merge terms across operands; without the constant the load cannot be
+/// read from the image and the jump through it stays unresolved. All
+/// terms cancel: the constant; one term left with scale 1: term + c.
+template <typename OpTy>
+struct FoldCancellingSum : OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+  LogicalResult matchAndRewrite(OpTy op, PatternRewriter &rw) const override {
+    auto ty = dyn_cast<IntegerType>(op.getType());
+    if (!ty || ty.getWidth() > 64)
+      return failure();
+    Affine a;
+    if (!decompose(op.getResult(), 1, a))
+      return failure();
+    // Merge equal terms.
+    SmallVector<std::pair<Value, int64_t>> merged;
+    for (auto &[v, k] : a.terms) {
+      auto it = llvm::find_if(merged, [&](auto &m) { return m.first == v; });
+      if (it != merged.end())
+        it->second += k;
+      else
+        merged.push_back({v, k});
+    }
+    llvm::erase_if(merged, [&](auto &m) {
+      return APInt(ty.getWidth(), uint64_t(m.second), true).isZero();
+    });
+    if (merged.size() == a.terms.size())
+      return failure(); // nothing cancelled
+    bool oneLeft = merged.size() == 1 && merged[0].second == 1 &&
+                   merged[0].first.getType() == op.getType();
+    if (!merged.empty() && !oneLeft)
+      return failure();
+    APInt c(ty.getWidth(), uint64_t(a.c), /*isSigned=*/true,
+            /*implicitTrunc=*/true);
+    Value k = arith::ConstantOp::create(rw, op.getLoc(), rw.getIntegerAttr(ty, c));
+    if (merged.empty())
+      rw.replaceOp(op, k);
+    else
+      rw.replaceOpWithNewOp<arith::AddIOp>(op, merged[0].first, k);
+    return success();
+  }
+};
+
 /// Canonicalization with every pattern except control flow's, so blocks
 /// (and the lifter's block addresses) stay as they are and a constant
 /// condition stays visible on its branch.
@@ -1995,6 +2040,7 @@ struct CanonicalizeKeepCFGPass
       if (op.getDialectNamespace() !=
           cf::ControlFlowDialect::getDialectNamespace())
         op.getCanonicalizationPatterns(pats, ctx);
+    pats.add<FoldCancellingSum<arith::AddIOp>, FoldCancellingSum<arith::SubIOp>>(ctx);
     patterns = std::make_shared<FrozenRewritePatternSet>(std::move(pats));
     return success();
   }

@@ -1989,6 +1989,12 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   // falls off its end); that is not a read of the incoming rax. A real use
   // of it elsewhere still reaches it through the slice below.
   llvm::DenseSet<Value> raxChainSeen;
+  // A function whose only ways out are switch defaults (every other path
+  // loops, e.g. a loop a snapshot read made endless) still reads its
+  // inputs there: without them the C view's wrapper would pass poison and
+  // LLVM would delete the whole body as undefined.
+  bool anyExit = false;
+  llvm::SmallVector<mach::JumpIndirectOp> switchDefaults;
   auto pushReturnedRax = [&](Value v) {
     llvm::SmallVector<Value> chain{v};
     while (!chain.empty()) {
@@ -2011,6 +2017,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   };
   fn.walk([&](Operation *op) {
     if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+      anyExit = true;
       if (ret.getNumOperands() == kNumStateValues) {
         push(ret.getOperand(kMemIdx));
         if (sig.returnsRax)
@@ -2029,8 +2036,13 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         j && j.getState().size() == kNumStateValues) {
       std::optional<CallSummary> s;
       std::string kind = tailTarget(j, s);
-      if (kind == "switch-default")
-        return; // out-of-table targets of a resolved switch
+      if (kind == "switch-default") {
+        // Out-of-table targets of a resolved switch: no exit of their own,
+        // unless the function has no other (below).
+        switchDefaults.push_back(j);
+        return;
+      }
+      anyExit = true;
       if (kind == "tail") {
         pushCallInputs(j.getTarget(), j.getState(), s);
         return;
@@ -2060,6 +2072,10 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       for (Value v : op->getOperands())
         push(v);
   });
+  if (!anyExit)
+    for (mach::JumpIndirectOp j : switchDefaults)
+      for (Value v : j->getOperands())
+        push(v);
   while (!work.empty()) {
    while (!work.empty()) {
     Value v = work.pop_back_val();

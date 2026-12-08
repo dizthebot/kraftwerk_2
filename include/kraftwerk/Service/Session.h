@@ -401,6 +401,8 @@ private:
   bool functionsBuilt = false, xrefsBuilt = false, stringsBuilt = false;
   std::vector<FunctionInfo> funcs;
   std::map<uint64_t, std::vector<Xref>> xrefs;
+  void addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched);
+  static void sortXrefs(std::vector<Xref> &v);
   std::vector<StringRefInfo> strs;
   std::map<uint64_t, size_t> strIndex; // addr -> index in strs
 };
