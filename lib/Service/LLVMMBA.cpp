@@ -26,6 +26,8 @@
 
 #include <z3++.h>
 
+#include "kraftwerk/MBA/LeanExport.h"
+
 #include "simba/Core.h"
 
 #include <mutex>
@@ -1350,7 +1352,9 @@ unsigned service::simplifyLLVMMBA(llvm::Module &m,
       p.set("timeout", 3000u);
       s.set(p);
       s.add(*lhs != rhs);
-      if (s.check() != z3::unsat) {
+      if (lean::check(s, "MBA rewrite (LLVM IR)", 0,
+                      "the expression equals the fitted linear form") !=
+          z3::unsat) {
         // Again over y = a*x where the affine parts share the slope a.
         bool proven = false;
         z3::expr y = z.bv_const("y_affine", w);
@@ -1368,7 +1372,9 @@ unsigned service::simplifyLLVMMBA(llvm::Module &m,
               z3::solver s2(z);
               s2.set(p);
               s2.add(*lhsY != *rhsY);
-              proven = s2.check() == z3::unsat;
+              proven = lean::check(s2, "MBA rewrite (LLVM IR)", 0,
+                                   "the expression equals the fitted form "
+                                   "over its affine input") == z3::unsat;
             }
         }
         if (!proven) {
@@ -1466,7 +1472,12 @@ unsigned service::proveConstantConditions(llvm::Module &m,
       p.set("timeout", 2000u);
       s.set(p);
       s.add(*lhs != z.bv_val(*value ? 1 : 0, 1));
-      if (s.check() != z3::unsat)
+      uint64_t at = 0;
+      if (const llvm::DebugLoc &dl = root->getDebugLoc(); dl && dl.getLine())
+        at = base + dl.getLine() - 1;
+      if (lean::check(s, "opaque predicate (LLVM IR)", at,
+                      *value ? "the condition is always true"
+                             : "the condition is always false") != z3::unsat)
         continue;
       if (examples && examples->size() < 20) {
         std::string where = "value";

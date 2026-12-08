@@ -114,7 +114,7 @@ function defaultLayout(a: DockviewApi) {
 /** Deep links: ?fn=ADDR opens a function (and lifts it); view=c|mach|llvm|
  *  llvmOpt|asm picks the output tab, graph=1 shows the graph, show=ID,ID
  *  brings panes to the front (patch, jobs, xrefs, ...); abi=, resolve=,
- *  mba= set the lift options first; demangle=1|0 shows C++ names demangled
+ *  mba= lean= set the lift options first; demangle=1|0 shows C++ names demangled
  *  (or not). type=KIND:NAME opens a Types entry. theme=ID is applied at
  *  startup. selfcontained=1|0 switches the pseudo C's self-contained form
  *  (read by the Output pane). dialog=usertypes opens the User types
@@ -128,6 +128,7 @@ function openDeepLink() {
   if (q.has('devirt')) opts.devirtualize = q.get('devirt') === '1';
   if (q.has('snapshot')) opts.snapshot = q.get('snapshot') === '1';
   if (q.has('loops')) opts.evalLoops = q.get('loops') === '1';
+  if (q.has('lean')) opts.lean = q.get('lean') === '1';
   if (Object.keys(opts).length) setLiftOptions(opts as any);
   if (q.has('demangle')) setDemangle(q.get('demangle') === '1');
   const view = q.get('view');

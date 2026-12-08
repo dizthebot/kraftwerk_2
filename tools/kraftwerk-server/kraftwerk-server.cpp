@@ -80,6 +80,11 @@ static llvm::cl::opt<std::string> host(
     "host", llvm::cl::init("127.0.0.1"),
     llvm::cl::desc("address to listen on (keep it local: the API reads and "
                    "writes files)"));
+static llvm::cl::opt<std::string> leanBinOpt(
+    "lean-bin",
+    llvm::cl::desc("Lean 4 executable for lifts with Lean verification "
+                   "(default: $KRAFTWERK_LEAN, lean on PATH, ~/.elan/bin/lean)"),
+    llvm::cl::init(""));
 static llvm::cl::opt<std::string> webDir(
     "web", llvm::cl::init(""),
     llvm::cl::desc("directory of the built frontend (web/dist)"));
@@ -392,6 +397,9 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
   lr.snapshot = body->getBoolean("snapshot");
   lr.evalLoops = body->getBoolean("evalLoops").value_or(true);
   lr.vectorize = body->getBoolean("vectorize").value_or(true);
+  lr.lean = body->getBoolean("lean").value_or(false);
+  lr.leanBin = leanBinOpt;
+  lr.leanSatTimeout = unsigned(body->getInteger("leanSatTimeout").value_or(120));
   lr.returnRax = body->getString("returns").value_or("state") == "rax";
   lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
   // The names the result contains (kept with the stored lift, so renames
@@ -420,7 +428,8 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
                         (lr.snapshot.has_value()
                              ? (*lr.snapshot ? ":snap" : ":nosnap")
                              : "") +
-                        (lr.evalLoops ? "" : ":noloops");
+                        (lr.evalLoops ? "" : ":noloops") +
+                        (lr.lean ? ":lean" : "");
   out.lr = lr;
   out.key = key;
   out.deps = deps;
@@ -433,6 +442,11 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
 void storeJobLift(Session &s, const Job &job,
                   std::pair<std::mutex, std::set<uint64_t>> &deps,
                   const std::string &key) {
+  // A Lean verification that did not complete (no Lean yet, timeouts,
+  // errors) is not kept: the next lift checks again.
+  if (const auto &l = job.result.lean)
+    if (!l->run.ran || l->run.timeout || l->run.errors)
+      return;
   json::Object o = liftResultJson(job);
   std::string text;
   llvm::raw_string_ostream os(text);
@@ -5268,6 +5282,40 @@ bool fetchToFile(const std::string &url, const std::string &path, DebugProgress 
   return true;
 }
 
+json::Value leanJson(const LiftResult &r) {
+  if (!r.lean)
+    return nullptr;
+  const lean::Recording &rec = r.lean->recording;
+  const lean::RunResult &run = r.lean->run;
+  json::Array theorems, skipped;
+  for (const lean::Theorem &t : rec.theorems)
+    theorems.push_back(json::Object{
+        {"name", t.name},
+        {"kind", t.kind},
+        {"addr", t.addr ? hex(t.addr) : std::string()},
+        {"claim", t.claim},
+        {"status", lean::statusName(t.status)},
+        {"message", t.message},
+        {"inputs", t.inputs},
+        {"inputBits", t.inputBits},
+        {"text", t.text}});
+  for (const std::string &x : rec.skipped)
+    skipped.push_back(x);
+  return json::Object{{"ran", run.ran},
+                      {"error", run.error},
+                      {"lean", run.lean},
+                      {"version", run.version},
+                      {"dir", run.workDir},
+                      {"seconds", run.seconds},
+                      {"proven", run.proven},
+                      {"failed", run.failed},
+                      {"timeout", run.timeout},
+                      {"errors", run.errors},
+                      {"dropped", rec.dropped},
+                      {"theorems", std::move(theorems)},
+                      {"skipped", std::move(skipped)}};
+}
+
 json::Object liftResultJson(const Job &job) {
     const LiftResult &r = job.result;
   json::Array diags;
@@ -5305,6 +5353,7 @@ json::Object liftResultJson(const Job &job) {
                     {"resolution", r.stats.iterations
                                        ? json::Value(resolutionJson(r.stats))
                                        : json::Value(nullptr)},
+                    {"lean", leanJson(r)},
                     {"instructions", r.instructions},
                     {"ops", r.ops},
                     {"seconds", r.seconds}};

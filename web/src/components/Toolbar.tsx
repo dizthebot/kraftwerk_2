@@ -63,6 +63,7 @@ export function Toolbar() {
   if (o.evalLoops !== false) activeDeobf.push('loops');
   if (o.devirtualize) activeDeobf.push('devirt');
   if (o.optimize) activeDeobf.push('simplify');
+  if (o.lean) activeDeobf.push('Lean');
 
   return (
     <div className="toolbar">
@@ -146,6 +147,11 @@ export function Toolbar() {
             <label className="menu-item" title="Run MLIR canonicalization, CSE, read-only image constant folding, and SIMD vectorization passes">
               <input type="checkbox" checked={o.optimize} onChange={(e) => setLiftOptions({ optimize: e.target.checked })} />
               <span>Simplify IR</span>
+            </label>
+            <div className="menu-sep" />
+            <label className="menu-item" title="After the lift, check every deobfuscation step it took (opaque predicates, constant values, stack offsets, path conditions, MBA rewrites) as a Lean 4 theorem proven with bv_decide, independently of Z3. Results in the Proofs tab. Needs Lean 4 (elan) on the server's machine; can take minutes.">
+              <input type="checkbox" checked={!!o.lean} onChange={(e) => setLiftOptions({ lean: e.target.checked })} />
+              <span>Verify with Lean</span>
             </label>
           </div>
         )}

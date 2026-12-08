@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/MBA/MBA.h"
+#include "kraftwerk/MBA/LeanExport.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Matchers.h"
@@ -66,7 +67,8 @@ struct Cone {
 };
 
 bool build(Value root, Cone &c, unsigned maxOps, unsigned maxLeaves,
-           std::set<void *> *shared = nullptr) {
+           std::set<void *> *shared = nullptr,
+           llvm::ArrayRef<Value> stopAt = {}) {
   std::set<void *> own;
   std::set<void *> &seen = shared ? *shared : own;
   std::function<bool(Value)> visit = [&](Value v) -> bool {
@@ -75,7 +77,7 @@ bool build(Value root, Cone &c, unsigned maxOps, unsigned maxLeaves,
     if (matchPattern(v, m_Constant()))
       return true;
     Operation *op = v.getDefiningOp();
-    if (!supported(op)) {
+    if (!supported(op) || llvm::is_contained(stopAt, v)) {
       if (!widthOf(v))
         return false;
       c.leaves.push_back(v);
@@ -741,6 +743,41 @@ std::optional<General> generalize(const Cone &c, Value cond, bool value,
 
 } // namespace
 
+void kraftwerk::mba::recordEquivalence(Value before, Value after,
+                                      llvm::StringRef kind,
+                                      llvm::StringRef claim,
+                                      llvm::ArrayRef<Value> leaves) {
+  if (!lean::active())
+    return;
+  uint64_t addr = lean::addrOf(before.getLoc());
+  if (widthOf(before) == 0 || before.getType() != after.getType()) {
+    lean::skip(llvm::formatv("{0} at {1:x}: not two integers of one type",
+                             kind, addr).str());
+    return;
+  }
+  Cone c;
+  std::set<void *> seen;
+  if (!build(before, c, 20000, 64, &seen, leaves) ||
+      !build(after, c, 20000, 64, &seen, leaves)) {
+    lean::skip(llvm::formatv("{0} at {1:x}: expression too large ({2} ops, "
+                             "{3} inputs)",
+                             kind, addr, c.ops.size(), c.leaves.size())
+                   .str());
+    return;
+  }
+  z3::context z;
+  std::vector<z3::expr> vars;
+  for (unsigned k = 0; k < c.leaves.size(); ++k)
+    vars.push_back(z.bv_const(("v" + std::to_string(k)).c_str(),
+                              widthOf(c.leaves[k])));
+  auto es = encodeRoots(z, c, {before, after}, vars);
+  if (!es) {
+    lean::skip(llvm::formatv("{0} at {1:x}: not encodable", kind, addr).str());
+    return;
+  }
+  lean::recordUnsat(kind, addr, claim, {(*es)[0] != (*es)[1]});
+}
+
 std::optional<int64_t> kraftwerk::mba::proveStackOffset(
     Value v, const std::function<int(Value, int64_t &)> &leafKind,
     int64_t spBias) {
@@ -816,7 +853,11 @@ std::optional<int64_t> kraftwerk::mba::proveStackOffset(
   p.set("timeout", 2000u);
   solver.set(p);
   solver.add(*e - sp != z.bv_val(diff->getZExtValue(), 64));
-  if (solver.check() != z3::unsat)
+  if (lean::check(solver, "stack offset", lean::addrOf(v.getLoc()),
+                  llvm::formatv("the address is the entry stack pointer "
+                                "{0:+} (for every 16-byte aligned sp)",
+                                int64_t(diff->getZExtValue()))
+                      .str()) != z3::unsat)
     return why("not proven");
   why("proven");
   return int64_t(diff->getZExtValue());
@@ -841,7 +882,9 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
     return std::nullopt;
   ProofCache &cache = ProofCache::get();
   ProofKey key = canonicalKey(c, {cond}, "const", "");
-  if (auto hit = cache.lookup("const", key)) {
+  // While recording Lean theorems every step goes through Z3, so it comes
+  // with its statement.
+  if (auto hit = cache.lookup("const", key); hit && !lean::active()) {
     plog.write("const", c, {cond}, "", "cache-hit");
     if (*hit == 'T' || *hit == 'F')
       return *hit == 'T';
@@ -896,7 +939,10 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   p.set("timeout", 2000u);
   s.set(p);
   s.add(*e != z.bv_val(*value ? 1 : 0, 1));
-  z3::check_result r = s.check();
+  z3::check_result r =
+      lean::check(s, "opaque predicate", lean::addrOf(cond.getLoc()),
+                  *value ? "the condition is always true"
+                         : "the condition is always false");
   if (r != z3::unsat) {
     if (r == z3::sat)
       cache.storeExact("const", key, 'N');
@@ -960,7 +1006,14 @@ std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
   p.set("timeout", 2000u);
   s.set(p);
   s.add(target != z.bv_val(*candidate, checkBits));
-  if (s.check() != z3::unsat)
+  if (lean::check(s, "constant value", lean::addrOf(val.getLoc()),
+                  llvm::formatv("the value{0} is always {1:x}",
+                                checkBits < w
+                                    ? " (low " + std::to_string(checkBits) +
+                                          " bits)"
+                                    : std::string(),
+                                *candidate)
+                      .str()) != z3::unsat)
     return std::nullopt;
   return candidate;
 }
@@ -1018,7 +1071,7 @@ kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
              report("cone too big"), PathValue::Unknown;
   ProofCache &cache = ProofCache::get();
   ProofKey key = canonicalKey(c, roots, "under", factBits);
-  if (auto hit = cache.lookup("under", key)) {
+  if (auto hit = cache.lookup("under", key); hit && !lean::active()) {
     plog.write("under", c, roots, factBits, "cache-hit");
     switch (*hit) {
     case 'T': return PathValue::True;
@@ -1046,7 +1099,12 @@ kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
   auto check = [&](unsigned v) {
     s.push();
     s.add((*es)[0] == z.bv_val(v, 1));
-    z3::check_result r = s.check();
+    z3::check_result r = lean::check(
+        s, "path condition", lean::addrOf(cond.getLoc()),
+        llvm::formatv("where the {0} branch condition(s) taken on the path "
+                      "hold, this condition cannot be {1}",
+                      facts.size(), v ? "true" : "false")
+            .str());
     s.pop();
     return r;
   };
@@ -1126,12 +1184,16 @@ kraftwerk::mba::PathValue kraftwerk::mba::conditionUnderInputPredicate(
   prm.set("timeout", 2000u);
   s.set(prm);
   s.add(p);
-  if (s.check() == z3::unsat)
+  if (lean::check(s, "input guard", lean::addrOf(cond.getLoc()),
+                  "no input satisfies the guard") == z3::unsat)
     return PathValue::Infeasible;
   auto possible = [&](unsigned v) {
     s.push();
     s.add((*es)[0] == z.bv_val(v, 1));
-    z3::check_result r = s.check();
+    z3::check_result r = lean::check(
+        s, "input guard", lean::addrOf(cond.getLoc()),
+        v ? "under the guard on the inputs, this condition cannot be true"
+          : "under the guard on the inputs, this condition cannot be false");
     s.pop();
     return r;
   };
@@ -1235,12 +1297,16 @@ kraftwerk::mba::PathValue kraftwerk::mba::conditionUnderRelation(
   prm.set("timeout", 2000u);
   s.set(prm);
   s.add(p);
-  if (s.check() == z3::unsat)
+  if (lean::check(s, "input guard", lean::addrOf(cond.getLoc()),
+                  "no input satisfies the guard") == z3::unsat)
     return PathValue::Infeasible;
   auto possible = [&](unsigned v) {
     s.push();
     s.add((*es)[0] == z.bv_val(v, 1));
-    z3::check_result r = s.check();
+    z3::check_result r = lean::check(
+        s, "input guard", lean::addrOf(cond.getLoc()),
+        v ? "under the guard on the inputs, this condition cannot be true"
+          : "under the guard on the inputs, this condition cannot be false");
     s.pop();
     return r;
   };

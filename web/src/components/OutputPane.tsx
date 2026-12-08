@@ -2,7 +2,7 @@
 // assembly and diagnostics, with addresses linked to the disassembly cursor.
 
 import { useEffect, useMemo, useState } from 'react';
-import { api, big, hex, type LiftOptions } from '../api';
+import { api, big, hex, type LeanResult, type LeanTheorem, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, getState, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
 import { CodeView, type LineBadge } from './CodeView';
@@ -15,6 +15,7 @@ const TABS: { id: State['outputTab']; label: string }[] = [
   { id: 'llvmOpt', label: 'LLVM IR (optimized)' },
   { id: 'asm', label: 'Assembly' },
   { id: 'diag', label: 'Diagnostics' },
+  { id: 'lean', label: 'Proofs' },
 ];
 
 /** The options a result was lifted with: "win64 · resolve · MBA · -O2". */
@@ -26,8 +27,82 @@ function optionsText(o: LiftOptions) {
   if (o.snapshot) parts.push('snapshot');
   if (o.evalLoops === false) parts.push('loops kept');
   if (o.devirtualize) parts.push('devirt');
+  if (o.lean) parts.push('Lean');
   parts.push(o.optimize ? `-O${o.optLevel}` : 'unoptimized');
   return parts.join(' · ');
+}
+
+const LEAN_COLOR: Record<string, string> = {
+  proven: 'var(--ok, #6c6)', failed: 'var(--danger, #e66)', timeout: 'var(--warn, #db6)',
+  error: 'var(--warn, #db6)', pending: 'var(--fg-dim)',
+};
+
+/** One theorem: status, step, claim; the Lean text and Lean's message on click. */
+function LeanRow({ t }: { t: LeanTheorem }) {
+  const [open, setOpen] = useState(t.status === 'failed');
+  return (
+    <>
+      <tr className="link" onClick={() => setOpen((v) => !v)}>
+        <td style={{ color: LEAN_COLOR[t.status], whiteSpace: 'nowrap' }}>{t.status}</td>
+        <td>{t.addr ? <a className="addr-link" onClick={(e) => { e.stopPropagation(); navigate(big(t.addr)); }}>{t.addr}</a> : '–'}</td>
+        <td style={{ whiteSpace: 'nowrap' }}>{t.kind}</td>
+        <td>{t.claim} <span style={{ color: 'var(--fg-dim)' }}>· {t.inputs} input{t.inputs === 1 ? '' : 's'}, {t.inputBits} bits</span></td>
+      </tr>
+      {open && (
+        <tr>
+          <td colSpan={4}>
+            {t.message && <pre className="error-box" style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{t.message}</pre>}
+            <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0', fontSize: 11.5 }}>{t.text}</pre>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+/** The Proofs tab: Lean verification of the lift's deobfuscation steps. */
+function LeanView({ lean }: { lean: LeanResult | null }) {
+  if (!lean)
+    return (
+      <div className="empty">
+        This lift was not verified with Lean.{' '}
+        <button className="btn small" onClick={() => { setLiftOptions({ lean: true }); liftCurrent(); }}>Lift again with Lean verification</button>
+        <div style={{ marginTop: 8, color: 'var(--fg-dim)', fontSize: 12 }}>
+          Every step resolution and MBA simplification take (opaque predicates, constant values, stack offsets,
+          path conditions, MBA rewrites) becomes a Lean 4 theorem over bit-vectors, proven with bv_decide,
+          whose proof Lean's kernel checks: a check independent of Z3 and SiMBA.
+        </div>
+      </div>
+    );
+  return (
+    <div className="diag mono">
+      {!lean.ran && <div className="error-box">Lean did not run: {lean.error}</div>}
+      <div className="stats">
+        {lean.theorems.length} theorem{lean.theorems.length === 1 ? '' : 's'}
+        {lean.ran && <> · {lean.proven} proven · {lean.failed} failed · {lean.timeout} timed out · {lean.errors} errors · {lean.seconds.toFixed(1)}s · {lean.version}</>}
+        {lean.dropped > 0 && <> · {lean.dropped} over the limit (not checked)</>}
+        {lean.skipped.length > 0 && <> · {lean.skipped.length} step{lean.skipped.length === 1 ? '' : 's'} not stated</>}
+      </div>
+      {lean.failed > 0 && (
+        <div className="error-box">
+          A failed theorem has a counterexample: the step it states is wrong for some input, so the output may be wrong there.
+          Please report it (the .lean files are in {lean.dir}).
+        </div>
+      )}
+      {lean.theorems.length === 0 ? <div className="empty">This lift took no step that needs a proof (turn on Resolve control flow and Simplify MBA).</div> : (
+        <table>
+          <tbody>{lean.theorems.map((t) => <LeanRow key={t.name} t={t} />)}</tbody>
+        </table>
+      )}
+      {lean.skipped.length > 0 && (
+        <div className="stats">
+          Not stated as theorems:
+          <ul style={{ margin: '4px 0' }}>{lean.skipped.map((s, i) => <li key={i}>{s}</li>)}</ul>
+        </div>
+      )}
+      <div className="stats" style={{ color: 'var(--fg-dim)' }}>Files: {lean.dir}</div>
+    </div>
+  );
 }
 
 /** Why the Pseudo C view is empty, with a one-click fix: it is printed from
@@ -165,7 +240,9 @@ export function OutputPane() {
   else if (lift.error) body = <div className="error-box">{lift.error}</div>;
   else if (r && !r.ok && tab !== 'diag') body = <div className="error-box">{r.error}</div>;
   else if (r) {
-    if (tab === 'diag') {
+    if (tab === 'lean') {
+      body = <LeanView lean={r.lean ?? null} />;
+    } else if (tab === 'diag') {
       body = (
         <div className="diag mono">
           {!r.ok && <div className="error-box">{r.error}</div>}
@@ -242,6 +319,7 @@ export function OutputPane() {
             <div key={t.id} className={'tab' + (tab === t.id ? ' active' : '')} onClick={() => setState({ outputTab: t.id })}>
               {t.id === 'llvmOpt' ? `LLVM IR -O${optLevel}` : t.label}
               {t.id === 'diag' && problems > 0 && <span className="badge">{problems}</span>}
+              {t.id === 'lean' && r?.lean && r.lean.ran && <span className={'badge' + (r.lean.failed ? '' : ' badge-ok')}>{r.lean.failed ? r.lean.failed : `${r.lean.proven}/${r.lean.theorems.length}`}</span>}
             </div>
           ))}
         </div>

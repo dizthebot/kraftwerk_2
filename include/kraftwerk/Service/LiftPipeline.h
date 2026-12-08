@@ -13,6 +13,7 @@
 
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Support/BinaryImage.h"
+#include "kraftwerk/Support/Lean.h"
 #include "kraftwerk/Target/X86/Resolve.h"
 
 #include <atomic>
@@ -63,6 +64,13 @@ struct LiftRequest {
   /// (what the mach view prints), before export: for analyses that need
   /// the IR itself (CVE guards). The module dies after runLift.
   std::function<void(mlir::Operation *module)> inspectMach;
+  /// Lean verification: every deobfuscation step of this lift (opaque
+  /// predicates, constant values, stack offsets, path conditions, MBA
+  /// rewrites) as a Lean 4 theorem checked with bv_decide after the lift
+  /// (Support/Lean.h). Needs Lean 4 (elan); slow on big functions.
+  bool lean = false;
+  std::string leanBin;          ///< empty: lean::findLean
+  unsigned leanSatTimeout = 120; ///< seconds per theorem
   bool wantLLVM = true, wantLLVMOpt = true, wantAsm = true;
   unsigned llvmOptLevel = 2;
   const std::atomic<bool> *cancel = nullptr;
@@ -90,8 +98,16 @@ struct MBAStats {
   unsigned small = 0;          ///< readability: cones over <= 16 input bits (always on)
 };
 
+/// Lean verification of one lift (LiftRequest::lean).
+struct LeanVerification {
+  lean::Recording recording;
+  lean::RunResult run;
+};
+
 struct LiftResult {
   bool ok = false;
+  /// Set when LiftRequest::lean was on.
+  std::shared_ptr<LeanVerification> lean;
   std::string error;
   TextView mach, llvm, llvmOpt, assembly;
   /// C of the C view (needs `abi`; empty otherwise).

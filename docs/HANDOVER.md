@@ -722,6 +722,10 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Lean verification (2026-12-08, after 0.3.0)
+
+- `docs/lean-verification.md`: every deobfuscation step (opaque predicates, constant values, stack offsets, path conditions, input guards, MBA rewrites, also at the LLVM level) as a Lean 4 theorem proven with bv_decide, on request: `kraftwerk-lift --lean`, lift option `lean`, Studio "Verify with Lean" + Proofs tab, agent tool `verify_lean`. `Support/Lean.h` (recording, runner), `MBA/LeanExport.h` (Z3 -> Lean). Tests `test/Lift/lean.test` (statements), `lean-run.test` (REQUIRES: lean; proofs and `--lean-selftest`). Checked with Lean 4.36.0: 61/63 corpus theorems proven, 2 time out (64-bit product MBA).
+
 ## Release 0.3.0 (2026-12-08)
 
 - `v0.3.0` tagged after a green manual release run on main. New in the packages: `kraftwerk-model` (install rule, `scripts/build.sh`/`build.ps1` targets, README-release). Release notes rewritten in `packaging/release-notes.md` (ML model files, debug info, types and pseudo C, minidumps, Lift all).

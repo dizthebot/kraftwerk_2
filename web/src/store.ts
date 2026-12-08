@@ -104,7 +104,7 @@ export interface State {
   future: bigint[];
   liftOptions: LiftOptions;
   lift: LiftState | null;
-  outputTab: 'c' | 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag';
+  outputTab: 'c' | 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag' | 'lean';
   theme: ThemeName;
   /** Show C++ names demangled in every view (remembered per browser). */
   demangle: boolean;
@@ -453,7 +453,7 @@ export function nameOf(addr: bigint): string | undefined {
 const liftCache = new Map<string, LiftResult>();
 
 function liftKey(addr: bigint, o: LiftOptions) {
-  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${o.evalLoops === false ? 'noL' : ''}|${state.session?.loader ? 'L' : ''}`;
+  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${o.evalLoops === false ? 'noL' : ''}|${o.lean ? 'lean' : ''}|${state.session?.loader ? 'L' : ''}`;
 }
 
 export function clearLiftCache() { liftCache.clear(); }
@@ -660,7 +660,8 @@ let liftAllRefreshed = 0;
  *  project database: the functions open without lifting again). */
 export async function startLiftAll() {
   try {
-    await api.liftAll({ ...getState().liftOptions });
+    // Lean verification is per lift (it can take minutes per function).
+    await api.liftAll({ ...getState().liftOptions, lean: false });
   } catch (e: any) {
     setStatus(String(e.message ?? e));
   }

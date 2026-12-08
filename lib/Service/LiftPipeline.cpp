@@ -5305,7 +5305,29 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   initializeLiftPipeline();
   auto t0 = std::chrono::steady_clock::now();
   LiftResult res;
+  // Lean: the provers record on this thread while the lift runs (the
+  // context is single-threaded); the theorems are checked when it is done.
+  std::optional<lean::RecordScope> leanScope;
+  if (req.lean) {
+    res.lean = std::make_shared<LeanVerification>();
+    leanScope.emplace(res.lean->recording);
+  }
   auto finish = [&]() -> LiftResult & {
+    if (res.lean) {
+      leanScope.reset();
+      res.lean->recording.seen.clear();
+      if (res.ok) {
+        lean::RunOptions lo;
+        lo.lean = req.leanBin;
+        lo.satTimeoutSec = req.leanSatTimeout;
+        lo.removeIfAllProven = true;
+        lo.title = llvm::formatv("Kraftwerk proof obligations: {0} at {1:x}",
+                                 req.name.empty() ? "function" : req.name,
+                                 req.addr)
+                       .str();
+        res.lean->run = lean::run(res.lean->recording, lo);
+      }
+    }
     res.seconds = std::chrono::duration<double>(
                       std::chrono::steady_clock::now() - t0)
                       .count();

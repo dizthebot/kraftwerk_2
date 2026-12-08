@@ -43,6 +43,18 @@ createSimplifyMBAPass(const SimplifyOptions &options = {},
 
 void registerMBAPasses();
 
+/// While a Lean recording is active (Support/Lean.h): records that
+/// `before` and `after` (integers of one type, arith cones over shared
+/// leaves) are equal for all leaf values, as the theorem "before != after
+/// never holds". For rewrites accepted without a solver (SiMBA's exact
+/// linear results). `leaves`: values to treat as inputs even when they
+/// are computed (the variables the rewrite was decided over; the theorem
+/// is then that identity, which implies the expanded one). Nothing is
+/// checked here.
+void recordEquivalence(mlir::Value before, mlir::Value after,
+                       llvm::StringRef kind, llvm::StringRef claim,
+                       llvm::ArrayRef<mlir::Value> leaves = {});
+
 /// Whether `v` equals entry sp + c for every sp = 16 * s + spBias and all
 /// values of its other leaves (leafKind: 0 any value, 1 sp + off, 2 give
 /// up): evaluated on samples, then proven by Z3. Returns c.

@@ -83,6 +83,17 @@ export interface Insn {
 }
 export interface TextView { text: string; addrs: string[] }
 export interface Diagnostic { addr: Hex; kind: string; message: string }
+export type LeanStatus = 'proven' | 'failed' | 'timeout' | 'error' | 'pending';
+export interface LeanTheorem {
+  name: string; kind: string; addr: Hex; claim: string; status: LeanStatus; message: string;
+  inputs: number; inputBits: number; text: string;
+}
+/** Lean verification of a lift (LiftRequest::lean). */
+export interface LeanResult {
+  ran: boolean; error: string; lean: string; version: string; dir: string; seconds: number;
+  proven: number; failed: number; timeout: number; errors: number; dropped: number;
+  theorems: LeanTheorem[]; skipped: string[];
+}
 export interface LiftResult {
   done: true; ok: boolean; error: string; addr: Hex;
   mach: TextView; llvm: TextView; llvmOpt: TextView; asm: TextView;
@@ -94,6 +105,8 @@ export interface LiftResult {
   resolution?: Resolution | null;
   /** MBA simplification in this lift (see LiftPipeline.h, MBAStats). */
   mba?: { ran: boolean; candidates: number; simplified: number; rejected: number; llvmSimplified: number; llvmOpaque: number; small: number };
+  /** Lean verification (only when the lift asked for it). */
+  lean?: LeanResult | null;
   instructions: number; ops: number; seconds: number;
   /** Mangled C++ names in the views -> demangled. */
   demangled?: Record<string, string>;
@@ -135,6 +148,9 @@ export interface LiftOptions {
    *  over constant data) and keep only their result; false shows them.
    *  Default true. */
   evalLoops?: boolean;
+  /** Check every deobfuscation step of the lift as a Lean 4 theorem
+   *  (bv_decide) after it; needs Lean on the server's machine. */
+  lean?: boolean;
   /** Lift again instead of using the result stored in the project database. */
   fresh?: boolean;
 }

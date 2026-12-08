@@ -9,6 +9,7 @@
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Support/BinaryImage.h"
+#include "kraftwerk/Support/Lean.h"
 #include "kraftwerk/Target/AArch64/Decoder.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
 #include "kraftwerk/Target/AArch64/SemBuilder.h"
@@ -43,6 +44,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
@@ -123,6 +125,25 @@ static cl::opt<bool> surveyUnresolved(
 static cl::opt<unsigned> resolveIterations(
     "resolve-iterations", cl::init(256),
     cl::desc("with --resolve: maximum lift/simplify iterations"));
+static cl::opt<bool> leanVerify(
+    "lean",
+    cl::desc("check every deobfuscation step (opaque predicates, constant "
+             "values, stack offsets, path conditions, MBA rewrites) as a "
+             "Lean 4 theorem proven with bv_decide; report on stderr, exit "
+             "code 3 if a theorem fails (needs --resolve, Lean 4 on PATH)"));
+static cl::opt<bool> leanSelftest(
+    "lean-selftest",
+    cl::desc("check the Lean setup: one true and one false theorem must come "
+             "out proven and failed (exit code 0 if they do)"));
+static cl::opt<std::string> leanDir(
+    "lean-dir", cl::desc("with --lean: write the .lean files here"),
+    cl::init(""));
+static cl::opt<std::string> leanBin(
+    "lean-bin", cl::desc("with --lean: the lean executable"), cl::init(""));
+static cl::opt<unsigned> leanSatTimeout(
+    "lean-sat-timeout",
+    cl::desc("with --lean: seconds per theorem for bv_decide's SAT solver"),
+    cl::init(120));
 static cl::opt<bool> resolveStats(
     "resolve-stats", cl::desc("with --resolve: print what was resolved"));
 static cl::opt<bool> devirtualizeOpt(
@@ -479,6 +500,35 @@ int main(int argc, char **argv) {
   kraftwerk::installCopyrightVersion();
   cl::ParseCommandLineOptions(
       argc, argv, kraftwerk::withCopyright("Kraftwerk lifter\n").c_str());
+  if (leanSelftest) {
+    kraftwerk::lean::Recording r;
+    {
+      kraftwerk::lean::RecordScope scope(r);
+      kraftwerk::lean::add(
+          "self-test", 0, "x + x = x << 1 (true)",
+          "(x0 : (BitVec 64))\n    : ((x0 + x0) != (x0 <<< (1#64))) = false "
+          ":= by\n  bv_decide",
+          1, 64);
+      kraftwerk::lean::add(
+          "self-test", 0, "x * 3 = x + x (false: Lean must find a counterexample)",
+          "(x0 : (BitVec 8)) (t0 : (BitVec 8)) (h_t0 : t0 = (x0 * (3#8)))\n"
+          "    : (t0 != (x0 + x0)) = false := by\n  bv_decide",
+          1, 8);
+    }
+    kraftwerk::lean::RunOptions lo;
+    lo.lean = leanBin;
+    lo.workDir = leanDir;
+    lo.title = "Kraftwerk Lean self-test";
+    kraftwerk::lean::RunResult lr = kraftwerk::lean::run(r, lo);
+    kraftwerk::lean::printReport(r, lr, outs(), /*listProven=*/true);
+    bool good = lr.ran && r.theorems.size() == 2 &&
+                r.theorems[0].status == kraftwerk::lean::Status::Proven &&
+                r.theorems[1].status == kraftwerk::lean::Status::Failed;
+    outs() << "lean self-test: " << (good ? "ok" : "FAILED") << "\n";
+    if (leanDir.empty() && !lr.workDir.empty())
+      llvm::sys::fs::remove_directories(lr.workDir);
+    return good ? 0 : 1;
+  }
   auto arch = kraftwerk::common::parseArch(archName);
   if (!arch) {
     errs() << "unknown --arch '" << archName << "'\n";
@@ -658,6 +708,11 @@ int main(int argc, char **argv) {
   mlir::OwningOpRef<mlir::ModuleOp> module =
       mlir::ModuleOp::create(mlir::UnknownLoc::get(&ctx));
 
+  kraftwerk::lean::Recording leanRecording;
+  std::optional<kraftwerk::lean::RecordScope> leanScope;
+  if (leanVerify)
+    leanScope.emplace(leanRecording, /*processWide=*/true);
+
   kraftwerk::x86::LiftOptions opts;
   opts.emitStateWrapper = stateWrapper;
   for (const std::string &f : funcs) {
@@ -835,10 +890,24 @@ int main(int argc, char **argv) {
   if (failed(pm.run(*module)))
     return 1;
 
+  int leanExit = 0;
+  if (leanVerify) {
+    leanScope.reset();
+    kraftwerk::lean::RunOptions lo;
+    lo.lean = leanBin;
+    lo.workDir = leanDir;
+    lo.satTimeoutSec = leanSatTimeout;
+    lo.title = "Kraftwerk proof obligations: " + inputFile.getValue();
+    kraftwerk::lean::RunResult lr = kraftwerk::lean::run(leanRecording, lo);
+    kraftwerk::lean::printReport(leanRecording, lr, errs());
+    if (lr.failed)
+      leanExit = 3;
+  }
+
   if (emit == Emit::Mach) {
     module->print(outs());
     outs() << "\n";
-    return 0;
+    return leanExit;
   }
   mlir::registerBuiltinDialectTranslation(ctx);
   mlir::registerLLVMDialectTranslation(ctx);
@@ -847,5 +916,5 @@ int main(int argc, char **argv) {
   if (!llmod)
     return 1;
   llmod->print(outs(), nullptr);
-  return 0;
+  return leanExit;
 }

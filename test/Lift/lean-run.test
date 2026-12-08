@@ -1,0 +1,18 @@
+# REQUIRES: simba, lean
+# The statements of lean.test proven by Lean 4 (bv_decide): all proven,
+# exit code 0.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/opaque.c -o %t.opaque
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/mba.c -o %t.mba
+# RUN: rm -rf %t.d1 %t.d2 %t.self
+# RUN: kraftwerk-lift %t.opaque --func=opaque_even --func=opaque_square --resolve --mba --abi=sysv --emit=mach --lean --lean-dir=%t.d1 2>&1 >/dev/null | FileCheck %s
+# RUN: kraftwerk-lift %t.mba --func=mba_add --func=mba_sub --resolve --mba --abi=sysv --emit=mach --lean --lean-dir=%t.d2 2>&1 >/dev/null | FileCheck %s
+# CHECK: lean: 2 theorems
+# CHECK: lean: 2 proven, 0 failed, 0 timed out, 0 errors
+
+# The setup check: a true theorem proven, a false one failed (with Lean's
+# counterexample).
+# RUN: kraftwerk-lift --lean-selftest --lean-dir=%t.self | FileCheck %s --check-prefix=SELF
+# SELF: proven kw_1 self-test
+# SELF: failed kw_2 self-test
+# SELF: The prover found a counterexample
+# SELF: lean self-test: ok

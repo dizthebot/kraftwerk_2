@@ -46,6 +46,11 @@ if _sp.run([sys.executable, "-c", "import numpy"], capture_output=True).returnco
 # Chat templates are cross-checked against jinja2's parser.
 if _sp.run([sys.executable, "-c", "import jinja2"], capture_output=True).returncode == 0:
     config.available_features.add("jinja2")
+# Lean verification (--lean) runs Lean 4 when a toolchain works.
+import shutil as _sh
+_lean = _sh.which("lean")
+if _lean and _sp.run([_lean, "--version"], capture_output=True).returncode == 0:
+    config.available_features.add("lean")
 # Python bytecode disassembly is checked against dis of the Python whose
 # opcode table is built in (lib/ML/PyOpcodes314.inc).
 if sys.version_info[:2] == (3, 14):

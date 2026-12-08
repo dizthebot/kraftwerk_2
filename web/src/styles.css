@@ -340,6 +340,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .tab { padding: 2px 10px; border-radius: 4px 4px 0 0; cursor: pointer; color: var(--fg-dim); border: 1px solid transparent; border-bottom: none; }
 .tab.active { color: var(--fg); background: var(--bg); border-color: var(--border); }
 .tab .badge { margin-left: 4px; font-size: 11px; background: var(--danger); color: var(--bg); border-radius: 8px; padding: 0 5px; }
+.tab .badge.badge-ok { background: var(--ok, #6c6); }
 .cm-host { position: absolute; inset: 0; }
 .cm-host .cm-editor { height: 100%; background: var(--bg); color: var(--fg); }
 .cm-host .cm-editor.cm-focused { outline: none; }

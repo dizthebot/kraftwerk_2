@@ -475,6 +475,15 @@ struct SimplifyMBAPass
         reject(!v ? "rebuild failed" : "not smaller");
         continue;
       }
+      recordEquivalence(op->getResult(0), v, "MBA rewrite",
+                        (r.guarantee == simba::Guarantee::Construction
+                             ? "SiMBA's linear result (exact by construction) "
+                               "equals the expression it replaces: "
+                             : "SiMBA's result (proven with Z3) equals the "
+                               "expression it replaces: ") +
+                            e.str().substr(0, 160) + "  ->  " +
+                            r.expr.str().substr(0, 160),
+                        conv.leaves);
       op->getResult(0).replaceAllUsesWith(v);
       ++st.simplified;
       if (st.examples.size() < st.maxExamples) {

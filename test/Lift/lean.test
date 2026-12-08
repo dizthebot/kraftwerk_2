@@ -1,0 +1,39 @@
+# REQUIRES: simba
+# Lean verification (--lean, Support/Lean.h, MBA/LeanExport.h): every
+# deobfuscation step becomes a Lean 4 theorem over BitVec, proven with
+# bv_decide. Without Lean the statements are still written; lean-run.test
+# proves them when a Lean toolchain is installed.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/opaque.c -o %t.opaque
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/mba.c -o %t.mba
+# RUN: rm -rf %t.d1 %t.d2 %t.d3
+
+# Opaque predicates (resolution, through Z3; the proof cache is bypassed
+# while recording, so a cached verdict still gets its theorem).
+# RUN: kraftwerk-lift %t.opaque --func=opaque_even --func=opaque_square --resolve --mba --abi=sysv --emit=mach --lean --lean-dir=%t.d1 --lean-bin=%t.nolean 2>%t.err1 >/dev/null
+# RUN: FileCheck %s --check-prefix=REPORT < %t.err1
+# RUN: FileCheck %s --check-prefix=OPAQUE < %t.d1/obligations_1.lean
+# REPORT: lean: 2 theorems
+# REPORT: lean: not run: Lean 4 was not found
+# REPORT-DAG: pending kw_{{[12]}} opaque predicate at 0x{{[0-9a-f]+}}: the condition is always false
+# OPAQUE: import Std.Tactic.BVDecide
+# OPAQUE: set_option maxHeartbeats 0
+# x * (x + 1) is even.
+# OPAQUE: (BitVec.extractLsb' 0 8 (x0 * (x0 + (1#64)))) &&& (1#8)
+# x * x != 7 * y * y - 1.
+# OPAQUE: ((x0 * x0) == (((x1 * x1) * (7#64)) - (1#64)))
+# OPAQUE: = false := by
+# OPAQUE-NEXT: bv_decide (timeout := 120)
+
+# MBA rewrites accepted without a solver (SiMBA's exact linear results).
+# RUN: kraftwerk-lift %t.mba --func=mba_add --func=mba_sub --resolve --mba --abi=sysv --emit=mach --lean --lean-dir=%t.d2 --lean-bin=%t.nolean 2>&1 >/dev/null | FileCheck %s --check-prefix=MBAREP
+# RUN: FileCheck %s --check-prefix=MBA < %t.d2/obligations_1.lean
+# MBAREP: lean: 2 theorems
+# MBAREP: MBA rewrite at 0x{{[0-9a-f]+}}: SiMBA's linear result (exact by construction) equals the expression it replaces: (x0^x1)+(x0&x1)*2 -> x0+x1
+# MBA: theorem kw_1 (x0 : (BitVec 64))
+# MBA-NEXT: (x1 : (BitVec 64))
+# MBA-NEXT: : ((((x0 ^^^ x1) + ((x0 &&& x1) * (2#64))) != (x0 + x1))) = false := by
+# MBA: != (x1 - x0))) = false := by
+
+# Without --lean nothing is recorded or printed.
+# RUN: kraftwerk-lift %t.mba --func=mba_add --resolve --mba --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=OFF --allow-empty
+# OFF-NOT: lean:

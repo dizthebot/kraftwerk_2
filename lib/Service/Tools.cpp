@@ -303,6 +303,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   req.mba = argBool(a, "mba", false);
   req.evalLoops = argBool(a, "eval_loops", true);
   req.returnRax = argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
+  req.lean = argBool(a, "lean", false);
   req.cancel = ctx.cancel;
   {
     // The names the result contains (deps: kept with a stored lift, so
@@ -1176,6 +1177,41 @@ std::vector<Tool> makeTools() {
                      os << "  (code)";
                    os << "\n";
                  }
+                 return out;
+               }});
+
+  t.push_back({"verify_lean",
+               "Check every deobfuscation step of a lift (opaque predicates, "
+               "constant values, stack offsets, path conditions, MBA "
+               "rewrites) as a Lean 4 theorem over bit-vectors proven with "
+               "bv_decide, independently of Z3 and SiMBA. Lifts with the "
+               "given options (resolve and mba on by default) and reports "
+               "proven / failed (a counterexample: the step is wrong) / timed "
+               "out per step. Slow on big functions; needs Lean 4 (elan).",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"abi", json::Object{{"type", "string"},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
+                       {"resolve", prop("boolean", "resolve control flow (default true)")},
+                       {"mba", prop("boolean", "simplify MBA (default true)")},
+                       {"devirtualize", prop("boolean", "VM devirtualization")},
+                       {"snapshot", prop("boolean", "memory snapshot")},
+                       {"list_proven", prop("boolean", "list the proven theorems too (default: only totals for them)")}},
+                      {"addr"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 json::Object la = a;
+                 la["lean"] = true;
+                 if (!a.get("mba"))
+                   la["mba"] = true;
+                 la["callee_arity"] = false;
+                 LiftResult r = liftFor(ctx, la, /*wantText=*/false, nullptr);
+                 if (!r.ok)
+                   throw ToolError{"lift failed: " + r.error};
+                 if (!r.lean)
+                   throw ToolError{"no Lean verification in the result"};
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 lean::printReport(r.lean->recording, r.lean->run, os,
+                                   argBool(a, "list_proven", false));
                  return out;
                }});
 
