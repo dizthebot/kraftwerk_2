@@ -150,6 +150,8 @@ public:
   void storeLift(const std::string &key, uint64_t addr,
                  const std::set<uint64_t> &deps, const std::string &json);
   void clearLifts();
+  /// The addresses with at least one stored lift (any options).
+  std::set<uint64_t> liftedFunctions() const;
   /// 0: the image as loaded, 1: after the loader emulation (kept apart in
   /// summaries and stored lifts); +2 when opened as a memory snapshot.
   int stateOfImage() const {

@@ -3162,16 +3162,21 @@ void addRoutes(httplib::Server &svr) {
   svr.Get("/api/functions", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     json::Array arr;
+    // Functions with a stored lift carry the tag "lifted".
+    std::set<uint64_t> lifted = s->liftedFunctions();
     for (const FunctionInfo &f : s->functions()) {
       // The demangled name (C++ Itanium/MSVC), when it differs.
       std::string dm = llvm::demangle(f.name);
       json::Array row{hex(f.addr), f.name, int64_t(f.size),
                       int64_t(f.instructions)};
-      if (dm != f.name || !f.tags.empty())
+      std::vector<std::string> ftags = f.tags;
+      if (lifted.count(f.addr))
+        ftags.push_back("lifted");
+      if (dm != f.name || !ftags.empty())
         row.push_back(dm != f.name ? dm : "");
-      if (!f.tags.empty()) {
+      if (!ftags.empty()) {
         json::Array tags;
-        for (const std::string &t : f.tags)
+        for (const std::string &t : ftags)
           tags.push_back(t);
         row.push_back(std::move(tags));
       }

@@ -466,6 +466,19 @@ export async function liftCurrent(force = false) {
   }
 }
 
+/** Tags the function at `addr` "lifted" in the function list (the server
+ *  stored its lift; /api/functions says so from then on). */
+function markLifted(addr: bigint) {
+  const a = hex(addr);
+  setState((st) => {
+    const i = st.functions.findIndex((f) => f.addr === a);
+    if (i < 0 || st.functions[i].tags?.includes('lifted')) return {};
+    const functions = st.functions.slice();
+    functions[i] = { ...functions[i], tags: [...(functions[i].tags ?? []), 'lifted'] };
+    return { functions };
+  });
+}
+
 /** Follows a lift job to its end, whatever function is shown meanwhile. */
 async function pollJob(key: string, addr: bigint, job: string, options: LiftOptions) {
   try {
@@ -475,6 +488,7 @@ async function pollJob(key: string, addr: bigint, job: string, options: LiftOpti
       if (r.done) {
         runningJobs.delete(key);
         if ((r as LiftResult).ok !== undefined) liftCache.set(key, r as LiftResult);
+        if ((r as LiftResult).ok) markLifted(addr);
         if (state.lift?.key === key) {
           const ok = (r as LiftResult).ok;
           const patch: Partial<State> = { lift: { key, addr, job, running: false, elapsed: (r as LiftResult).seconds, result: r as LiftResult, options } };

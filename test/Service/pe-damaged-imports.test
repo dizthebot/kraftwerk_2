@@ -1,0 +1,15 @@
+# Import tables of memory dumps: a lookup table RVA outside the image (names
+# then from the IAT), an IAT of resolved addresses without a lookup table
+# (the slots without names are left out), and a junk import directory open
+# without imports instead of aborting.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/typed-c.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError
+# RUN: %python %S/../Inputs/corrupt-pe-imports.py %t.exe %t.ilt.exe ilt
+# RUN: kraftwerk-server %t.ilt.exe --tool=list_imports --tool-args='{}' | FileCheck %s --check-prefix=ILT
+# ILT: KERNEL32.dll!CreateMutexW
+# ILT: KERNEL32.dll!GetLastError
+# RUN: %python %S/../Inputs/corrupt-pe-imports.py %t.exe %t.iat.exe iat
+# RUN: kraftwerk-server %t.iat.exe --tool=list_imports --tool-args='{}' | FileCheck %s --check-prefix=NONE
+# RUN: %python %S/../Inputs/corrupt-pe-imports.py %t.exe %t.junk.exe junk
+# RUN: kraftwerk-server %t.junk.exe --tool=list_imports --tool-args='{}' | FileCheck %s --check-prefix=NONE
+# NONE: ; 0 imports

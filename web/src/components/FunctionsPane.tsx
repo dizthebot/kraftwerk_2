@@ -26,7 +26,11 @@ const TAG_META: Record<string, { label?: string; cls: string; desc: string }> = 
   simd:     { cls: 'simd', desc: 'Vectorized SIMD arithmetic (AVX/SSE/NEON)' },
   syscall:  { cls: 'sys', desc: 'Direct system call instruction (syscall / svc / int 0x80)' },
   'anti-dbg': { cls: 'obf', desc: 'Timing or anti-debugging check (rdtsc / cntvct / ptrace / IsDebuggerPresent)' },
+  lifted:   { cls: 'lifted', desc: 'Already lifted: a stored lift opens without lifting again' },
 };
+
+/** Tags from the analysis (not the "lifted" state). */
+const isAnalysisTag = (t: string) => t !== 'lifted';
 
 function tagMatches(tags: string[] | undefined, query: string): boolean {
   if (!tags || tags.length === 0) return false;
@@ -49,7 +53,11 @@ export function FunctionsPane() {
   const shown = (f: { name: string; demangled?: string }) => (demangle && f.demangled) || f.name;
 
   const taggedCount = useMemo(
-    () => functions.reduce((acc, x) => acc + (x.tags && x.tags.length ? 1 : 0), 0),
+    () => functions.reduce((acc, x) => acc + (x.tags?.some(isAnalysisTag) ? 1 : 0), 0),
+    [functions],
+  );
+  const liftedCount = useMemo(
+    () => functions.reduce((acc, x) => acc + (x.tags?.includes('lifted') ? 1 : 0), 0),
     [functions],
   );
 
@@ -146,6 +154,7 @@ export function FunctionsPane() {
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
         {rows.length} of {functions.length}
         {taggedCount ? ` · ${taggedCount} tagged` : ''}
+        {liftedCount ? ` · ${liftedCount} lifted` : ''}
         {summaries.size ? ` · ${summaries.size} signatures` : ''}
       </div>
     </div>

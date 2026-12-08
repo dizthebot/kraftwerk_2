@@ -544,6 +544,16 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   keys reached the page shortcuts). Version printed at server start and
   shown in the toolbar (`/api/state` `version`). Starfield is the default
   theme.
+- PE imports are read by hand (`BinaryImage::load`), every access bounds
+  checked: LLVM's `lookup_table_symbols()` aborts (cantFail) on a lookup
+  entry that is no RVA, as in memory dumps (llvm-readobj --coff-imports
+  crashes on them too). A bad lookup table falls back to the IAT; a table
+  stops at its first entry that is neither a name reference nor a clean
+  ordinal. Test `pe-damaged-imports.test`.
+- Functions pane: a "lifted" tag on functions with a stored lift
+  (`Session::liftedFunctions`, added to the `/api/functions` tags; the
+  client tags a function when its lift job ends ok). Not counted as
+  "tagged"; the footer counts it apart; a click filters on it.
 - CVE pane: Open per function, "where it matches" lists every evidence
   instruction as a link; with local files a click on a field opens a file
   dialog and the text is sent (`advisory_text`, `patch_text`).

@@ -382,6 +382,19 @@ std::optional<std::string> Session::cachedLift(const std::string &key) const {
   return out;
 }
 
+std::set<uint64_t> Session::liftedFunctions() const {
+  std::set<uint64_t> out;
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return out;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "SELECT DISTINCT addr FROM lifts", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    out.insert(uint64_t(sqlite3_column_int64(st, 0)));
+  sqlite3_finalize(st);
+  return out;
+}
+
 void Session::storeLift(const std::string &key, uint64_t addr,
                         const std::set<uint64_t> &deps,
                         const std::string &json) {

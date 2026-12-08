@@ -447,31 +447,84 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     }
   if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
     addPEFunctions(img, *coff);
-    // Import address table slots.
+    // Import address table slots. Read by hand, every access checked:
+    // LLVM's lookup_table_symbols() aborts (cantFail) on an entry that is
+    // no RVA, and memory dumps hold junk or resolved addresses there.
+    bool pe64 = coff->getBytesInAddress() == 8;
+    unsigned width = coff->getBytesInAddress();
+    auto entryAt = [&](uint32_t rva, uint64_t &v) {
+      ArrayRef<uint8_t> b;
+      if (!rva || errorToBool(coff->getRvaAndSizeAsBytes(rva, width, b)) ||
+          b.size() < width)
+        return false;
+      v = 0;
+      for (unsigned i = 0; i < width; ++i)
+        v |= uint64_t(b[i]) << (8 * i);
+      return true;
+    };
+    // A NUL-terminated string at `rva`, within the file's bytes (LLVM's
+    // getName/getHintName read past the end of a truncated table).
+    auto cStringAt = [&](uint32_t rva, StringRef &out) {
+      uintptr_t p = 0;
+      if (!rva || errorToBool(coff->getRvaPtr(rva, p)))
+        return false;
+      StringRef data = coff->getData();
+      const char *b = data.data(), *e = b + data.size(), *q = reinterpret_cast<const char *>(p);
+      if (q < b || q >= e)
+        return false;
+      const void *z = memchr(q, 0, std::min<size_t>(size_t(e - q), 512));
+      if (!z)
+        return false;
+      out = StringRef(q, static_cast<const char *>(z) - q);
+      return true;
+    };
+    auto printable = [](StringRef t) {
+      return !t.empty() && t.size() < 512 &&
+             llvm::all_of(t, [](char c) { return c > 0x20 && c < 0x7f; });
+    };
+    // An entry's name ("" unknown), or nullopt when it is no import entry.
+    auto entryName = [&](uint64_t v) -> std::optional<std::string> {
+      uint64_t ordFlag = pe64 ? (1ull << 63) : (1ull << 31);
+      if (v & ordFlag) // the ordinal in the low 16 bits, the rest zero
+        return (v & ~ordFlag) >> 16 ? std::nullopt
+                                    : std::optional<std::string>("#" + std::to_string(uint16_t(v)));
+      if (v >> 31)
+        return std::nullopt;
+      StringRef name;
+      if (!cStringAt(uint32_t(v) + 2, name) || !printable(name))
+        return std::nullopt;
+      return name.str();
+    };
     for (const ImportDirectoryEntryRef &dir : coff->import_directories()) {
       StringRef dll;
-      uint32_t iat = 0;
-      if (errorToBool(dir.getName(dll)) ||
-          errorToBool(dir.getImportAddressTableRVA(iat))) {
+      uint32_t iat = 0, ilt = 0;
+      const coff_import_directory_table_entry *ent = nullptr;
+      if (errorToBool(dir.getImportTableEntry(ent)) || !ent ||
+          !cStringAt(ent->NameRVA, dll) || !printable(dll) ||
+          errorToBool(dir.getImportAddressTableRVA(iat)) ||
+          errorToBool(dir.getImportLookupTableRVA(ilt))) {
         continue;
       }
-      uint64_t slot = coff->getImageBase() + iat;
+      uint64_t probe;
+      if (!entryAt(iat, probe))
+        continue; // the slots are not in the image
       // Names from the import lookup table: the IAT holds the same name
       // references only until the loader binds it (bound imports, memory
       // dumps, zero-filled IATs); without a lookup table, from the IAT.
-      auto symbols = dir.lookup_table_symbols();
-      if (symbols.begin() == symbols.end())
-        symbols = dir.imported_symbols();
-      for (const ImportedSymbolRef &sym : symbols) {
-        StringRef name;
-        std::string n;
-        if (!errorToBool(sym.getSymbolName(name)) && !name.empty()) {
-          n = (dll + "!" + name).str();
-        } else {
-          uint16_t ord = 0;
-          (void)errorToBool(sym.getOrdinal(ord));
-          n = (dll + "!#" + Twine(ord)).str();
-        }
+      bool haveIlt = entryAt(ilt, probe);
+      for (uint32_t k = 0; k < 0x10000; ++k) {
+        uint64_t lv = 0, av = 0;
+        bool l = haveIlt && entryAt(ilt + k * width, lv);
+        bool a = entryAt(iat + k * width, av);
+        if (!a || (haveIlt ? (!l || lv == 0) : av == 0))
+          break;
+        std::optional<std::string> entry = haveIlt ? entryName(lv) : entryName(av);
+        if (!entry && haveIlt)
+          entry = entryName(av);
+        if (!entry)
+          break; // not an import table (junk)
+        std::string n = (dll + "!" + *entry).str();
+        uint64_t slot = coff->getImageBase() + iat + uint64_t(k) * width;
         // i386 stdcall decorations (Sleep@4) are not part of the API name.
         if (img.archKind == Arch::X86_32) {
           StringRef nm = n;
@@ -486,7 +539,6 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
             fn == "NtProtectVirtualMemory" || fn == "ZwProtectVirtualMemory")
           img.mayProtect = true;
         img.imports[slot] = n;
-        slot += coff->getBytesInAddress();
       }
     }
   }
