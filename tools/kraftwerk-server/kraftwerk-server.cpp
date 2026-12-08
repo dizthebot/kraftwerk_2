@@ -3049,10 +3049,13 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, currentSessionJson());
   });
 
-  svr.Post("/api/upload", [](const httplib::Request &req, httplib::Response &res) {
-    if (!req.has_file("file"))
+  // A file from the browser's file picker (multipart field "file"),
+  // streamed into the upload cache (large dumps do not fit in memory
+  // twice), then opened.
+  svr.Post("/api/upload", [](const httplib::Request &req, httplib::Response &res,
+                             const httplib::ContentReader &reader) {
+    if (!req.is_multipart_form_data())
       return sendError(res, "expected a multipart field 'file'");
-    const auto &f = req.get_file_value("file");
     llvm::SmallString<256> dir;
     if (const char *xdg = getenv("XDG_CACHE_HOME"))
       dir = xdg;
@@ -3062,17 +3065,58 @@ void addRoutes(httplib::Server &svr) {
       dir = "/tmp";
     llvm::sys::path::append(dir, "kraftwerk", "uploads");
     llvm::sys::fs::create_directories(dir);
-    std::string name = llvm::sys::path::filename(f.filename).str();
-    if (name.empty())
-      name = "upload.bin";
-    llvm::SmallString<256> path = dir;
-    llvm::sys::path::append(path, name);
-    {
-      std::error_code ec;
-      llvm::raw_fd_ostream os(path, ec);
-      if (ec)
-        return sendError(res, "cannot write " + path.str().str(), 500);
-      os << f.content;
+    std::string name, error;
+    llvm::SmallString<256> tmp, path;
+    std::unique_ptr<llvm::raw_fd_ostream> os;
+    bool inFile = false, seen = false;
+    bool ok = reader(
+        [&](const httplib::MultipartFormData &part) {
+          if (os) { // the file part ended
+            os->close();
+            os.reset();
+          }
+          inFile = part.name == "file" && !seen;
+          if (!inFile)
+            return true;
+          seen = true;
+          name = llvm::sys::path::filename(part.filename).str();
+          if (name.empty() || name == "." || name == "..")
+            name = "upload.bin";
+          path = dir;
+          llvm::sys::path::append(path, name);
+          tmp = path;
+          tmp += ".part";
+          std::error_code ec;
+          os = std::make_unique<llvm::raw_fd_ostream>(tmp, ec);
+          if (ec) {
+            error = "cannot write " + tmp.str().str() + ": " + ec.message();
+            os.reset();
+            return false;
+          }
+          return true;
+        },
+        [&](const char *data, size_t len) {
+          if (inFile && os)
+            os->write(data, len);
+          return !os || !os->has_error();
+        });
+    if (os) {
+      os->close();
+      if (os->has_error() && error.empty())
+        error = "cannot write " + tmp.str().str() + ": " + os->error().message();
+      os.reset();
+    }
+    if (!ok || !error.empty() || !seen) {
+      if (!tmp.empty())
+        llvm::sys::fs::remove(tmp);
+      return sendError(res, !error.empty() ? error
+                            : !seen        ? "expected a multipart field 'file'"
+                                           : "the upload was cut off",
+                       !error.empty() ? 500 : 400);
+    }
+    if (std::error_code ec = llvm::sys::fs::rename(tmp, path)) {
+      llvm::sys::fs::remove(tmp);
+      return sendError(res, "cannot write " + path.str().str() + ": " + ec.message(), 500);
     }
     std::string err;
     if (!openSession(path.str().str(), err))
@@ -5340,7 +5384,10 @@ int main(int argc, char **argv) {
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
                reinterpret_cast<const char *>(&yes), sizeof(yes));
   });
-  svr.set_payload_max_length(512ull << 20);
+  // Uploads stream to disk and may be large (dumps of big games); every
+  // other request body is held in memory and stays under kMaxBody (checked
+  // before the body is read, in the pre-routing handler).
+  svr.set_payload_max_length(64ull << 30);
   svr.set_read_timeout(60);
   svr.set_write_timeout(900);
   // Requests only from this server's own pages and from non-browser
@@ -5371,6 +5418,13 @@ int main(int argc, char **argv) {
     }
     bool safe = req.method == "GET" || req.method == "HEAD" ||
                 req.method == "OPTIONS";
+    constexpr uint64_t kMaxBody = 512ull << 20;
+    if (req.path != "/api/upload" && req.has_header("Content-Length") &&
+        req.get_header_value_u64("Content-Length") > kMaxBody) {
+      res.status = 413;
+      res.set_content("{\"error\":\"request body over 512 MiB\"}", "application/json");
+      return httplib::Server::HandlerResponse::Handled;
+    }
     if (!safe && req.has_header("Origin")) {
       std::string origin = req.get_header_value("Origin");
       bool originOk = false;

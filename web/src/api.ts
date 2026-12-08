@@ -221,8 +221,12 @@ export const api = {
     const fd = new FormData();
     fd.append('file', file);
     const r = await fetch('/api/upload', { method: 'POST', body: fd });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.error ?? r.statusText);
+    // Errors may come without a JSON body (413 from the HTTP layer).
+    const data = await r.json().catch(() => null);
+    if (!r.ok)
+      throw new Error(data?.error ?? (r.status === 413 ? `${file.name} is too large to upload (HTTP 413); open it by path instead`
+                                                       : `upload failed: HTTP ${r.status} ${r.statusText}`));
+    if (!data) throw new Error('upload failed: no answer from the server');
     return data as SessionInfo;
   },
   /** CVE matching: {id} fetched (OSV and the fix commit), or local files. */

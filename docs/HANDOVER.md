@@ -574,6 +574,12 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   list. Not driven in a browser: this machine's Firefox 161 has no remote
   agent (neither --marionette nor --remote-debugging-port is recognized),
   so the scratch Marionette/BiDi drivers do not work; `--screenshot` does.
+- Uploads (`/api/upload`, the Open dialog's file picker) stream to the
+  upload cache (`.part`, renamed when complete) instead of holding the file
+  in memory; the HTTP limit is 64 GiB for them, every other request body
+  stays under 512 MiB (pre-routing handler, before the body is read). A
+  563 MB game dump failed before with a bare 413 that the client showed as
+  a JSON parse error; the client now reads non-JSON errors.
 - Functions pane: a "lifted" tag on functions with a stored lift
   (`Session::liftedFunctions`, added to the `/api/functions` tags; the
   client tags a function when its lift job ends ok). Not counted as
