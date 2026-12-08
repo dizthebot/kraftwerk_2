@@ -47,6 +47,8 @@ add_mlir_library(KraftwerkService
   JsTools.cpp
   WasmSession.cpp
   WasmTools.cpp
+  ModelSession.cpp
+  ModelTools.cpp
   Disassembler.cpp
   ${KRAFTWERK_FUNCTION_EMULATOR}
   LiftPipeline.cpp
@@ -67,6 +69,7 @@ add_mlir_library(KraftwerkService
   TypeLibrary.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   Session.cpp
+  LoopEvaluation.cpp
   CVE.cpp
   DebugTypes.cpp
   SourceLayout.cpp
@@ -88,6 +91,7 @@ add_mlir_library(KraftwerkService
   KraftwerkWasm
   KraftwerkTargetWasm
   KraftwerkWasmToLLVM
+  KraftwerkML
   KraftwerkEmu
   KraftwerkMachToLLVM
   KraftwerkSupport

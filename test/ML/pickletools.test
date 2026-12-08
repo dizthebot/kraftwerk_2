@@ -1,0 +1,30 @@
+# The decoder reads every generated pickle exactly as Python's pickletools
+# does: same offsets, opcodes and argument values.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-models.py %t
+# RUN: kraftwerk-model %t/plain-p0.pkl --emit=ops > %t/p0.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/plain-p0.pkl | diff %t/p0.k -
+# RUN: kraftwerk-model %t/plain-p1.pkl --emit=ops > %t/p1.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/plain-p1.pkl | diff %t/p1.k -
+# RUN: kraftwerk-model %t/plain-p2.pkl --emit=ops > %t/p2.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/plain-p2.pkl | diff %t/p2.k -
+# RUN: kraftwerk-model %t/plain-p3.pkl --emit=ops > %t/p3.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/plain-p3.pkl | diff %t/p3.k -
+# RUN: kraftwerk-model %t/plain-p4.pkl --emit=ops > %t/p4.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/plain-p4.pkl | diff %t/p4.k -
+# RUN: kraftwerk-model %t/plain-p5.pkl --emit=ops > %t/p5.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/plain-p5.pkl | diff %t/p5.k -
+# RUN: kraftwerk-model %t/recursive.pkl --emit=ops > %t/rec.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/recursive.pkl | diff %t/rec.k -
+# RUN: kraftwerk-model %t/reduce-os-system-p0.pkl --emit=ops > %t/r0.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/reduce-os-system-p0.pkl | diff %t/r0.k -
+# RUN: kraftwerk-model %t/stack-global-computed.pkl --emit=ops > %t/sg.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/stack-global-computed.pkl | diff %t/sg.k -
+# RUN: kraftwerk-model %t/mixed-protocol.pkl --emit=ops > %t/mp.k
+# RUN: %python %S/../Inputs/ml/pickletools-ops.py %t/mixed-protocol.pkl | diff %t/mp.k -
+# RUN: kraftwerk-model %t/model.joblib --emit=ops | FileCheck %s --check-prefix=JOBLIB
+
+# The raw array bytes joblib writes between opcodes are skipped, not decoded.
+# JOBLIB: 212 BUILD
+# JOBLIB-NEXT: 320 FRAME 78
+# JOBLIB: 406 BUILD
+# JOBLIB-NEXT: 424 SETITEMS

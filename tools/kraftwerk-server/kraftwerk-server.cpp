@@ -16,6 +16,8 @@
 #include "kraftwerk/Service/DexTools.h"
 #include "kraftwerk/Service/JsSession.h"
 #include "kraftwerk/Service/JsTools.h"
+#include "kraftwerk/Service/ModelSession.h"
+#include "kraftwerk/Service/ModelTools.h"
 #include "kraftwerk/Service/WasmSession.h"
 #include "kraftwerk/Service/WasmTools.h"
 #include "kraftwerk/Service/VarNames.h"
@@ -388,6 +390,7 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
   lr.mba = body->getBoolean("mba").value_or(false);
   lr.devirtualize = body->getBoolean("devirtualize").value_or(false);
   lr.snapshot = body->getBoolean("snapshot");
+  lr.evalLoops = body->getBoolean("evalLoops").value_or(true);
   lr.vectorize = body->getBoolean("vectorize").value_or(true);
   lr.returnRax = body->getString("returns").value_or("state") == "rax";
   lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
@@ -416,7 +419,8 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
                         .str() + (lr.devirtualize ? ":devirt" : "") +
                         (lr.snapshot.has_value()
                              ? (*lr.snapshot ? ":snap" : ":nosnap")
-                             : "");
+                             : "") +
+                        (lr.evalLoops ? "" : ":noloops");
   out.lr = lr;
   out.key = key;
   out.deps = deps;
@@ -464,6 +468,7 @@ struct State {
   std::shared_ptr<DexSession> dex; // a DEX/APK instead of a native binary
   std::shared_ptr<JsSession> js;   // a JavaScript file
   std::shared_ptr<WasmSession> wasm; // a WebAssembly module
+  std::shared_ptr<ModelSession> model; // an ML model file
   std::map<std::string, std::shared_ptr<Job>> jobs;
   std::deque<std::string> jobOrder;
   unsigned nextJob = 1;
@@ -491,6 +496,10 @@ struct State {
   std::shared_ptr<WasmSession> currentWasm() {
     std::lock_guard<std::mutex> g(mu);
     return wasm;
+  }
+  std::shared_ptr<ModelSession> currentModel() {
+    std::lock_guard<std::mutex> g(mu);
+    return model;
   }
 };
 
@@ -726,7 +735,21 @@ json::Value wasmSessionJson(WasmSession &w) {
                       {"exports", int64_t(w.module().exports.size())}};
 }
 
+json::Value modelSessionJson(ModelSession &m) {
+  const ml::ModelFile &f = m.file();
+  return json::Object{{"kind", "model"},
+                      {"path", u8(m.path())},
+                      {"name", u8(m.name())},
+                      {"format", u8(f.format)},
+                      {"verdict", ml::verdictName(f.verdict)},
+                      {"pickles", int64_t(f.pickles.size())},
+                      {"templates", int64_t(f.templates.size())},
+                      {"tensors", int64_t(f.gguf ? f.gguf->tensors.size() : 0)}};
+}
+
 json::Value currentSessionJson() {
+  if (auto m = state.currentModel())
+    return modelSessionJson(*m);
   if (auto w = state.currentWasm())
     return wasmSessionJson(*w);
   if (auto j = state.currentJs())
@@ -739,6 +762,25 @@ json::Value currentSessionJson() {
 }
 
 bool openSession(const std::string &path, std::string &err) {
+  if (ModelSession::looksLikeModel(path)) {
+    auto m = ModelSession::open(path);
+    if (!m) {
+      err = llvm::toString(m.takeError());
+      return false;
+    }
+    std::shared_ptr<ModelSession> mp = std::move(*m);
+    addRecentPath(path, "Model");
+    std::lock_guard<std::mutex> g(state.mu);
+    state.model = mp;
+    state.wasm = nullptr;
+    state.js = nullptr;
+    state.dex = nullptr;
+    state.session = nullptr;
+    state.results = {};
+    if (state.liftAll) // lifts of the file that was open
+      state.liftAll->cancel = true;
+    return true;
+  }
   if (WasmSession::looksLikeWasm(path)) {
     auto w = WasmSession::open(path);
     if (!w) {
@@ -749,6 +791,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, "WebAssembly");
     std::lock_guard<std::mutex> g(state.mu);
     state.wasm = wp;
+    state.model = nullptr;
     state.js = nullptr;
     state.dex = nullptr;
     state.session = nullptr;
@@ -767,6 +810,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, "JavaScript");
     std::lock_guard<std::mutex> g(state.mu);
     state.js = jp;
+    state.model = nullptr;
     state.wasm = nullptr;
     state.dex = nullptr;
     state.session = nullptr;
@@ -785,6 +829,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, dp->format());
     std::lock_guard<std::mutex> g(state.mu);
     state.dex = dp;
+    state.model = nullptr;
     state.wasm = nullptr;
     state.js = nullptr;
     state.session = nullptr;
@@ -806,6 +851,7 @@ bool openSession(const std::string &path, std::string &err) {
   {
     std::lock_guard<std::mutex> g(state.mu);
     state.session = sp;
+    state.model = nullptr;
     state.wasm = nullptr;
     state.dex = nullptr;
     state.js = nullptr;
@@ -816,6 +862,7 @@ bool openSession(const std::string &path, std::string &err) {
   // Build the indexes in the background so the first requests are fast.
   std::thread([sp] {
     sp->functions();
+    sp->stringAt(0); // the string index the listing reads (a dump: seconds)
   }).detach();
   return true;
 }
@@ -1589,8 +1636,73 @@ void runWasmAgent(json::Object body, std::shared_ptr<WasmSession> wasm, EventStr
   ev.send("done", json::Object{});
 }
 
+void runModelAgent(json::Object body, std::shared_ptr<ModelSession> model, EventStream &ev) {
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  state.agentCancel = false;
+  json::Array messages;
+  messages.push_back(json::Object{{"role", "system"}, {"content", modelAgentSystemPrompt(*model)}});
+  if (const json::Object *ctx = body.getObject("context")) {
+    if (auto f = ctx->getString("view"); f && !f->empty())
+      messages.push_back(json::Object{{"role", "system"}, {"content", json::fixUTF8("The user is looking at: " + f->str())}});
+  }
+  if (const json::Array *hist = body.getArray("messages"))
+    for (const json::Value &m : *hist)
+      messages.push_back(m);
+  ModelToolContext tctx{*model, state.results,
+                       [&](const std::string &type, json::Value data) { ev.send(type, std::move(data)); }};
+  for (unsigned step = 0; step < cfg.maxSteps; ++step) {
+    std::string error;
+    auto msg = streamCompletion(cfg, messages, ev, error, modelToolSchemas());
+    if (!msg) {
+      ev.send("error", json::Object{{"message", error}});
+      break;
+    }
+    json::Object forHistory = *msg;
+    forHistory.erase("reasoning_content");
+    ev.send("message", json::Object(forHistory));
+    messages.push_back(json::Object(forHistory));
+    const json::Array *tcs = msg->getArray("tool_calls");
+    if (!tcs || tcs->empty())
+      break;
+    for (const json::Value &tv : *tcs) {
+      const json::Object *tc = tv.getAsObject();
+      const json::Object *fn = tc ? tc->getObject("function") : nullptr;
+      if (!fn) continue;
+      std::string id = tc->getString("id").value_or("").str();
+      std::string name = fn->getString("name").value_or("").str();
+      std::string args = fn->getString("arguments").value_or("{}").str();
+      ev.send("tool_call", json::Object{{"id", id}, {"name", name}, {"arguments", args}});
+      auto t0 = std::chrono::steady_clock::now();
+      std::string out = runModelTool(tctx, name, args);
+      double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::string forModel = out;
+      if (out.size() > cfg.maxToolChars) {
+        unsigned rid = state.results.next++;
+        state.results.results[rid] = out;
+        forModel = json::fixUTF8(out.substr(0, cfg.maxToolChars)) +
+                   formatv("\n[cut: {0} of {1} characters shown; result#{2}]", cfg.maxToolChars, out.size(), rid).str();
+      }
+      ev.send("tool_result", json::Object{{"id", id}, {"name", name},
+                                          {"content", json::fixUTF8(out.substr(0, 200000))},
+                                          {"chars", int64_t(out.size())}, {"seconds", secs}});
+      json::Object toolMsg{{"role", "tool"}, {"tool_call_id", id}, {"name", name}, {"content", forModel}};
+      ev.send("message", json::Object(toolMsg));
+      messages.push_back(std::move(toolMsg));
+      if (!ev.alive() || state.agentCancel.load()) break;
+    }
+    if (!ev.alive() || state.agentCancel.load()) break;
+  }
+  ev.send("done", json::Object{});
+}
+
 void runAgent(json::Object body, httplib::DataSink &sink) {
   EventStream ev(sink);
+  if (auto m = state.currentModel())
+    return runModelAgent(std::move(body), m, ev);
   if (auto w = state.currentWasm())
     return runWasmAgent(std::move(body), w, ev);
   if (auto js = state.currentJs())
@@ -3017,8 +3129,6 @@ void addRoutes(httplib::Server &svr) {
                                {"name", f->name}});
   });
 
-  // Define/undefine data items (keys d / a / u): {addr, size} with size 1, 2, 4, 8 (0
-  // undefines), or {addr, type: "string"}.
   // A pseudo C view ({text, addrs}) without the library's #includes: the
   // definitions, constants and declarations it uses instead (Studio's
   // "self-contained" switch of the C tab).
@@ -3039,6 +3149,9 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, viewJson(v));
   });
 
+  // Define/undefine data items (keys d / a / u / c): {addr, size} with
+  // size 1, 2, 4, 8 (0 undefines), {addr, type: "string"}, {addr, type:
+  // "bytes", length} (u on an instruction) or {addr, type: "code"} (c).
   svr.Post("/api/data-type", [](const httplib::Request &req, httplib::Response &res) {
     NEED_SESSION(s);
     auto body = parseBody(req, res);
@@ -3046,7 +3159,16 @@ void addRoutes(httplib::Server &svr) {
       return;
     auto addr = parseAddr(body->getString("addr").value_or(""));
     int64_t size = body->getInteger("size").value_or(-1);
-    if (body->getString("type").value_or("") == "string")
+    llvm::StringRef type = body->getString("type").value_or("");
+    if (addr && type == "code") {
+      s->makeCode(*addr);
+      return sendJson(res, json::Object{{"ok", true}});
+    }
+    if (addr && type == "bytes") {
+      s->undefineCode(*addr, unsigned(std::clamp<int64_t>(body->getInteger("length").value_or(1), 1, 16)));
+      return sendJson(res, json::Object{{"ok", true}});
+    }
+    if (type == "string")
       size = Session::kStringType;
     if (!addr || (size != 0 && size != 1 && size != 2 && size != 4 &&
                   size != 8 && size != Session::kStringType))
@@ -4136,6 +4258,50 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, json::Object{{"ok", true}});
   });
 
+  // --- ML model files ---
+  svr.Get("/api/model/overview", [](const httplib::Request &, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    sendJson(res, m->overview());
+  });
+  svr.Get("/api/model/pickle", [](const httplib::Request &req, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    int idx = m->findPickle(req.get_param_value("unit").empty()
+                                ? std::string()
+                                : std::to_string(std::atoi(req.get_param_value("unit").c_str()) + 1));
+    json::Value v = idx < 0 ? json::Value(nullptr) : m->pickle(size_t(idx));
+    if (v.kind() == json::Value::Null) return sendError(res, "no such pickle", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get(R"(/api/model/gguf/(metadata|tensors|structure|tokenizer))",
+          [](const httplib::Request &req, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    std::string view = req.matches[1];
+    json::Value v = view == "metadata" ? m->ggufMetadata(64, 4096)
+                    : view == "tensors" ? m->ggufTensors()
+                                        : m->ggufText(view);
+    if (v.kind() == json::Value::Null) return sendError(res, "not a GGUF file", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get("/api/model/template", [](const httplib::Request &req, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    json::Value v = m->chatTemplate(req.get_param_value("name"));
+    if (v.kind() == json::Value::Null) return sendError(res, "no such chat template", 404);
+    sendJson(res, std::move(v));
+  });
+  svr.Get("/api/model/hex", [](const httplib::Request &req, httplib::Response &res) {
+    auto m = state.currentModel();
+    if (!m) return sendError(res, "no model file is open", 409);
+    uint64_t off = 0, len = 4096;
+    llvm::StringRef(req.get_param_value("offset")).getAsInteger(0, off);
+    if (req.has_param("len"))
+      llvm::StringRef(req.get_param_value("len")).getAsInteger(0, len);
+    sendJson(res, m->hex(off, len));
+  });
+
   // --- WebAssembly sessions ---
   svr.Get("/api/wasm/functions", [](const httplib::Request &, httplib::Response &res) {
     auto w = state.currentWasm();
@@ -4214,6 +4380,10 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
+    if (auto m = state.currentModel()) {
+      std::string v = m->extra(req.get_param_value("key"));
+      return res.set_content(v.empty() ? "null" : v, "application/json");
+    }
     if (auto w = state.currentWasm()) {
       std::string v = w->extra(req.get_param_value("key"));
       return res.set_content(v.empty() ? "null" : v, "application/json");
@@ -4236,6 +4406,10 @@ void addRoutes(httplib::Server &svr) {
     if (!v) {
       llvm::consumeError(v.takeError());
       return sendError(res, "invalid JSON");
+    }
+    if (auto m = state.currentModel()) {
+      m->setExtra(req.get_param_value("key"), req.body);
+      return sendJson(res, json::Object{{"ok", true}});
     }
     if (auto w = state.currentWasm()) {
       w->setExtra(req.get_param_value("key"), req.body);
@@ -4927,7 +5101,8 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
-    sendJson(res, state.currentWasm() ? wasmToolSchemas()
+    sendJson(res, state.currentModel() ? modelToolSchemas()
+                  : state.currentWasm() ? wasmToolSchemas()
                   : state.currentJs() ? jsToolSchemas()
                   : state.currentDex() ? dexToolSchemas()
                   : toolSchemas());
@@ -4949,6 +5124,10 @@ void addRoutes(httplib::Server &svr) {
       llvm::raw_string_ostream os(args);
       args.clear();
       os << *a;
+    }
+    if (auto m = state.currentModel()) {
+      ModelToolContext mctx{*m, state.results, nullptr};
+      return sendJson(res, json::Object{{"output", runModelTool(mctx, name, args)}});
     }
     if (auto w = state.currentWasm()) {
       WasmToolContext wctx{*w, state.results, nullptr};
@@ -5289,6 +5468,17 @@ int main(int argc, char **argv) {
       if (!job->error.empty())
         llvm::errs() << job->error << "\n";
       return job->error.empty() ? 0 : 1;
+    }
+    if (!oneTool.empty() && ModelSession::looksLikeModel(inputFile)) {
+      auto m = ModelSession::open(inputFile);
+      if (!m) {
+        llvm::errs() << inputFile << ": " << llvm::toString(m.takeError()) << "\n";
+        return 1;
+      }
+      ModelToolContext mctx{**m, state.results, nullptr};
+      std::string out = runModelTool(mctx, oneTool, oneToolArgs);
+      llvm::outs() << out;
+      return llvm::StringRef(out).starts_with("error:") ? 1 : 0;
     }
     if (!oneTool.empty() && WasmSession::looksLikeWasm(inputFile)) {
       auto w = WasmSession::open(inputFile);

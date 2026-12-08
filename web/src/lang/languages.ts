@@ -252,6 +252,91 @@ export const cLanguage = StreamLanguage.define(cParser);
 export const asmLanguage = StreamLanguage.define(asmParser);
 export const watLanguage = StreamLanguage.define(watParser);
 
+// Pseudo-Python of a statically evaluated pickle (kraftwerk/ML).
+const pyKeywords = new Set([
+  'import', 'from', 'as', 'def', 'return', 'if', 'else', 'elif', 'for', 'in', 'not', 'and', 'or',
+  'is', 'None', 'True', 'False', 'lambda', 'class', 'pass', 'del', 'global',
+]);
+const pythonParser: StreamParser<unknown> = {
+  name: 'python',
+  token(stream) {
+    if (stream.eatSpace()) return null;
+    if (stream.match('#')) { stream.skipToEnd(); return 'comment'; }
+    if (stream.match(/^[rbuf]*'(?:[^'\\]|\\.)*'|^[rbuf]*"(?:[^"\\]|\\.)*"/i)) return 'string';
+    if (stream.match(/^-?0x[0-9a-fA-F]+\b|^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?j?\b/)) return 'number';
+    if (stream.match(/^[=,:;()[\]{}<>*&|^!~+\-/%@.]/)) return 'punctuation';
+    const m = stream.match(/^[A-Za-z_]\w*/) as RegExpMatchArray | null;
+    if (m) {
+      if (pyKeywords.has(m[0])) return 'keyword';
+      if (stream.match(/^\s*\(/, false)) return 'callee';
+      return 'variableName';
+    }
+    stream.next();
+    return null;
+  },
+  languageData: { commentTokens: { line: '#' } },
+  tokenTable: { callee: t.function(t.variableName) },
+};
+
+// Pickle disassembly: offset, stack depth, '!' marker, opcode, argument.
+const pickleParser: StreamParser<unknown> = {
+  name: 'pickle',
+  token(stream) {
+    if (stream.sol() && stream.match(/^[0-9a-f]{8}/)) return 'meta';
+    if (stream.eatSpace()) return null;
+    if (stream.match('#')) { stream.skipToEnd(); return 'comment'; }
+    if (stream.match('!')) return 'keyword';
+    if (stream.match(/^[A-Z][A-Z0-9_]+\b/)) return 'typeName';
+    if (stream.match(/^[rbu]*'(?:[^'\\]|\\.)*'|^[rbu]*"(?:[^"\\]|\\.)*"/)) return 'string';
+    if (stream.match(/^-?0x[0-9a-fA-F]+\b|^-?\d+(?:\.\d+)?\b/)) return 'number';
+    if (stream.match(/^[A-Za-z_][\w.]*/)) return 'variableName';
+    stream.next();
+    return null;
+  },
+};
+
+// Jinja chat templates: text outside tags plain, tags highlighted.
+interface JinjaState { tag: '' | '{{' | '{%' | '{#' }
+const jinjaKeywords = new Set([
+  'if', 'elif', 'else', 'endif', 'for', 'endfor', 'in', 'not', 'and', 'or', 'is', 'set', 'endset',
+  'macro', 'endmacro', 'call', 'endcall', 'filter', 'endfilter', 'raw', 'endraw', 'include', 'import',
+  'from', 'extends', 'block', 'endblock', 'with', 'endwith', 'recursive', 'true', 'false', 'none',
+  'True', 'False', 'None', 'break', 'continue', 'do', 'generation', 'endgeneration',
+]);
+const jinjaParser: StreamParser<JinjaState> = {
+  name: 'jinja',
+  startState: () => ({ tag: '' }),
+  token(stream, st) {
+    if (st.tag === '') {
+      if (stream.match(/^\{[{%#][-+]?/)) { st.tag = stream.current().slice(0, 2) as JinjaState['tag']; return 'meta'; }
+      if (!stream.skipTo('{')) stream.skipToEnd(); else if (stream.pos === stream.start) stream.next();
+      return null;
+    }
+    if (st.tag === '{#') {
+      if (stream.skipTo('#}')) { stream.match('#}'); st.tag = ''; } else stream.skipToEnd();
+      return 'comment';
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match(/^[-+]?[}%]\}/)) { st.tag = ''; return 'meta'; }
+    if (stream.match(/^'(?:[^'\\]|\\.)*'|^"(?:[^"\\]|\\.)*"/)) return 'string';
+    if (stream.match(/^\d+(?:\.\d+)?/)) return 'number';
+    if (stream.match(/^\|\s*[A-Za-z_]\w*/)) return 'callee';
+    const m = stream.match(/^[A-Za-z_]\w*/) as RegExpMatchArray | null;
+    if (m) {
+      if (jinjaKeywords.has(m[0])) return 'keyword';
+      if (/^__\w+__$/.test(m[0])) return 'labelName';
+      return 'variableName';
+    }
+    stream.next();
+    return 'punctuation';
+  },
+  tokenTable: { callee: t.function(t.variableName) },
+};
+
+export const pythonLanguage = StreamLanguage.define(pythonParser);
+export const pickleLanguage = StreamLanguage.define(pickleParser);
+export const jinjaLanguage = StreamLanguage.define(jinjaParser);
+
 export const highlightStyle = HighlightStyle.define([
   { tag: t.comment, color: 'var(--comment)', fontStyle: 'italic' },
   { tag: t.string, color: 'var(--str)' },

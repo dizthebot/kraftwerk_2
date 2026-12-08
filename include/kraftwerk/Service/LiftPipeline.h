@@ -39,6 +39,10 @@ struct LiftRequest {
   std::optional<bool> snapshot;
   unsigned resolveIterations = 256;
   bool mba = false;
+  /// Run loops whose state is known at lift time and keep only their
+  /// result (anti-tamper checksums, decryption over constant data; see
+  /// LoopEvaluation.h). Off: such checks stay visible as loops.
+  bool evalLoops = true;
   bool vectorize = true;
   /// C signature: the LLVM views get `i64|void NAME(args...)`, a wrapper
   /// taking the convention's argument registers (plus any other input the

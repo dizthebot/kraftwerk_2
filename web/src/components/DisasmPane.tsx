@@ -294,10 +294,30 @@ export function DisasmPane() {
         .catch(() => {});
       e.preventDefault();
     }
-    else if (e.key === 'p' && insns[i].kind !== 'data' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      // Define a function here; the server walks its code for the end.
+    else if (e.key === 'u' && insns[i].kind !== 'data' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // u on an instruction: its bytes become db (junk after a jump);
+      // c makes code again.
+      api.undefineCode(insns[i].addr, insns[i].len)
+        .then(() => api.disasm(big(insns[0].addr), insns.length))
+        .then(setInsns)
+        .catch(() => {});
+      e.preventDefault();
+    }
+    else if (e.key === 'c' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // c: code from here (also in a data section); the instructions
+      // along its flow replace the bytes the user defined.
+      api.makeCode(insns[i].addr)
+        .then(() => api.disasm(big(insns[0].addr), insns.length))
+        .then(setInsns)
+        .catch(() => {});
+      e.preventDefault();
+    }
+    else if (e.key === 'p' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Define a function here (on bytes: code first); the server walks
+      // its code for the end.
       const at = insns[i].addr;
-      api.createFunction(at)
+      (insns[i].kind === 'data' ? api.makeCode(at) : Promise.resolve({ ok: true }))
+        .then(() => api.createFunction(at))
         .then(async () => {
           await refreshFunctions();
           await api.disasm(big(insns[0].addr), insns.length).then(setInsns);

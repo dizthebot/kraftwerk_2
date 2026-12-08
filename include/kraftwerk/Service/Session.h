@@ -132,11 +132,19 @@ public:
   std::map<std::string, std::string> varNames(uint64_t func) const;
   void setVarName(uint64_t func, const std::string &var, const std::string &name);
   /// A data item the user defined (d / a / u): 1, 2, 4 or 8 bytes
-  /// shown as db/dw/dd/dq at `addr` in non-executable sections, a string
-  /// (kStringType: C string, or UTF-16 when the bytes look like it); 0
-  /// removes it.
-  static constexpr unsigned kStringType = 0x101, kWideStringType = 0x102;
+  /// shown as db/dw/dd/dq at `addr`, a string (kStringType: C string, or
+  /// UTF-16 when the bytes look like it); 0 removes it. kCodeType (c): an
+  /// instruction starts here, also in a data section, and the code goes on
+  /// to the end of its flow. Every user item is a boundary of the listing's
+  /// linear sweep (an instruction across one is shown as bytes).
+  static constexpr unsigned kStringType = 0x101, kWideStringType = 0x102, kCodeType = 0x103;
   void setDataType(uint64_t addr, unsigned type);
+  /// u on an instruction: its `length` bytes become db items (junk after a
+  /// jump the linear sweep decoded).
+  void undefineCode(uint64_t addr, unsigned length);
+  /// c: code from `addr`: a code mark there; the user's byte items the
+  /// instructions along its fallthrough cover go (up to a jump or return).
+  void makeCode(uint64_t addr);
   /// A function the user defines at `addr` (p): kept in the project
   /// database; its extent comes from walking its code (the end analysis).
   /// Nullopt if `addr` is not code.
@@ -366,6 +374,8 @@ private:
   mutable std::mutex mu;
   std::map<uint64_t, std::string> userNames, userComments;
   std::map<uint64_t, std::map<std::string, std::string>> userVarNames;
+  void setDataTypes(const std::vector<std::pair<uint64_t, unsigned>> &items);
+  void buildStrings(); // with indexMu held
   std::map<uint64_t, unsigned> userDataTypes;
   std::set<uint64_t> userFunctions;
   std::map<std::string, std::string> extras;

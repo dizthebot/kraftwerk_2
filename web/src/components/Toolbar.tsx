@@ -60,6 +60,7 @@ export function Toolbar() {
   if (o.resolve) activeDeobf.push('resolve');
   if (o.mba) activeDeobf.push('MBA');
   if (o.snapshot) activeDeobf.push('snapshot');
+  if (o.evalLoops !== false) activeDeobf.push('loops');
   if (o.devirtualize) activeDeobf.push('devirt');
   if (o.optimize) activeDeobf.push('simplify');
 
@@ -132,6 +133,10 @@ export function Toolbar() {
             <label className="menu-item" title="Treat the binary as a memory snapshot: fold loads from writable data sections (.data) using their initial image bytes when the function does not overwrite them (useful for obfuscated keys, jump bases, and decoy tables)">
               <input type="checkbox" checked={!!o.snapshot} onChange={(e) => setLiftOptions({ snapshot: e.target.checked })} />
               <span>Memory snapshot</span>
+            </label>
+            <label className="menu-item" title="Run loops whose state is known at lift time (anti-tamper checksums over the code, decryption over constant data) and keep only their result. Turn off to see such checks as loops.">
+              <input type="checkbox" checked={o.evalLoops !== false} onChange={(e) => setLiftOptions({ evalLoops: e.target.checked })} />
+              <span>Evaluate constant loops</span>
             </label>
             <label className="menu-item" title="Devirtualize: evaluate the function through an interpreter it calls with constant bytecode; recovered virtual instructions show as vm.insn in the mach view">
               <input type="checkbox" checked={!!o.devirtualize} onChange={(e) => setLiftOptions({ devirtualize: e.target.checked })} />

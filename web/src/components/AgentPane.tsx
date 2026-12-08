@@ -10,6 +10,7 @@ import {
 import { dexContext, openMethod, refreshDexAnnotations, symLabel } from './DexPanes';
 import { gotoLine, jsContext, refreshJsView } from './JsPanes';
 import { refreshWasmFunctions, wasmContext } from './WasmPanes';
+import { modelContext } from './ModelPanes';
 
 // Addresses (native binaries) and DEX method symbols Lpkg/Cls;->name(args)Ret.
 const ADDR = /\b(0x[0-9a-fA-F]{3,16})\b|(L[\w/$]+;->[\w$<>-]+\([\w/$;\[]*\)[\w/$;\[]+)/g;
@@ -111,7 +112,7 @@ export async function askAgent(question: string, selection = '') {
   if (s.agentBusy || !question.trim()) return;
   const userMsg: ChatMessage = { role: 'user', content: question };
   setState({ chat: [...s.chat, userMsg], agentItems: [...s.agentItems, { kind: 'user', text: question }], agentBusy: true });
-  const context = s.session?.kind === 'wasm' ? { ...wasmContext(), selection } : s.session?.kind === 'js' ? { ...jsContext(), selection } : s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
+  const context = s.session?.kind === 'model' ? { ...modelContext(), selection } : s.session?.kind === 'wasm' ? { ...wasmContext(), selection } : s.session?.kind === 'js' ? { ...jsContext(), selection } : s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
     function: s.func?.addr,
     cursor: s.cursor !== null ? hex(s.cursor) : undefined,
     abi: s.liftOptions.abi,
@@ -215,6 +216,7 @@ export function AgentPane() {
   const isDex = session?.kind === 'dex';
   const isJs = session?.kind === 'js';
   const isWasm = session?.kind === 'wasm';
+  const isModel = session?.kind === 'model';
   useEffect(() => { if (session) pollNaming(); }, [session?.path]);
 
   const send = () => {
@@ -224,7 +226,12 @@ export function AgentPane() {
     askAgent(q);
   };
 
-  const suggestions = isWasm ? [
+  const suggestions = isModel ? [
+    'Is it safe to load this file? Explain with offsets.',
+    'What would loading this file import and call?',
+    'Check the chat template for sandbox escapes and hidden instructions.',
+    'Does the tensor layout match the metadata? Anything hidden in the file?',
+  ] : isWasm ? [
     'What does the selected WebAssembly function do?',
     'Lift and deobfuscate this function, then rename it cleanly.',
     'Check libraries/crypto fingerprints and strings in this module.',
@@ -254,7 +261,7 @@ export function AgentPane() {
           {agent?.model || reach?.models?.[0] || 'default model'} @ {agent?.endpoint}
           {reach && !reach.local && <span style={{ color: 'var(--warn)' }}> (not local)</span>}
         </span>
-        {!isDex && !isWasm && <button className="btn small" disabled={!session || naming?.running}
+        {!isDex && !isWasm && !isModel && <button className="btn small" disabled={!session || naming?.running}
                 title={isJs ? 'Let the model name functions and their variables (innermost first) from the formatted code'
                             : 'Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports'}
                 onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>}

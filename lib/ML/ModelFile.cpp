@@ -1,0 +1,1218 @@
+//===- ModelFile.cpp - Containers ML models ship in -----------------------===//
+
+#include "kraftwerk/ML/ModelFile.h"
+
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/FormatVariadic.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <map>
+#include <set>
+
+using namespace llvm;
+
+namespace kraftwerk::ml {
+
+namespace {
+
+using K = Value::Kind;
+
+uint16_t rd16(ArrayRef<uint8_t> d, uint64_t o) {
+  return uint16_t(d[o] | (d[o + 1] << 8));
+}
+uint32_t rd32(ArrayRef<uint8_t> d, uint64_t o) {
+  return uint32_t(d[o]) | (uint32_t(d[o + 1]) << 8) |
+         (uint32_t(d[o + 2]) << 16) | (uint32_t(d[o + 3]) << 24);
+}
+uint64_t rd64(ArrayRef<uint8_t> d, uint64_t o) {
+  return uint64_t(rd32(d, o)) | (uint64_t(rd32(d, o + 4)) << 32);
+}
+
+std::string hexOff(uint64_t o) { return formatv("0x{0:x-}", o).str(); }
+
+const Value &eff(const Value &v) {
+  return v.kind == K::Call && v.folded ? *v.folded : v;
+}
+
+/// Inflates zlib (windowBits 15), gzip (31) or raw deflate (-15) data, up
+/// to `limit` bytes.
+bool inflateData(ArrayRef<uint8_t> in, int windowBits, uint64_t limit,
+                 std::vector<uint8_t> &out, std::string &err) {
+  z_stream zs{};
+  if (inflateInit2(&zs, windowBits) != Z_OK) {
+    err = "inflateInit failed";
+    return false;
+  }
+  zs.next_in = const_cast<Bytef *>(in.data());
+  uint64_t inLeft = in.size();
+  uint8_t buf[1 << 16];
+  int rc = Z_OK;
+  while (rc != Z_STREAM_END) {
+    if (zs.avail_in == 0 && inLeft) {
+      zs.avail_in = uInt(std::min<uint64_t>(inLeft, 1u << 30));
+      inLeft -= zs.avail_in;
+    }
+    zs.next_out = buf;
+    zs.avail_out = sizeof buf;
+    rc = inflate(&zs, Z_NO_FLUSH);
+    if (rc != Z_OK && rc != Z_STREAM_END) {
+      err = zs.msg ? zs.msg : "inflate failed";
+      inflateEnd(&zs);
+      return false;
+    }
+    out.insert(out.end(), buf, buf + (sizeof buf - zs.avail_out));
+    if (out.size() > limit) {
+      err = formatv("more than {0} bytes when decompressed", limit).str();
+      inflateEnd(&zs);
+      return false;
+    }
+    if (rc == Z_OK && zs.avail_in == 0 && !inLeft &&
+        zs.avail_out == sizeof buf) {
+      err = "compressed data ends early";
+      inflateEnd(&zs);
+      return false;
+    }
+  }
+  inflateEnd(&zs);
+  return true;
+}
+
+constexpr uint64_t kInflateLimit = 1ull << 30;
+
+//===----------------------------------------------------------------------===//
+// Zip (with zip64), keeping the layout for checks
+//===----------------------------------------------------------------------===//
+
+struct ZipEntry {
+  ContainerEntry e;
+  uint16_t flags = 0;
+  bool localOk = false;
+};
+
+struct Zip {
+  std::vector<ZipEntry> entries;
+  uint64_t cdOffset = 0, cdSize = 0, eocd = 0;
+};
+
+bool parseZip(ArrayRef<uint8_t> d, Zip &z, std::vector<Finding> &f) {
+  const uint64_t n = d.size();
+  if (n < 22)
+    return false;
+  uint64_t lo = n > 22 + 65535 ? n - 22 - 65535 : 0;
+  uint64_t eocd = UINT64_MAX;
+  for (uint64_t o = n - 22 + 1; o-- > lo;)
+    if (rd32(d, o) == 0x06054b50) {
+      eocd = o;
+      break;
+    }
+  if (eocd == UINT64_MAX)
+    return false;
+  z.eocd = eocd;
+  uint64_t count = rd16(d, eocd + 10);
+  z.cdSize = rd32(d, eocd + 12);
+  z.cdOffset = rd32(d, eocd + 16);
+  if (count == 0xFFFF || z.cdSize == 0xFFFFFFFF || z.cdOffset == 0xFFFFFFFF) {
+    // Zip64 end of central directory locator, right before the EOCD.
+    if (eocd >= 20 && rd32(d, eocd - 20) == 0x07064b50) {
+      uint64_t rec = rd64(d, eocd - 12);
+      if (rec + 56 <= n && rd32(d, rec) == 0x06064b50) {
+        count = rd64(d, rec + 32);
+        z.cdSize = rd64(d, rec + 40);
+        z.cdOffset = rd64(d, rec + 48);
+      } else {
+        f.push_back({eocd, Severity::Error, "zip64 record missing"});
+        return false;
+      }
+    }
+  }
+  if (z.cdOffset > n || z.cdSize > n - z.cdOffset) {
+    f.push_back({eocd, Severity::Error,
+                 "central directory lies outside the file"});
+    return false;
+  }
+  uint64_t o = z.cdOffset, end = z.cdOffset + z.cdSize;
+  for (uint64_t k = 0; k < count; ++k) {
+    if (o + 46 > end || rd32(d, o) != 0x02014b50) {
+      f.push_back({o, Severity::Error,
+                   formatv("central directory holds {0} of {1} entries", k,
+                           count)
+                       .str()});
+      break;
+    }
+    ZipEntry ze;
+    ze.flags = rd16(d, o + 8);
+    ze.e.method = rd16(d, o + 10);
+    ze.e.compressedSize = rd32(d, o + 20);
+    ze.e.size = rd32(d, o + 24);
+    uint16_t nameLen = rd16(d, o + 28), extraLen = rd16(d, o + 30),
+             commentLen = rd16(d, o + 32);
+    ze.e.offset = rd32(d, o + 42);
+    if (o + 46 + nameLen + extraLen + commentLen > end) {
+      f.push_back({o, Severity::Error, "central directory entry truncated"});
+      break;
+    }
+    ze.e.name.assign(reinterpret_cast<const char *>(d.data() + o + 46),
+                     nameLen);
+    // Zip64 extra field.
+    uint64_t x = o + 46 + nameLen, xe = x + extraLen;
+    while (x + 4 <= xe) {
+      uint16_t id = rd16(d, x), len = rd16(d, x + 2);
+      if (x + 4 + len > xe)
+        break;
+      if (id == 1) {
+        uint64_t q = x + 4, qe = q + len;
+        if (ze.e.size == 0xFFFFFFFF && q + 8 <= qe)
+          ze.e.size = rd64(d, q), q += 8;
+        if (ze.e.compressedSize == 0xFFFFFFFF && q + 8 <= qe)
+          ze.e.compressedSize = rd64(d, q), q += 8;
+        if (ze.e.offset == 0xFFFFFFFF && q + 8 <= qe)
+          ze.e.offset = rd64(d, q), q += 8;
+      }
+      x += 4 + len;
+    }
+    // Local header.
+    uint64_t L = ze.e.offset;
+    if (L + 30 <= n && rd32(d, L) == 0x04034b50) {
+      uint16_t ln = rd16(d, L + 26), le = rd16(d, L + 28);
+      ze.e.dataOffset = L + 30 + ln + le;
+      ze.localOk = true;
+      if (L + 30 + ln <= n) {
+        StringRef localName(reinterpret_cast<const char *>(d.data() + L + 30),
+                            ln);
+        if (localName != ze.e.name)
+          f.push_back({L, Severity::Warning,
+                       formatv("local header names {0}, the central directory "
+                               "{1}: readers disagree on the name",
+                               pyStrRepr(localName, 80),
+                               pyStrRepr(ze.e.name, 80))
+                           .str()});
+      }
+      if (rd16(d, L + 8) != ze.e.method)
+        f.push_back({L, Severity::Warning,
+                     "local header and central directory disagree on the "
+                     "compression method of " +
+                         ze.e.name});
+      if (ze.e.dataOffset > n || ze.e.compressedSize > n - ze.e.dataOffset) {
+        f.push_back({L, Severity::Error,
+                     ze.e.name + ": data runs past the end of the file"});
+        ze.localOk = false;
+      }
+    } else {
+      f.push_back({L, Severity::Error,
+                   ze.e.name + ": no local header at " + hexOff(L)});
+    }
+    if (ze.flags & 1)
+      f.push_back({L, Severity::Warning, ze.e.name + ": encrypted entry"});
+    z.entries.push_back(std::move(ze));
+    o += 46 + nameLen + extraLen + commentLen;
+  }
+  return true;
+}
+
+/// An entry's bytes: a slice of the file when stored, else inflated into
+/// `storage`.
+bool entryData(ArrayRef<uint8_t> d, const ZipEntry &ze,
+               std::vector<uint8_t> &storage, ArrayRef<uint8_t> &out,
+               std::string &err) {
+  if (!ze.localOk) {
+    err = "unreadable entry";
+    return false;
+  }
+  ArrayRef<uint8_t> raw = d.slice(ze.e.dataOffset, ze.e.compressedSize);
+  if (ze.e.method == 0) {
+    out = raw;
+    return true;
+  }
+  if (ze.e.method != 8) {
+    err = formatv("compression method {0} not supported", ze.e.method).str();
+    return false;
+  }
+  if (!inflateData(raw, -15, kInflateLimit, storage, err))
+    return false;
+  out = storage;
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Helpers over evaluations
+//===----------------------------------------------------------------------===//
+
+void forEachValue(const Evaluation &e, function_ref<void(const Value &)> fn) {
+  DenseSet<const Value *> seen;
+  std::vector<const Value *> work;
+  auto add = [&](const ValueRef &v) {
+    if (v && seen.insert(v.get()).second)
+      work.push_back(v.get());
+  };
+  add(e.result);
+  for (const ValueRef &c : e.calls)
+    add(c);
+  for (const auto &[k, v] : e.memo)
+    add(v);
+  while (!work.empty()) {
+    const Value *v = work.back();
+    work.pop_back();
+    fn(*v);
+    for (const ValueRef &c : v->items)
+      add(c);
+    add(v->callee);
+    add(v->args);
+    add(v->kwargs);
+    add(v->folded);
+    add(v->pid);
+    for (const ValueRef &c : v->buildStates)
+      add(c);
+    for (const ValueRef &c : v->appended)
+      add(c);
+    for (const auto &[k, x] : v->setItems) {
+      add(k);
+      add(x);
+    }
+  }
+}
+
+unsigned torchElementSize(StringRef type) {
+  static const std::pair<const char *, unsigned> map[] = {
+      {"FloatStorage", 4},  {"DoubleStorage", 8},  {"HalfStorage", 2},
+      {"BFloat16Storage", 2}, {"LongStorage", 8},  {"IntStorage", 4},
+      {"ShortStorage", 2},  {"CharStorage", 1},    {"ByteStorage", 1},
+      {"BoolStorage", 1},   {"ComplexFloatStorage", 8},
+      {"ComplexDoubleStorage", 16}, {"QInt8Storage", 1},
+      {"QUInt8Storage", 1}, {"QInt32Storage", 4}, {"UntypedStorage", 1},
+  };
+  for (auto &[t, s] : map)
+    if (type == t)
+      return s;
+  return 0;
+}
+
+/// The torch storages a pickle references: ('storage', type, key,
+/// location, numel, ...).
+std::vector<StorageRef> collectStorages(const Evaluation &e) {
+  std::vector<StorageRef> out;
+  std::set<std::string> seen;
+  forEachValue(e, [&](const Value &v) {
+    if (v.kind != K::PersistentRef || !v.pid)
+      return;
+    const Value &pid = eff(*v.pid);
+    if (pid.kind != K::Tuple || pid.items.size() < 5)
+      return;
+    const Value &tag = eff(*pid.items[0]), &type = eff(*pid.items[1]),
+                &key = eff(*pid.items[2]), &loc = eff(*pid.items[3]),
+                &numel = eff(*pid.items[4]);
+    if (tag.kind != K::Str || tag.s != "storage" || key.kind != K::Str)
+      return;
+    if (!seen.insert(key.s).second)
+      return;
+    StorageRef s;
+    s.key = key.s;
+    s.type = type.kind == K::Global ? type.name : "?";
+    s.location = loc.kind == K::Str ? loc.s : "?";
+    s.numel = numel.kind == K::Int && numel.i > 0 ? uint64_t(numel.i) : 0;
+    out.push_back(std::move(s));
+  });
+  std::sort(out.begin(), out.end(), [](const StorageRef &a, const StorageRef &b) {
+    if (a.key.size() != b.key.size() && isDigit(a.key[0]) && isDigit(b.key[0]))
+      return a.key.size() < b.key.size();
+    return a.key < b.key;
+  });
+  return out;
+}
+
+/// A dict-like value's entry by string key (Dict items or setItems).
+const Value *lookup(const Value &d0, StringRef key) {
+  const Value &d = eff(d0);
+  if (d.kind == K::Dict)
+    for (size_t k = 0; k + 1 < d.items.size(); k += 2)
+      if (eff(*d.items[k]).kind == K::Str && eff(*d.items[k]).s == key)
+        return &eff(*d.items[k + 1]);
+  for (const auto &[k, v] : d.setItems)
+    if (eff(*k).kind == K::Str && eff(*k).s == key)
+      return &eff(*v);
+  return nullptr;
+}
+
+/// Item size of a NumPy dtype string ("<f8" -> 8, "U10" -> 40); 0 for
+/// object and unknown, -1 via `object` for 'O'.
+uint64_t numpyItemSize(StringRef descr, bool &object) {
+  object = false;
+  StringRef t = descr;
+  if (!t.empty() && (t[0] == '<' || t[0] == '>' || t[0] == '|' ||
+                     t[0] == '=' || t[0] == '!'))
+    t = t.drop_front();
+  if (t.empty())
+    return 0;
+  char kind = t[0];
+  StringRef digits = t.drop_front();
+  // Datetime units: "M8[ns]".
+  digits = digits.take_until([](char c) { return c == '['; });
+  uint64_t n = 0;
+  if (kind == 'O') {
+    object = true;
+    return 0;
+  }
+  static const std::pair<const char *, uint64_t> named[] = {
+      {"float64", 8}, {"float32", 4}, {"float16", 2}, {"int64", 8},
+      {"int32", 4},   {"int16", 2},   {"int8", 1},    {"uint8", 1},
+      {"uint16", 2},  {"uint32", 4},  {"uint64", 8},  {"bool", 1},
+      {"complex64", 8}, {"complex128", 16}, {"?", 1}, {"b", 1}, {"B", 1},
+  };
+  for (auto &[nm, sz] : named)
+    if (t == nm)
+      return sz;
+  if (digits.empty() || digits.getAsInteger(10, n))
+    return 0;
+  if (kind == 'U')
+    return n * 4;
+  return n;
+}
+
+//===----------------------------------------------------------------------===//
+// Analysis
+//===----------------------------------------------------------------------===//
+
+class Analyzer {
+public:
+  Analyzer(ArrayRef<uint8_t> d, StringRef name) : d(d), fileName(name) {}
+  ModelFile run();
+
+private:
+  ArrayRef<uint8_t> d;
+  StringRef fileName;
+  ModelFile m;
+
+  void finding(uint64_t off, Severity s, std::string msg) {
+    m.findings.push_back({off, s, std::move(msg)});
+  }
+
+  PickleUnit &addUnit(std::string name, DecodedPickle p, std::string note = "",
+                      bool readByLoader = true) {
+    PickleUnit u;
+    u.name = std::move(name);
+    u.offsetNote = std::move(note);
+    u.pickle = std::move(p);
+    u.eval = evaluatePickle(u.pickle);
+    u.report = analyzePickle(u.pickle, u.eval);
+    u.readByLoader = readByLoader;
+    m.pickles.push_back(std::move(u));
+    return m.pickles.back();
+  }
+
+  DecodedPickle decodeJoblibAware(ArrayRef<uint8_t> data, uint64_t start,
+                                  uint64_t bias, const std::string &unitName,
+                                  const std::string &note);
+  /// Decodes consecutive pickles from `start` (plain pickle files, joblib).
+  void scanPickles(ArrayRef<uint8_t> data, uint64_t start, uint64_t bias,
+                   StringRef prefix, const std::string &note);
+  void analyzeZip(const Zip &z);
+  void analyzeTorchZip(const Zip &z, StringRef prefix);
+  bool analyzeLegacyTorch();
+  void analyzeNpy(ArrayRef<uint8_t> data, uint64_t bias, StringRef name,
+                  const std::string &note);
+  void finish();
+};
+
+DecodedPickle Analyzer::decodeJoblibAware(ArrayRef<uint8_t> data,
+                                          uint64_t start, uint64_t bias,
+                                          const std::string &unitName,
+                                          const std::string &note) {
+  bool joblib = false;
+  std::vector<std::pair<std::string, DecodedPickle>> nested;
+  std::vector<Finding> skips;
+  auto hook = [&](const DecodedPickle &sofar, uint64_t next) -> uint64_t {
+    if (!joblib) {
+      for (const PickleOp &op : sofar.ops)
+        if ((op.arg.type == PickleArg::Type::Str &&
+             (op.arg.s == "NumpyArrayWrapper" ||
+              op.arg.s2 == "NumpyArrayWrapper")))
+          joblib = true;
+      if (!joblib)
+        return next;
+    }
+    Evaluation ev = evaluatePickle(sofar);
+    if (ev.builds.empty())
+      return next;
+    const Value &inst = eff(*ev.builds.back().second);
+    if (inst.kind != K::Call)
+      return next;
+    const Value *cls = calleeGlobal(inst);
+    if (cls && globalName(*cls) == "copyreg._reconstructor" && inst.args &&
+        eff(*inst.args).kind == K::Tuple && !eff(*inst.args).items.empty()) {
+      const Value &c = eff(*eff(*inst.args).items[0]);
+      cls = c.kind == K::Global ? &c : nullptr;
+    }
+    if (!cls || !StringRef(cls->name).ends_with("NumpyArrayWrapper") ||
+        !StringRef(cls->module).contains("numpy_pickle"))
+      return next;
+    if (inst.buildStates.empty())
+      return next;
+    const Value &state = eff(*inst.buildStates.back());
+    const Value *shape = lookup(state, "shape");
+    const Value *dtype = lookup(state, "dtype");
+    const Value *align = lookup(state, "numpy_array_alignment_bytes");
+    uint64_t pos = next;
+    uint64_t at = pos + bias;
+    if (align && align->kind != K::None) {
+      if (pos >= data.size())
+        return next;
+      pos += 1 + data[pos];
+    }
+    // dtype: numpy.dtype('f8', False, True) with a BUILD state.
+    std::string descr;
+    if (dtype && dtype->kind == K::Call && dtype->args &&
+        eff(*dtype->args).kind == K::Tuple && !eff(*dtype->args).items.empty() &&
+        eff(*eff(*dtype->args).items[0]).kind == K::Str)
+      descr = eff(*eff(*dtype->args).items[0]).s;
+    bool object = false;
+    uint64_t item = numpyItemSize(descr, object);
+    if (object) {
+      // Object arrays are written as a nested pickle.
+      DecodedPickle np = decodePickle(data, pos, bias);
+      uint64_t endPos = np.end - bias;
+      skips.push_back({at, Severity::Info,
+                       formatv("joblib object array: nested pickle at {0}",
+                               hexOff(pos + bias))
+                           .str()});
+      nested.push_back({unitName + " (object array at " +
+                            hexOff(pos + bias) + ")",
+                        std::move(np)});
+      return endPos;
+    }
+    uint64_t count = 1;
+    bool ok = item != 0 && shape && shape->kind == K::Tuple;
+    if (ok)
+      for (const ValueRef &dim : shape->items) {
+        const Value &x = eff(*dim);
+        if (x.kind != K::Int || x.i < 0 ||
+            (x.i && count > UINT64_MAX / uint64_t(x.i))) {
+          ok = false;
+          break;
+        }
+        count *= uint64_t(x.i);
+      }
+    if (!ok || (item && count > UINT64_MAX / item)) {
+      skips.push_back({at, Severity::Warning,
+                       "joblib array with a shape or dtype that is not "
+                       "constant: its data cannot be skipped"});
+      return next;
+    }
+    uint64_t bytes = count * item;
+    if (bytes > data.size() - std::min<uint64_t>(pos, data.size())) {
+      skips.push_back({at, Severity::Error,
+                       formatv("joblib array of {0} bytes runs past the end",
+                               bytes)
+                           .str()});
+      return data.size();
+    }
+    skips.push_back({at, Severity::Info,
+                     formatv("joblib array data: {0} bytes ({1}[{2}]) at {3}",
+                             bytes, descr, count, hexOff(pos + bias))
+                         .str()});
+    return pos + bytes;
+  };
+  DecodedPickle p = decodePickle(data, start, bias, hook);
+  for (Finding &f : skips)
+    m.findings.push_back(std::move(f));
+  for (auto &[name, np] : nested)
+    addUnit(name, std::move(np), note);
+  return p;
+}
+
+void Analyzer::scanPickles(ArrayRef<uint8_t> data, uint64_t start,
+                           uint64_t bias, StringRef prefix,
+                           const std::string &note) {
+  uint64_t pos = start;
+  unsigned k = 0;
+  while (pos < data.size()) {
+    if (k > 0 && !looksLikePickle(data, pos))
+      break;
+    std::string name = (prefix + (k ? formatv(" {0}", k + 1).str() : "")).str();
+    DecodedPickle p = decodeJoblibAware(data, pos, bias, name, note);
+    uint64_t end = p.end - bias;
+    bool complete = p.complete;
+    addUnit(name, std::move(p), note, k == 0);
+    ++k;
+    if (!complete || end <= pos)
+      return;
+    pos = end;
+  }
+  if (k > 1)
+    finding(start + bias, Severity::Warning,
+            formatv("{0} pickles concatenated: pickle.load reads only the "
+                    "first, other loaders (legacy torch.load) read on",
+                    k)
+                .str());
+  if (pos < data.size()) {
+    uint64_t left = data.size() - pos;
+    std::string head = toHex(toStringRef(data.slice(pos, std::min<uint64_t>(left, 8))),
+                             true);
+    finding(pos + bias, Severity::Warning,
+            formatv("{0} bytes after the last pickle ({1}...)", left, head)
+                .str());
+  }
+}
+
+void Analyzer::analyzeNpy(ArrayRef<uint8_t> data, uint64_t bias,
+                          StringRef name, const std::string &note) {
+  // \x93NUMPY major minor, header length (u16 for 1.x, u32 for 2.x/3.x).
+  if (data.size() < 10) {
+    finding(bias, Severity::Error, (name + ": truncated .npy header").str());
+    return;
+  }
+  unsigned major = data[6], minor = data[7];
+  uint64_t hlen, hstart;
+  if (major == 1) {
+    hlen = rd16(data, 8);
+    hstart = 10;
+  } else if ((major == 2 || major == 3) && data.size() >= 12) {
+    hlen = rd32(data, 8);
+    hstart = 12;
+  } else {
+    finding(bias + 6, Severity::Error,
+            formatv("{0}: unknown .npy version {1}.{2}", name, major, minor)
+                .str());
+    return;
+  }
+  if (hstart + hlen > data.size()) {
+    finding(bias + 8, Severity::Error,
+            (name + ": .npy header runs past the end").str());
+    return;
+  }
+  StringRef header(reinterpret_cast<const char *>(data.data() + hstart), hlen);
+  header = header.trim();
+  std::string prefix = name.empty() ? "" : (name + ": ").str();
+  m.info.push_back({prefix + "npy version", formatv("{0}.{1}", major, minor)});
+  m.info.push_back({prefix + "npy header", header.str()});
+  // 'descr': '<f8' (structured dtypes are lists: checked for 'O' only).
+  bool object = false;
+  std::string descr;
+  size_t dp = header.find("'descr':");
+  if (dp != StringRef::npos) {
+    StringRef rest = header.drop_front(dp + 8).ltrim();
+    if (rest.starts_with("'")) {
+      descr = rest.drop_front().take_until([](char c) { return c == '\''; }).str();
+      numpyItemSize(descr, object);
+    } else {
+      StringRef list = rest.take_until([](char c) { return c == '}'; });
+      object = list.contains("'O") || list.contains("'|O");
+    }
+  }
+  uint64_t dataStart = hstart + hlen;
+  if (object) {
+    finding(bias, Severity::Info,
+            prefix + "object array: the data is a pickle (np.load needs "
+                     "allow_pickle=True)");
+    scanPickles(data, dataStart, bias,
+                name.empty() ? "npy object array" : name, note);
+    return;
+  }
+  // Size check for plain arrays.
+  size_t sp = header.find("'shape':");
+  bool isObj;
+  uint64_t item = numpyItemSize(descr, isObj);
+  if (sp != StringRef::npos && item) {
+    StringRef sh = header.drop_front(sp + 8).ltrim();
+    if (sh.consume_front("(")) {
+      sh = sh.take_until([](char c) { return c == ')'; });
+      uint64_t count = 1;
+      SmallVector<StringRef, 4> dims;
+      sh.split(dims, ',', -1, false);
+      bool ok = true;
+      for (StringRef dim : dims) {
+        uint64_t v;
+        if (dim.trim().getAsInteger(10, v) || (v && count > UINT64_MAX / v)) {
+          ok = false;
+          break;
+        }
+        count *= v;
+      }
+      if (ok && count <= UINT64_MAX / item) {
+        uint64_t want = count * item, have = data.size() - dataStart;
+        if (want != have)
+          finding(bias + dataStart,
+                  want > have ? Severity::Error : Severity::Warning,
+                  formatv("{0}array data is {1} bytes, the header says {2}",
+                          prefix, have, want)
+                      .str());
+      }
+    }
+  }
+}
+
+bool Analyzer::analyzeLegacyTorch() {
+  // A magic number pickle, a protocol version pickle, sys_info, the data
+  // pickle, the storage keys pickle, then the raw storages.
+  DecodedPickle magic = decodePickle(d, 0);
+  if (!magic.complete)
+    return false;
+  Evaluation me = evaluatePickle(magic);
+  if (!me.result || me.result->kind != K::BigInt ||
+      me.result->s != "119547037146038801333356")
+    return false;
+  m.format = "PyTorch legacy";
+  static const char *roles[] = {"magic number", "protocol version",
+                                "sys_info", "data", "storage keys"};
+  uint64_t pos = 0;
+  std::vector<std::string> keys;
+  bool littleEndian = true;
+  for (unsigned k = 0; k < 5; ++k) {
+    if (pos >= d.size() || !looksLikePickle(d, pos)) {
+      finding(pos, Severity::Error,
+              formatv("legacy format: the {0} pickle is missing", roles[k])
+                  .str());
+      return true;
+    }
+    DecodedPickle p = decodePickle(d, pos);
+    bool complete = p.complete;
+    uint64_t end = p.end;
+    PickleUnit &u = addUnit((Twine("legacy: ") + roles[k]).str(), std::move(p));
+    if (k == 1 && u.eval.result && u.eval.result->kind == K::Int)
+      m.info.push_back({"protocol version", std::to_string(u.eval.result->i)});
+    if (k == 2 && u.eval.result) {
+      if (const Value *le = lookup(*u.eval.result, "little_endian"))
+        if (le->kind == K::Bool)
+          littleEndian = le->i;
+      m.info.push_back(
+          {"sys_info", valueExpr(*u.eval.result, PrintOptions{80, 16, true, 2000})});
+    }
+    if (k == 4 && u.eval.result && eff(*u.eval.result).kind == K::List)
+      for (const ValueRef &v : eff(*u.eval.result).items)
+        if (eff(*v).kind == K::Str)
+          keys.push_back(eff(*v).s);
+    if (!complete)
+      return true;
+    pos = end;
+  }
+  // Storages: int64 element count, then the elements.
+  m.storages = collectStorages(m.pickles[3].eval);
+  std::map<std::string, const StorageRef *> byKey;
+  for (const StorageRef &s : m.storages)
+    byKey[s.key] = &s;
+  for (const std::string &key : keys) {
+    if (pos + 8 > d.size()) {
+      finding(pos, Severity::Error,
+              "legacy format: storage " + key + " is missing (file ends)");
+      return true;
+    }
+    uint64_t numel = rd64(d, pos);
+    if (!littleEndian)
+      numel = byteswap(numel);
+    auto it = byKey.find(key);
+    unsigned es = it != byKey.end() ? torchElementSize(it->second->type) : 0;
+    if (!es) {
+      finding(pos, Severity::Error,
+              "legacy format: storage " + key +
+                  " has no known element type: the rest cannot be located");
+      return true;
+    }
+    if (numel > (d.size() - pos - 8) / es) {
+      finding(pos, Severity::Error,
+              formatv("legacy format: storage {0} ({1} elements) runs past "
+                      "the end",
+                      key, numel)
+                  .str());
+      return true;
+    }
+    ContainerEntry ce;
+    ce.name = "storage " + key;
+    ce.offset = pos;
+    ce.dataOffset = pos + 8;
+    ce.size = ce.compressedSize = numel * es;
+    m.entries.push_back(ce);
+    if (it != byKey.end())
+      const_cast<StorageRef *>(it->second)->entry = ce.name;
+    pos += 8 + numel * es;
+  }
+  if (pos < d.size()) {
+    if (looksLikePickle(d, pos)) {
+      finding(pos, Severity::Warning,
+              "data after the last storage: legacy torch.load does not read "
+              "it, other tools may");
+      uint64_t before = m.pickles.size();
+      scanPickles(d, pos, 0, "after the storages", "");
+      for (uint64_t k = before; k < m.pickles.size(); ++k)
+        m.pickles[k].readByLoader = false;
+    } else {
+      finding(pos, Severity::Warning,
+              formatv("{0} bytes after the last storage", d.size() - pos)
+                  .str());
+    }
+  }
+  return true;
+}
+
+void Analyzer::analyzeTorchZip(const Zip &z, StringRef prefix) {
+  StringMap<const ZipEntry *> byName;
+  for (const ZipEntry &ze : z.entries)
+    byName.try_emplace(ze.e.name, &ze);
+  auto text = [&](StringRef name) -> std::string {
+    auto it = byName.find(name);
+    if (it == byName.end())
+      return "";
+    std::vector<uint8_t> st;
+    ArrayRef<uint8_t> data;
+    std::string err;
+    if (!entryData(d, *it->second, st, data, err) || data.size() > 256)
+      return "";
+    return StringRef(reinterpret_cast<const char *>(data.data()), data.size())
+        .trim()
+        .str();
+  };
+  std::string v = text((prefix + "version").str());
+  if (!v.empty())
+    m.info.push_back({"version", v});
+  std::string bo = text((prefix + "byteorder").str());
+  if (!bo.empty())
+    m.info.push_back({"byteorder", bo});
+  unsigned code = 0;
+  for (const ZipEntry &ze : z.entries)
+    if (StringRef(ze.e.name).starts_with((prefix + "code/").str()))
+      ++code;
+  if (code) {
+    m.format = "TorchScript zip";
+    m.info.push_back(
+        {"TorchScript", formatv("{0} code files (code/ not analyzed yet)", code)});
+  }
+  // Storages of the data pickle.
+  for (PickleUnit &u : m.pickles) {
+    if (!StringRef(u.name).ends_with("data.pkl"))
+      continue;
+    for (StorageRef s : collectStorages(u.eval)) {
+      std::string entry = (prefix + "data/" + s.key).str();
+      auto it = byName.find(entry);
+      if (it == byName.end()) {
+        finding(0, Severity::Error,
+                "storage " + s.key + " referenced by " + u.name +
+                    " has no entry " + entry);
+      } else {
+        s.entry = entry;
+        unsigned es = torchElementSize(s.type);
+        if (es && s.numel && it->second->e.size / es < s.numel)
+          finding(it->second->e.offset, Severity::Error,
+                  formatv("storage {0}: {1} elements of {2} bytes, the entry "
+                          "holds {3} bytes",
+                          s.key, s.numel, es, it->second->e.size)
+                      .str());
+      }
+      m.storages.push_back(std::move(s));
+    }
+  }
+  std::set<std::string> used;
+  for (const StorageRef &s : m.storages)
+    used.insert(s.entry);
+  unsigned unused = 0;
+  for (const ZipEntry &ze : z.entries)
+    if (StringRef(ze.e.name).starts_with((prefix + "data/").str()) &&
+        !used.count(ze.e.name))
+      ++unused;
+  if (unused)
+    finding(0, Severity::Info,
+            formatv("{0} storage entries no pickle references", unused).str());
+}
+
+void Analyzer::analyzeZip(const Zip &z) {
+  m.format = "zip";
+  StringMap<unsigned> names;
+  for (const ZipEntry &ze : z.entries) {
+    m.entries.push_back(ze.e);
+    if (++names[ze.e.name] == 2)
+      finding(ze.e.offset, Severity::Warning,
+              "duplicate entry " + ze.e.name +
+                  ": readers disagree on which one is used");
+  }
+
+  // Bytes that belong to no entry (prepended data, gaps, hidden payloads).
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  for (const ZipEntry &ze : z.entries)
+    if (ze.localOk) {
+      uint64_t end = ze.e.dataOffset + ze.e.compressedSize;
+      if (ze.flags & 8) { // data descriptor
+        if (end + 4 <= d.size() && rd32(d, end) == 0x08074b50)
+          end += 4;
+        end += ze.e.size > 0xFFFFFFFF ? 20 : 12;
+      }
+      ranges.push_back({ze.e.offset, std::min<uint64_t>(end, d.size())});
+    }
+  ranges.push_back({z.cdOffset, z.cdOffset + z.cdSize});
+  // Zip64 records sit between the central directory and the EOCD.
+  ranges.push_back({z.cdOffset + z.cdSize, d.size()});
+  std::sort(ranges.begin(), ranges.end());
+  uint64_t cur = 0;
+  for (auto [b, e] : ranges) {
+    if (b > cur) {
+      finding(cur, Severity::Warning,
+              formatv("{0} bytes at {1} belong to no zip entry", b - cur,
+                      hexOff(cur))
+                  .str());
+      if (looksLikePickle(d, cur)) {
+        uint64_t before = m.pickles.size();
+        scanPickles(d.slice(0, b), cur, 0,
+                    "outside the zip entries at " + hexOff(cur), "");
+        for (uint64_t k = before; k < m.pickles.size(); ++k)
+          m.pickles[k].readByLoader = false;
+      }
+    }
+    cur = std::max(cur, e);
+  }
+
+  // Pickles and arrays inside.
+  std::vector<const ZipEntry *> pkls, npys;
+  for (const ZipEntry &ze : z.entries) {
+    StringRef n = ze.e.name;
+    if (n.ends_with(".pkl"))
+      pkls.push_back(&ze);
+    else if (n.ends_with(".npy"))
+      npys.push_back(&ze);
+  }
+  for (const ZipEntry *ze : pkls) {
+    std::vector<uint8_t> st;
+    ArrayRef<uint8_t> data;
+    std::string err;
+    if (!entryData(d, *ze, st, data, err)) {
+      finding(ze->e.offset, Severity::Error, ze->e.name + ": " + err);
+      continue;
+    }
+    bool stored = ze->e.method == 0;
+    std::string note = stored ? "" : "offsets inside the decompressed entry";
+    uint64_t before = m.pickles.size();
+    scanPickles(data, 0, stored ? ze->e.dataOffset : 0, ze->e.name, note);
+    (void)before;
+  }
+  for (const ZipEntry *ze : npys) {
+    std::vector<uint8_t> st;
+    ArrayRef<uint8_t> data;
+    std::string err;
+    if (!entryData(d, *ze, st, data, err)) {
+      finding(ze->e.offset, Severity::Error, ze->e.name + ": " + err);
+      continue;
+    }
+    if (data.size() < 6 || memcmp(data.data(), "\x93NUMPY", 6) != 0) {
+      finding(ze->e.offset, Severity::Warning,
+              ze->e.name + ": not a .npy file");
+      continue;
+    }
+    bool stored = ze->e.method == 0;
+    analyzeNpy(data, stored ? ze->e.dataOffset : 0, ze->e.name,
+               stored ? "" : "offsets inside the decompressed entry");
+  }
+  if (!npys.empty() && pkls.empty())
+    m.format = "NumPy .npz";
+
+  // torch.save layout: <prefix>/data.pkl next to <prefix>/data/<key>.
+  std::vector<std::string> prefixes;
+  for (const ZipEntry *ze : pkls) {
+    StringRef n = ze->e.name;
+    if (n == "data.pkl" || n.ends_with("/data.pkl"))
+      prefixes.push_back(n.drop_back(8).str());
+  }
+  if (prefixes.size() > 1)
+    finding(0, Severity::Warning,
+            formatv("{0} data.pkl entries: which one torch.load reads depends "
+                    "on the archive's first entry",
+                    prefixes.size())
+                .str());
+  if (!prefixes.empty()) {
+    m.format = "PyTorch zip";
+    analyzeTorchZip(z, prefixes.front());
+    unsigned other = 0;
+    for (const ZipEntry *ze : pkls) {
+      StringRef n = ze->e.name;
+      if (!n.ends_with("data.pkl") && !n.ends_with("constants.pkl"))
+        ++other;
+    }
+    if (other)
+      finding(0, Severity::Warning,
+              formatv("{0} more .pkl entries besides data.pkl", other).str());
+  }
+}
+
+void Analyzer::finish() {
+  m.verdict = Verdict::Allowed;
+  for (const PickleUnit &u : m.pickles) {
+    m.verdict = std::max(m.verdict, u.report.verdict);
+    if (u.readByLoader && !u.report.weightsOnlyLoads && m.weightsOnlyLoads) {
+      m.weightsOnlyLoads = false;
+      m.weightsOnlyReject = u.report.weightsOnlyReject;
+    }
+  }
+  if (m.pickles.empty())
+    m.weightsOnlyLoads = true;
+}
+
+ModelFile Analyzer::run() {
+  if (isGguf(d)) {
+    m.format = "GGUF";
+    m.gguf = std::make_shared<GgufFile>(parseGguf(d));
+    m.findings = m.gguf->findings;
+    m.verdict = Verdict::Allowed;
+    for (auto &[name, text] : ggufChatTemplates(*m.gguf)) {
+      ModelFile::ChatTemplate t;
+      t.name = name;
+      t.text = text;
+      t.lint = jinja::lint(text);
+      m.verdict = std::max(m.verdict, t.lint.verdict);
+      m.templates.push_back(std::move(t));
+    }
+    return std::move(m);
+  }
+  if (d.size() >= 4 && rd32(d, 0) == 0x04034b50) {
+    Zip z;
+    if (parseZip(d, z, m.findings)) {
+      analyzeZip(z);
+      finish();
+      return std::move(m);
+    }
+  }
+  if (d.size() >= 6 && memcmp(d.data(), "\x93NUMPY", 6) == 0) {
+    m.format = "NumPy .npy";
+    analyzeNpy(d, 0, "", "");
+    finish();
+    return std::move(m);
+  }
+  if (d.size() >= 2 && d[0] == 0x78 &&
+      (d[1] == 0x01 || d[1] == 0x5E || d[1] == 0x9C || d[1] == 0xDA)) {
+    std::vector<uint8_t> out;
+    std::string err;
+    m.format = "joblib (zlib)";
+    if (!inflateData(d, 15, kInflateLimit, out, err)) {
+      finding(0, Severity::Error, "zlib: " + err);
+    } else {
+      m.info.push_back({"decompressed", formatv("{0} bytes", out.size())});
+      scanPickles(out, 0, 0, "pickle", "offsets inside the decompressed data");
+    }
+    finish();
+    return std::move(m);
+  }
+  if (d.size() >= 2 && d[0] == 0x1F && d[1] == 0x8B) {
+    std::vector<uint8_t> out;
+    std::string err;
+    m.format = "joblib (gzip)";
+    if (!inflateData(d, 31, kInflateLimit, out, err)) {
+      finding(0, Severity::Error, "gzip: " + err);
+    } else {
+      m.info.push_back({"decompressed", formatv("{0} bytes", out.size())});
+      scanPickles(out, 0, 0, "pickle", "offsets inside the decompressed data");
+    }
+    finish();
+    return std::move(m);
+  }
+  static const std::pair<StringRef, const char *> otherCompression[] = {
+      {StringRef("\xFD" "7zXZ", 5), "xz"},
+      {StringRef("BZh", 3), "bzip2"},
+      {StringRef("\x04\x22\x4D\x18", 4), "lz4"},
+      {StringRef("\x28\xB5\x2F\xFD", 4), "zstd"},
+  };
+  for (auto &[magic, what] : otherCompression)
+    if (d.size() >= magic.size() &&
+        memcmp(d.data(), magic.data(), magic.size()) == 0) {
+      m.format = std::string("compressed (") + what + ")";
+      finding(0, Severity::Error,
+              std::string(what) +
+                  " compression is not supported yet: decompress first");
+      finish();
+      return std::move(m);
+    }
+  if (looksLikePickle(d, 0)) {
+    if (!analyzeLegacyTorch()) {
+      m.format = "pickle";
+      scanPickles(d, 0, 0, "pickle", "");
+      for (const PickleUnit &u : m.pickles)
+        for (const ImportSite &s : u.eval.imports)
+          if (StringRef(s.module).starts_with("joblib"))
+            m.format = "joblib";
+    }
+    Zip z;
+    std::vector<Finding> f;
+    if (parseZip(d, z, f) && !z.entries.empty())
+      finding(z.eocd, Severity::Warning,
+              formatv("the file also parses as a zip archive ({0} entries): "
+                      "zip readers see other content than pickle readers",
+                      z.entries.size())
+                  .str());
+    finish();
+    return std::move(m);
+  }
+  // A zip with data in front (EOCD found, first bytes not PK).
+  {
+    Zip z;
+    std::vector<Finding> f;
+    if (parseZip(d, z, f) && !z.entries.empty()) {
+      m.findings.insert(m.findings.end(), f.begin(), f.end());
+      analyzeZip(z);
+      finish();
+      return std::move(m);
+    }
+  }
+  m.format = "unknown";
+  finding(0, Severity::Error, "not a pickle, zip, NumPy or joblib file");
+  finish();
+  return std::move(m);
+}
+
+} // namespace
+
+ModelFile analyzeModelFile(ArrayRef<uint8_t> data, StringRef fileName) {
+  return Analyzer(data, fileName).run();
+}
+
+bool looksLikeModelFile(ArrayRef<uint8_t> d) {
+  if (isGguf(d))
+    return true;
+  if (d.size() >= 6 && memcmp(d.data(), "\x93NUMPY", 6) == 0)
+    return true;
+  if (d.size() >= 2 && d[0] == 0x80 && d[1] <= 5)
+    return true;
+  if (d.size() >= 4 && rd32(d, 0) == 0x04034b50) {
+    Zip z;
+    std::vector<Finding> f;
+    if (!parseZip(d, z, f))
+      return false;
+    for (const ZipEntry &ze : z.entries)
+      if (StringRef(ze.e.name).ends_with(".pkl") ||
+          StringRef(ze.e.name).ends_with(".npy"))
+        return true;
+  }
+  return false;
+}
+
+//===----------------------------------------------------------------------===//
+// Printing
+//===----------------------------------------------------------------------===//
+
+void printModelSummary(const ModelFile &m, raw_ostream &os) {
+  os << "format: " << m.format << "\n";
+  for (const auto &[k, v] : m.info)
+    os << k << ": " << v << "\n";
+  if (!m.entries.empty()) {
+    os << "entries: " << m.entries.size() << "\n";
+    for (const ContainerEntry &e : m.entries)
+      os << formatv("  {0,-40} {1,-8} {2,10} bytes at 0x{3:x-}\n", e.name,
+                    e.method == 0 ? "stored"
+                    : e.method == 8 ? "deflated"
+                                    : "method " + std::to_string(e.method),
+                    e.size, e.dataOffset);
+  }
+  if (!m.gguf)
+    os << "pickles: " << m.pickles.size() << "\n";
+  for (const PickleUnit &u : m.pickles) {
+    os << formatv("  {0}: 0x{1:x-}-0x{2:x-}, protocol {3}, {4} opcodes, {5}",
+                  u.name, u.pickle.begin, u.pickle.end,
+                  u.pickle.declaredProtocol >= 0
+                      ? u.pickle.declaredProtocol
+                      : u.pickle.highestProtocol,
+                  u.pickle.ops.size(), verdictName(u.report.verdict));
+    if (!u.readByLoader)
+      os << " (not read by the format's loader)";
+    if (!u.offsetNote.empty())
+      os << " (" << u.offsetNote << ")";
+    os << "\n";
+  }
+  if (!m.storages.empty()) {
+    uint64_t missing = 0;
+    for (const StorageRef &s : m.storages)
+      missing += s.entry.empty();
+    os << "storages: " << m.storages.size();
+    if (missing)
+      os << " (" << missing << " missing)";
+    os << "\n";
+  }
+  if (m.gguf) {
+    printGgufSummary(*m.gguf, os);
+    os << "verdict: no code (GGUF holds data only)";
+    if (!m.templates.empty())
+      os << "; chat template " << verdictName(m.verdict);
+    os << "\n";
+    for (const ModelFile::ChatTemplate &t : m.templates) {
+      os << formatv("  template {0}: {1}, {2} findings{3}\n", t.name,
+                    verdictName(t.lint.verdict), t.lint.findings.size(),
+                    t.lint.knownAs.empty() ? "" : ", known: " + t.lint.knownAs);
+      for (const jinja::Diag &dg : t.lint.findings)
+        if (dg.severity != Severity::Info)
+          os << formatv("    {0}:{1} {2}: {3}\n", dg.line, dg.col,
+                        severityName(dg.severity), dg.message);
+    }
+  } else {
+    os << "verdict: "
+       << (m.noCode() ? "no code (no pickle in the file)"
+                      : verdictName(m.verdict))
+       << "\n";
+  }
+  if (!m.noCode()) {
+    // The reasons: dangerous and unknown callees.
+    for (const PickleUnit &u : m.pickles)
+      for (const CalleeReport &c : u.report.callees)
+        if (c.verdict != Verdict::Allowed)
+          os << formatv("  {0,-9} {1}{2} ({3})\n", verdictName(c.verdict),
+                        c.name, c.calls ? "" : " [imported, not called]",
+                        c.why);
+    for (const PickleUnit &u : m.pickles)
+      for (const Finding &f : u.report.reasons)
+        os << formatv("  0x{0:x-}: {1}\n", f.offset, f.message);
+    if (StringRef(m.format).contains("PyTorch") ||
+        StringRef(m.format).contains("TorchScript"))
+      os << "weights_only: "
+       << (m.weightsOnlyLoads ? "loads"
+                              : "rejects (" + m.weightsOnlyReject + ")")
+       << "\n";
+  }
+  std::vector<Finding> all = m.findings;
+  for (const PickleUnit &u : m.pickles) {
+    for (const Finding &f : u.pickle.findings)
+      all.push_back(f);
+    for (const Finding &f : u.eval.findings)
+      all.push_back(f);
+  }
+  std::stable_sort(all.begin(), all.end(),
+                   [](const Finding &a, const Finding &b) {
+                     return a.offset < b.offset;
+                   });
+  if (!all.empty()) {
+    os << "findings: " << all.size() << "\n";
+    for (const Finding &f : all)
+      os << formatv("  0x{0:x-} {1}: {2}\n", f.offset, severityName(f.severity),
+                    f.message);
+  }
+}
+
+void printModelCalls(const ModelFile &m, raw_ostream &os) {
+  for (const PickleUnit &u : m.pickles)
+    printPickleCalls(u, os);
+}
+
+void printPickleCalls(const PickleUnit &u, raw_ostream &os) {
+  {
+    os << u.name << ":\n";
+    if (u.report.callees.empty())
+      os << "  (imports nothing)\n";
+    for (const CalleeReport &c : u.report.callees) {
+      os << formatv("  {0,-9} {1}", verdictName(c.verdict), c.name);
+      if (c.calls)
+        os << formatv("  called {0}x", c.calls);
+      else
+        os << "  imported only";
+      os << " at";
+      for (size_t k = 0; k < c.offsets.size() && k < 4; ++k)
+        os << formatv(" 0x{0:x-}", c.offsets[k]);
+      if (c.offsets.size() > 4)
+        os << " ...";
+      if (c.resultDiscarded)
+        os << "  [result unused]";
+      if (c.weightsOnly)
+        os << "  [weights_only]";
+      os << "\n";
+      if (!c.via.empty())
+        os << "      via " << c.via << "\n";
+      for (const std::string &a : c.argSamples)
+        os << "      args " << a << "\n";
+      if (c.verdict != Verdict::Allowed && !c.why.empty())
+        os << "      why: " << c.why << "\n";
+    }
+  }
+}
+
+} // namespace kraftwerk::ml

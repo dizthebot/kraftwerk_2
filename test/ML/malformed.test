@@ -1,0 +1,30 @@
+# Malformed streams give findings, never failures; what could not be
+# decoded keeps the verdict at least "unknown".
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-models.py %t
+# RUN: kraftwerk-model %t/bad-opcode.pkl | FileCheck %s --check-prefix=OPCODE
+# RUN: kraftwerk-model %t/truncated.pkl | FileCheck %s --check-prefix=TRUNC
+# RUN: kraftwerk-model %t/underflow.pkl | FileCheck %s --check-prefix=UNDER
+# RUN: kraftwerk-model %t/bad-get.pkl | FileCheck %s --check-prefix=GET
+# RUN: kraftwerk-model %t/no-stop.pkl | FileCheck %s --check-prefix=NOSTOP
+# RUN: kraftwerk-model %t/oversize-frame.pkl | FileCheck %s --check-prefix=FRAME
+# RUN: kraftwerk-model %t/frame-cross.pkl | FileCheck %s --check-prefix=CROSS
+# RUN: kraftwerk-model %t/mixed-protocol.pkl --emit=python | FileCheck %s --check-prefix=MIXED
+
+# OPCODE: verdict: unknown
+# OPCODE: 0x5 error: unknown opcode byte 0xff: decoding stops here
+
+# TRUNC: 0x2 error: SHORT_BINUNICODE: argument runs past the end of the data
+
+# UNDER: 0x2 error: stack underflow
+
+# GET: 0x2 error: memo slot 5 read before it was set
+
+# NOSTOP: verdict: unknown
+# NOSTOP: pickle ends without STOP
+
+# FRAME: FRAME length 1000 runs past the end of the data (4 bytes left)
+
+# CROSS: findings: 1
+# CROSS-NEXT: SHORT_BINUNICODE crosses the end of its frame (at 0xd)
+
+# MIXED: result = ['text', 42, 1.5, 'unié']

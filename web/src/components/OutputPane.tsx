@@ -24,6 +24,7 @@ function optionsText(o: LiftOptions) {
   if (o.resolve) parts.push('resolve');
   if (o.mba) parts.push('MBA');
   if (o.snapshot) parts.push('snapshot');
+  if (o.evalLoops === false) parts.push('loops kept');
   if (o.devirtualize) parts.push('devirt');
   parts.push(o.optimize ? `-O${o.optLevel}` : 'unoptimized');
   return parts.join(' · ');

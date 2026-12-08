@@ -13,11 +13,14 @@ export interface Segment {
 export interface SessionInfo {
   /** 'dex' for a DEX/APK (then only path, name, format, dexFiles, classes, methods);
    *  'js' for a JavaScript file (path, name, format, module, functions, lines);
-   *  'wasm' for a WebAssembly module. */
-  kind?: 'dex' | 'js' | 'wasm';
+   *  'wasm' for a WebAssembly module;
+   *  'model' for an ML model file (path, name, format, verdict, pickles,
+   *  templates, tensors). */
+  kind?: 'dex' | 'js' | 'wasm' | 'model';
+  verdict?: string; pickles?: number; templates?: number; tensors?: number;
   module?: boolean; lines?: number;
   dexFiles?: number; classes?: number; methods?: number;
-  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK' | 'JAR' | 'CLASS' | 'JavaScript' | 'WebAssembly'; abi: string;
+  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK' | 'JAR' | 'CLASS' | 'JavaScript' | 'WebAssembly' | string; abi: string;
   /** What the loader wants the user to know (fat slice taken, encrypted text). */
   notes?: string[];
   entry: Hex; base: Hex; functions: number; imports: number;
@@ -128,6 +131,10 @@ export interface LiftOptions {
   /** Treat the binary as a memory snapshot: fold loads from writable data
    *  sections when unwritten by the function. */
   snapshot?: boolean;
+  /** Run loops whose state is known (anti-tamper checksums, decryption
+   *  over constant data) and keep only their result; false shows them.
+   *  Default true. */
+  evalLoops?: boolean;
   /** Lift again instead of using the result stored in the project database. */
   fresh?: boolean;
 }
@@ -228,6 +235,10 @@ export const api = {
     req<{ addr: Hex; end: Hex; size: number; instructions: number; name: string }>('POST', '/api/function/create', { addr }),
   /** Define a string (C string, or UTF-16 if it looks like one) at addr. */
   makeString: (addr: Hex) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, type: 'string' }),
+  /** c: an instruction starts here (also in a data section). */
+  makeCode: (addr: Hex) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, type: 'code' }),
+  /** u on an instruction: its bytes become db items. */
+  undefineCode: (addr: Hex, length: number) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, type: 'bytes', length }),
   upload: async (file: File) => {
     const fd = new FormData();
     fd.append('file', file);

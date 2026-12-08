@@ -1,0 +1,17 @@
+# Windows x64: gs is the thread's TEB. Reads through it print as
+# NtCurrentTeb()->Field (offsets of ksamd64.inc), also through the self
+# pointer (TEB+0x30) and into the PEB (TEB+0x60). Self-contained C
+# declares TEB64 and NtCurrentTeb, and compiles.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/teb.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"tls_array","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=TLS
+# TLS: return NtCurrentTeb()->ThreadLocalStoragePointer;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"being_debugged","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=DBG
+# DBG: return NtCurrentTeb()->ProcessEnvironmentBlock->BeingDebugged;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"peb_via_self","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=SELF
+# SELF: return NtCurrentTeb()->ProcessEnvironmentBlock;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"being_debugged","abi":"win64","view":"c","self_contained":true}' | grep -v '^;' > %t.dbg.c
+# RUN: FileCheck %s --check-prefix=DECL < %t.dbg.c
+# DECL: struct _TEB64 {
+# DECL: TEB64 *NtCurrentTeb(void);
+# RUN: clang --target=x86_64-windows-msvc -fsyntax-only -Wno-int-conversion -Werror %t.dbg.c

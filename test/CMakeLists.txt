@@ -5,7 +5,7 @@ configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.cfg.py
 )
 
-set(KRAFTWERK_TEST_DEPENDS kraftwerk-opt kraftwerk-lift kraftwerk-server kraftwerk-dex kraftwerk-js)
+set(KRAFTWERK_TEST_DEPENDS kraftwerk-opt kraftwerk-lift kraftwerk-server kraftwerk-dex kraftwerk-js kraftwerk-model)
 if(KRAFTWERK_HAVE_UNICORN)
   list(APPEND KRAFTWERK_TEST_DEPENDS kraftwerk-flagcheck)
   if(NOT WIN32)

@@ -1,0 +1,8 @@
+# The function holding an address: only one whose walk reaches it. A thunk
+# jumping far away does not hold the bytes in between (F5 and the listing
+# used the function it named).
+# RUN: clang -O1 -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -Wl,--section-start=.text=0x401000 %S/../Inputs/sparse-extent.c -o %t.elf
+# RUN: kraftwerk-server %t.elf --tool=function_info --tool-args='{"addr":"0x401001"}' | FileCheck %s --check-prefix=OWN
+# OWN: function thunk at 0x401000, extent 0x401000..0x{{[0-9a-f]+}}, 3 instructions
+# RUN: kraftwerk-server %t.elf --tool=function_info --tool-args='{"addr":"0x408000"}' | FileCheck %s --check-prefix=GAP
+# GAP-NOT: function thunk

@@ -515,31 +515,73 @@ void Session::setDataType(uint64_t addr, unsigned size) {
       }
   }
   if (size != 0 && size != 1 && size != 2 && size != 4 && size != 8 &&
-      size != kStringType && size != kWideStringType)
+      size != kStringType && size != kWideStringType && size != kCodeType)
     return;
+  setDataTypes({{addr, size}});
+}
+
+void Session::setDataTypes(const std::vector<std::pair<uint64_t, unsigned>> &items) {
   {
     std::lock_guard<std::mutex> g(mu);
-    if (!size)
-      userDataTypes.erase(addr);
-    else
-      userDataTypes[addr] = size;
+    for (auto [addr, size] : items)
+      if (!size)
+        userDataTypes.erase(addr);
+      else
+        userDataTypes[addr] = size;
   }
   std::lock_guard<std::mutex> g(dbMu);
   if (!db)
     return;
-  sqlite3_stmt *st = nullptr;
-  if (!size) {
-    sqlite3_prepare_v2(db, "DELETE FROM data_types WHERE addr=?", -1, &st,
-                       nullptr);
-    sqlite3_bind_int64(st, 1, int64_t(addr));
-  } else {
-    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO data_types VALUES(?,?)",
-                       -1, &st, nullptr);
-    sqlite3_bind_int64(st, 1, int64_t(addr));
-    sqlite3_bind_int64(st, 2, int64_t(size));
+  dbExec("BEGIN;");
+  for (auto [addr, size] : items) {
+    sqlite3_stmt *st = nullptr;
+    if (!size) {
+      sqlite3_prepare_v2(db, "DELETE FROM data_types WHERE addr=?", -1, &st, nullptr);
+      sqlite3_bind_int64(st, 1, int64_t(addr));
+    } else {
+      sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO data_types VALUES(?,?)", -1, &st, nullptr);
+      sqlite3_bind_int64(st, 1, int64_t(addr));
+      sqlite3_bind_int64(st, 2, int64_t(size));
+    }
+    sqlite3_step(st);
+    sqlite3_finalize(st);
   }
-  sqlite3_step(st);
-  sqlite3_finalize(st);
+  dbExec("COMMIT;");
+}
+
+void Session::undefineCode(uint64_t addr, unsigned length) {
+  std::vector<std::pair<uint64_t, unsigned>> items;
+  for (unsigned k = 0; k < std::min(length, 16u); ++k)
+    items.push_back({addr + k, 1});
+  setDataTypes(items);
+}
+
+void Session::makeCode(uint64_t addr) {
+  auto img = image();
+  std::vector<std::pair<uint64_t, unsigned>> items{{addr, kCodeType}};
+  // Along the fallthrough: user items the instructions cover go (the
+  // first instruction's always; later ones while they lie on user bytes).
+  uint64_t a = addr;
+  for (unsigned n = 0; n < 256; ++n) {
+    Insn in = disasm.decode(*img, a);
+    if (!in.length || in.kind == Insn::Kind::Invalid)
+      break;
+    bool covered = false;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      for (auto it = userDataTypes.lower_bound(a); it != userDataTypes.end() && it->first < a + in.length; ++it)
+        if (it->first != addr) {
+          items.push_back({it->first, 0});
+          covered = true;
+        }
+    }
+    if (n && !covered)
+      break;
+    if (in.endsFlow())
+      break;
+    a += in.length;
+  }
+  setDataTypes(items);
 }
 
 std::optional<unsigned> Session::dataTypeAt(uint64_t addr) const {
@@ -668,7 +710,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 13; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width
+  constexpr int kLiftFormat = 14; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -960,10 +1002,24 @@ std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
       funcs.begin(), funcs.end(), addr,
       [](uint64_t a, const FunctionInfo &f) { return a < f.addr; });
   // Walk back a few entries: extents can overlap (shared tails).
+  auto img = image();
   for (int i = 0; i < 8 && it != funcs.begin(); ++i) {
     --it;
-    if (addr >= it->addr && addr < it->addr + std::max<uint64_t>(it->size, 1))
-      return it->addr;
+    if (addr < it->addr || addr >= it->addr + std::max<uint64_t>(it->size, 1))
+      continue;
+    // A sparse extent (a tail jump far away: obfuscated thunks span
+    // megabytes with a few dozen instructions) holds only what its walk
+    // reaches.
+    if (it->size > uint64_t(it->instructions) * 16 + 64) {
+      FunctionExtent ext = disasm.walk(*img, it->addr, 5000);
+      auto at = ext.instructions.upper_bound(addr);
+      if (at == ext.instructions.begin())
+        continue;
+      --at;
+      if (addr - *at >= std::max(1u, disasm.decode(*img, *at).length))
+        continue;
+    }
+    return it->addr;
   }
   return std::nullopt;
 }
@@ -1052,8 +1108,13 @@ std::vector<Xref> Session::xrefsTo(uint64_t addr) {
 
 std::vector<StringRefInfo> Session::strings() {
   std::lock_guard<std::mutex> g(indexMu);
+  buildStrings();
+  return strs;
+}
+
+void Session::buildStrings() {
   if (stringsBuilt)
-    return strs;
+    return;
   strs.clear();
   auto img = image();
   auto printable = [](uint8_t c) {
@@ -1092,12 +1153,12 @@ std::vector<StringRefInfo> Session::strings() {
   for (size_t i = 0; i < strs.size(); ++i)
     strIndex.emplace(strs[i].addr, i);
   stringsBuilt = true;
-  return strs;
 }
 
 std::optional<StringRefInfo> Session::stringAt(uint64_t addr) {
-  strings();
+  // Not strings(): that copies every string (a dump has millions).
   std::lock_guard<std::mutex> g(indexMu);
+  buildStrings();
   auto it = strIndex.find(addr);
   if (it == strIndex.end())
     return std::nullopt;
@@ -1182,7 +1243,11 @@ std::vector<Insn> Session::listingBefore(uint64_t addr, unsigned count) {
 std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
                                    uint64_t stop) {
   auto img = image();
-  strings(); // build the string index before taking the lock below
+  {
+    // The string index, built before the lock below is taken.
+    std::lock_guard<std::mutex> g(indexMu);
+    buildStrings();
+  }
   std::vector<Insn> out;
   const BinaryImage::Segment *seg = nullptr;
   auto segFor = [&](uint64_t a) -> const BinaryImage::Segment * {
@@ -1214,9 +1279,13 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
     return it != userDataTypes.end() && it->first < hi;
   };
   uint64_t a = addr;
+  // In a data section: decoding from a code mark (c) to the end of its flow.
+  bool codeRun = false;
   while (out.size() < count && a < stop) {
-    if (!seg || a < seg->addr || a >= seg->addr + seg->bytes.size())
+    if (!seg || a < seg->addr || a >= seg->addr + seg->bytes.size()) {
       seg = segFor(a);
+      codeRun = false;
+    }
     if (!seg) {
       // An unmapped gap: go on with the next segment.
       const BinaryImage::Segment *next = nullptr;
@@ -1232,9 +1301,13 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
     const uint8_t *p = seg->bytes.data() + (a - seg->addr);
     uint64_t avail = segEnd - a;
 
+    std::optional<unsigned> userTy = dataTypeAt(a);
+    if (userTy == kCodeType)
+      codeRun = true;
+    else if (userTy)
+      codeRun = false;
     // A string the user defined (a), up to its terminator.
-    if (auto ty = dataTypeAt(a);
-        ty && !seg->executable && (*ty == kStringType || *ty == kWideStringType)) {
+    if (auto ty = userTy; ty && (*ty == kStringType || *ty == kWideStringType)) {
       bool wide = *ty == kWideStringType;
       unsigned unit = wide ? 2 : 1;
       std::string text;
@@ -1261,7 +1334,7 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
       continue;
     }
     // A data item the user defined (d cycles db/dw/dd/dq, u undefines).
-    if (auto size = dataTypeAt(a); size && !seg->executable && *size <= avail) {
+    if (auto size = userTy; size && *size <= 8 && *size <= avail) {
       Insn d;
       d.addr = a;
       d.kind = Insn::Kind::Data;
@@ -1304,8 +1377,23 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
       a += len;
       continue;
     }
-    if (seg->executable) {
+    if (seg->executable || codeRun) {
       Insn in = disasm.decode(*img, a);
+      // A user item starts inside: it wins (the sweep lines up there).
+      if (in.length > 1 && userItemIn(a, a + in.length)) {
+        Insn d;
+        d.addr = a;
+        d.kind = Insn::Kind::Data;
+        d.length = 1;
+        d.mnemonic = "db";
+        d.text = llvm::formatv("db 0x{0:x-2}", p[0]).str();
+        d.bytes = {p[0]};
+        out.push_back(std::move(d));
+        a += 1;
+        continue;
+      }
+      if (!seg->executable && in.endsFlow())
+        codeRun = false;
       a += in.length;
       out.push_back(std::move(in));
       continue;

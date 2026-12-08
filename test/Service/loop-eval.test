@@ -1,0 +1,23 @@
+# A loop over constant data (an integrity check) is run at lift time: the
+# sum over the read-only table decides the comparison. Over writable data
+# it stays a loop, unless the binary is lifted as a snapshot. A register
+# read after a call that the callee does not set (xmm0 after a function
+# returning in rax) is an opaque value, not the constant poison folds to.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-vectorize -fno-unroll-loops %S/../Inputs/loop-eval.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"checked","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=RO
+# RO: uint64_t checked(uint64_t rcx) {
+# RO-NEXT: return (rcx + 1) & 0xffffffff;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"checked_writable","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=RW
+# RW: {{for|while|do}}
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"checked_writable","abi":"win64","view":"c","returns":"rax","snapshot":true}' | FileCheck %s --check-prefix=SNAP
+# SNAP: uint64_t checked_writable(uint64_t rcx) {
+# SNAP-NEXT: return (rcx + 1) & 0xffffffff;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"store_xmm0","abi":"win64","view":"c","returns":"rax"}' | FileCheck %s --check-prefix=XMM
+# XMM: uint64_t ret = ticks();
+# XMM-NEXT: unsigned __int128 xmm0_after = xmm0_after_ticks();
+# XMM-NEXT: g_{{[0-9a-f]+}} = (uint64_t)xmm0_after;
+# Off (eval_loops false): the check stays visible as a loop.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"checked","abi":"win64","view":"c","returns":"rax","eval_loops":false}' | FileCheck %s --check-prefix=KEPT
+# KEPT: uint64_t checked(uint64_t rcx) {
+# KEPT: {{for|while|do}}

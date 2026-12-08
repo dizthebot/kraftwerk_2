@@ -1,0 +1,22 @@
+# REQUIRES: numpy
+# NumPy files: plain arrays hold no code, object arrays are pickles.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-models.py %t
+# RUN: kraftwerk-model %t/plain.npy | FileCheck %s --check-prefix=PLAIN
+# RUN: kraftwerk-model %t/short.npy | FileCheck %s --check-prefix=SHORT
+# RUN: kraftwerk-model %t/object.npy | FileCheck %s --check-prefix=OBJECT
+# RUN: kraftwerk-model %t/arrays.npz | FileCheck %s --check-prefix=NPZ
+
+# PLAIN: format: NumPy .npy
+# PLAIN: npy header: {'descr': '<f8', 'fortran_order': False, 'shape': (12,), }
+# PLAIN: verdict: no code (no pickle in the file)
+
+# SHORT: error: array data is 88 bytes, the header says 96
+
+# OBJECT: npy object array: {{.*}} dangerous
+# OBJECT: dangerous posix.system
+# OBJECT-NOT: weights_only
+# OBJECT: object array: the data is a pickle
+
+# NPZ: format: NumPy .npz
+# NPZ: b.npy: {{.*}} dangerous
+# NPZ: verdict: dangerous

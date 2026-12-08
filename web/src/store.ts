@@ -11,6 +11,7 @@ import { demangledOf } from './demangle';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 import { loadJsSession, refreshJsView } from './components/JsPanes';
 import { loadWasmSession } from './components/WasmPanes';
+import { loadModelSession } from './components/ModelPanes';
 
 export type ThemeName =
   | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'classic'
@@ -238,6 +239,14 @@ export async function loadSession(session: SessionInfo | null) {
   if (!session) return;
   // Lift options are remembered across binaries: an ABI of the other
   // architecture falls back to none.
+  if (session.kind === 'model') {
+    await loadModelSession(session.name);
+    try {
+      const saved = await api.getExtra('agent');
+      if (saved && Array.isArray(saved.chat)) setState({ chat: saved.chat, agentItems: saved.items ?? [] });
+    } catch { /* none */ }
+    return;
+  }
   if (session.kind === 'wasm') {
     await loadWasmSession(session.name);
     try {
@@ -331,11 +340,15 @@ export async function navigate(addr: bigint, record = true) {
   const s = state;
   if (record && s.cursor !== null && s.cursor !== addr)
     setState({ history: [...s.history.slice(-200), s.cursor], future: [] });
-  setState({ cursor: addr });
+  const f = state.func;
+  // Inside: one of its instructions (its end is the highest one reached;
+  // a far tail jump makes that range span megabytes of other code).
+  const inside = f && addr >= big(f.addr) && addr < big(f.end) && f.instructions.includes(hex(addr));
+  // Outside the shown function: forget it at once, so F5 lifts the new
+  // place (not the old function) while the server looks the new one up.
+  setState(inside ? { cursor: addr } : { cursor: addr, func: null });
   window.clearTimeout(saveCursorTimer);
   saveCursorTimer = window.setTimeout(() => { api.setExtra('cursor', hex(addr)).catch(() => {}); }, 1000);
-  const f = state.func;
-  const inside = f && addr >= big(f.addr) && addr < big(f.end);
   if (!inside) {
     try {
       const func = await api.functionAt(addr);
@@ -440,7 +453,7 @@ export function nameOf(addr: bigint): string | undefined {
 const liftCache = new Map<string, LiftResult>();
 
 function liftKey(addr: bigint, o: LiftOptions) {
-  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${state.session?.loader ? 'L' : ''}`;
+  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${o.evalLoops === false ? 'noL' : ''}|${state.session?.loader ? 'L' : ''}`;
 }
 
 export function clearLiftCache() { liftCache.clear(); }

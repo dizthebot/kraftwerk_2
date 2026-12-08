@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/LoopEvaluation.h"
 #include "kraftwerk/VM/Devirtualize.h"
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/ArgNotes.h"
@@ -2629,6 +2630,57 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
 
 /// `kraftwerk.field` metadata on a named field address: the record and the
 /// field ("_STARTUPINFOW", "dwFlags"), for the pseudo C's constant names.
+/// A caller-saved register read after a call the callee does not set (a
+/// result register it leaves, xmm0 after a function returning in rax): what
+/// the callee's own calls left there, unknown. Poison lets LLVM drop junk
+/// built on it, but a value that reaches memory or the return would print as
+/// a made-up constant (poison folds to 0): such a value becomes an opaque
+/// `<reg>_after_<callee>()` instead, one per call (inaccessible memory only,
+/// so neither merged nor in the way of other folds). Null if not observable.
+static llvm::Value *clobberedAfterCall(llvm::IRBuilder<> &b, llvm::ExtractValueInst *ev,
+                                       const common::ArchInfo &arch, llvm::StringRef callee) {
+  if (ev->use_empty() || !ev->getType()->isIntegerTy())
+    return nullptr;
+  // Observable: reaches a store's value or a return through arithmetic.
+  llvm::SmallVector<std::pair<llvm::Value *, unsigned>, 16> work{{ev, 0}};
+  llvm::SmallPtrSet<llvm::Value *, 32> seen;
+  bool observable = false;
+  while (!work.empty() && !observable) {
+    auto [v, depth] = work.pop_back_val();
+    if (!seen.insert(v).second || depth > 8)
+      continue;
+    for (llvm::User *u : v->users()) {
+      if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u)) {
+        if (st->getValueOperand() == v)
+          observable = true;
+      } else if (llvm::isa<llvm::ReturnInst>(u)) {
+        observable = true;
+      } else if (llvm::isa<llvm::CastInst, llvm::BinaryOperator, llvm::SelectInst, llvm::PHINode,
+                           llvm::InsertValueInst, llvm::ExtractValueInst>(u)) {
+        work.push_back({u, depth + 1});
+      }
+      if (observable)
+        break;
+    }
+  }
+  if (!observable)
+    return nullptr;
+  std::string reg = arch.valueName(ev->getIndices()[0]);
+  std::string fname = reg + "_after_" + (callee.empty() ? std::string("call") : callee.str());
+  for (char &ch : fname)
+    if (!(std::isalnum((unsigned char)ch) || ch == '_'))
+      ch = '_';
+  llvm::Module &m = *b.GetInsertBlock()->getModule();
+  auto fty = llvm::FunctionType::get(ev->getType(), false);
+  llvm::FunctionCallee f = m.getOrInsertFunction(fname, fty);
+  if (auto *fn = llvm::dyn_cast<llvm::Function>(f.getCallee())) {
+    fn->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly());
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+  }
+  return b.CreateCall(f, {}, reg + "_after");
+}
+
 /// How a record object's fields are named: "." for an object, "->" for one
 /// reached through a pointer (kraftwerk.pointer_object: SharedUserData).
 static const char *memberSep(const llvm::GlobalVariable *gv) {
@@ -3038,6 +3090,9 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       r = state(i);
     else if (ci.calleeSavedLow64.test(i) && ev->getType()->isIntegerTy(128))
       r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());
+    else if (llvm::Value *k = clobberedAfterCall(
+                 b, ev, *ci.arch, nc->getCalledFunction() ? nc->getCalledFunction()->getName() : ""))
+      r = k;
     else
       r = llvm::PoisonValue::get(ev->getType());
     if (r->getType() != ev->getType())
@@ -3507,6 +3562,78 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
                                                llvm::Type::getInt64Ty(m.getContext()), kSharedUserData))}));
         globals.push_back({kSharedUserData, rec, gv});
       }
+    // Windows x64: the thread's TEB at gs (NtCurrentTeb()), also through
+    // its self pointer (TEB+0x30), and the PEB it points to (TEB+0x60).
+    // Matched symbolically, at made-up kernel-space bases no image or dump
+    // occupies; printed through pointers: NtCurrentTeb()->Field,
+    // NtCurrentTeb()->ProcessEnvironmentBlock->BeingDebugged.
+    constexpr uint64_t kTebBase = 0xffff900000000000ull, kPebBase = 0xffffa00000000000ull;
+    llvm::GlobalVariable *tebGv = nullptr, *pebGv = nullptr;
+    llvm::GlobalVariable *gsVar = m.getGlobalVariable("__kraftwerk_gsbase");
+    if (windows && gsVar && !gsVar->use_empty()) {
+      auto object = [&](const char *type, const char *name, uint64_t base) -> llvm::GlobalVariable * {
+        const RecordType *rec = db.recordForType(type);
+        if (!rec || rec->fields.empty())
+          return nullptr;
+        llvm::GlobalVariable *gv = m.getGlobalVariable(name);
+        if (!gv)
+          gv = new llvm::GlobalVariable(
+              m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), rec->size), false,
+              llvm::GlobalValue::ExternalLinkage, nullptr, name);
+        gv->setMetadata("kraftwerk.struct",
+                        llvm::MDNode::get(m.getContext(),
+                                          {llvm::MDString::get(m.getContext(), rec->fieldAt(0))}));
+        gv->setMetadata("kraftwerk.pointer_object", llvm::MDNode::get(m.getContext(), {}));
+        globals.push_back({base, rec, gv});
+        return gv;
+      };
+      tebGv = object("TEB64", "NtCurrentTeb()", kTebBase);
+      if (tebGv)
+        pebGv = object("PEB", "NtCurrentTeb()->ProcessEnvironmentBlock", kPebBase);
+    }
+    // The symbolic address of a pointer or integer: TEB / PEB based.
+    std::function<std::optional<uint64_t>(llvm::Value *, int)> symAddr, symPtr;
+    symAddr = [&](llvm::Value *v, int depth) -> std::optional<uint64_t> {
+      if (!tebGv || depth > 8)
+        return std::nullopt;
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+        if (ld->getPointerOperand() == gsVar)
+          return kTebBase;
+        if (!ld->getType()->isIntegerTy(64))
+          return std::nullopt;
+        auto at = symPtr(ld->getPointerOperand(), depth + 1);
+        if (at == kTebBase + 0x30)
+          return kTebBase; // NtTib.Self
+        if (at == kTebBase + 0x60 && pebGv)
+          return kPebBase; // ProcessEnvironmentBlock
+        return std::nullopt;
+      }
+      if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::Add)
+        for (int k = 0; k < 2; ++k)
+          if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1 - k)))
+            if (auto b = symAddr(bo->getOperand(k), depth + 1))
+              return *b + c->getSExtValue();
+      if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(v))
+        return symPtr(pi->getOperand(0), depth + 1);
+      return std::nullopt;
+    };
+    symPtr = [&](llvm::Value *p, int depth) -> std::optional<uint64_t> {
+      if (!tebGv || depth > 8)
+        return std::nullopt;
+      if (p == tebGv)
+        return kTebBase;
+      if (pebGv && p == pebGv)
+        return kPebBase;
+      if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(p))
+        return symAddr(itp->getOperand(0), depth + 1);
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(p)) {
+        llvm::APInt off(64, 0);
+        if (gep->accumulateConstantOffset(m.getDataLayout(), off))
+          if (auto b = symPtr(gep->getPointerOperand(), depth + 1))
+            return *b + off.getSExtValue();
+      }
+      return std::nullopt;
+    };
     // Each named address once, at the top of the entry block (it dominates
     // every use; one instruction per name, not "Field" "Field1" ...).
     std::map<std::tuple<llvm::Value *, int64_t, std::string>, llvm::Instruction *> entryAddrs;
@@ -3532,6 +3659,12 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
     for (llvm::Instruction &i : llvm::instructions(f))
       for (llvm::Use &u : i.operands()) {
         auto addr = constAddr(u.get());
+        // TEB / PEB fields: only where the address is used as a pointer.
+        if (!addr && tebGv && u.get()->getType()->isPointerTy() && u.get() != tebGv && u.get() != pebGv &&
+            !(llvm::isa<llvm::GetElementPtrInst>(u.get()) &&
+              llvm::cast<llvm::GetElementPtrInst>(u.get())->getPointerOperand()->getName().starts_with("NtCurrentTeb()")))
+          if (auto sa = symPtr(u.get(), 0); sa && *sa >= kTebBase)
+            addr = sa;
         if (!addr || llvm::isa<llvm::PHINode>(i))
           continue;
         for (const GlobalObj &g : globals) {
@@ -4585,6 +4718,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         r = state(i);
       else if (ci.calleeSavedLow64.test(i) && ev->getType()->isIntegerTy(128))
         r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());
+      else if (llvm::Value *k = clobberedAfterCall(b, ev, archI, name))
+        r = k;
       else if (!s && !ev->use_empty())
         r = b.CreateFreeze(llvm::PoisonValue::get(ev->getType()));
       else
@@ -4621,6 +4756,19 @@ unsigned eliminateDeadStackStores(llvm::Module &m) {
       };
       std::vector<Range> reads;
       std::vector<std::pair<llvm::StoreInst *, Range>> writes;
+      // Stack slots the stack's own address (as an integer) is stored in:
+      // harmless while nothing reads them back.
+      std::vector<Range> addrSlots;
+      auto stackSlot = [&](llvm::Value *p) -> std::optional<int64_t> {
+        if (p == alloca)
+          return 0;
+        if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(p); g && g->getPointerOperand() == alloca) {
+          llvm::APInt off(64, 0);
+          if (g->accumulateConstantOffset(dl, off))
+            return off.getSExtValue();
+        }
+        return std::nullopt;
+      };
 
       // Verify any ptrtoint(stack) is strictly mixed by non-pointer integer
       // arithmetic (xor/mul) before any store, and never reaches inttoptr or
@@ -4638,8 +4786,16 @@ unsigned eliminateDeadStackStores(llvm::Module &m) {
             if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u)) {
               // Only allow storing an already-hashed (xor/mul) value into a
               // non-stack address, never the raw pointer or pointer + const.
-              if (st->getPointerOperand() == v || !mixed)
+              if (st->getPointerOperand() == v)
                 return false;
+              if (!mixed) {
+                // Into the stack itself: escapes only if read back.
+                auto at = stackSlot(st->getPointerOperand());
+                if (!at)
+                  return false;
+                int64_t sz = int64_t(dl.getTypeStoreSize(st->getValueOperand()->getType()));
+                addrSlots.push_back({*at, *at + sz});
+              }
               continue;
             }
             if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
@@ -4708,6 +4864,10 @@ unsigned eliminateDeadStackStores(llvm::Module &m) {
         pointerEscapes = true;
         break;
       }
+      for (const Range &a : addrSlots)
+        for (const Range &rd : reads)
+          if (a.lo < rd.hi && rd.lo < a.hi)
+            pointerEscapes = true;
       if (pointerEscapes)
         continue;
       for (auto &[st, wr] : writes) {
@@ -5337,6 +5497,20 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       clean2 |= trimTrailingUndefSubCalls(*optMod) > 0;
       if (clean2)
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
+      // Loops whose state is known (integrity checksums over the code,
+      // decryption over constant data): computed now.
+      for (int round = 0; req.evalLoops && round < 4; ++round) {
+        std::vector<std::string> notes;
+        unsigned n = service::evaluateConstantLoops(*optMod, image, &notes);
+        for (std::string &note : notes)
+          res.diagnostics.push_back({0, "note", std::move(note)});
+        if (!n)
+          break;
+        optimizeModule(*optMod, *tm, req.llvmOptLevel);
+        // What the loop wrote to the stack and nobody reads.
+        if (eliminateDeadStackStores(*optMod))
+          optimizeModule(*optMod, *tm, req.llvmOptLevel);
+      }
     }
     // Readability, always (exact and cheap): truncated arithmetic narrowed,
     // split sign extensions joined, and expressions / conditions over at
@@ -5362,8 +5536,15 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       for (int round = 0; round < 3; ++round) {
         unsigned n = simplifyLLVMMBA(*optMod, &examples);
         unsigned k = proveConstantConditions(*optMod, &examples, base);
-        if (!n && !k)
+        // A loop whose last unknown branch was an opaque predicate.
+        std::vector<std::string> loopNotes;
+        unsigned e = csig && req.evalLoops ? service::evaluateConstantLoops(*optMod, image, &loopNotes) : 0;
+        for (std::string &note : loopNotes)
+          res.diagnostics.push_back({0, "note", std::move(note)});
+        if (!n && !k && !e)
           break;
+        if (e)
+          eliminateDeadStackStores(*optMod);
         total += n;
         opaque += k;
         optimizeModule(*optMod, *tm, req.llvmOptLevel);

@@ -265,7 +265,8 @@ std::string liftToolText(ToolContext &ctx, const json::Object &a) {
                      argBool(a, "callee_arity", true),
                      argStr(a, "returns", "rax")).str() +
                      (argBool(a, "devirtualize", false) ? ":devirt" : "") +
-                     (snapOpt.has_value() ? (*snapOpt ? ":snap" : ":nosnap") : "");
+                     (snapOpt.has_value() ? (*snapOpt ? ":snap" : ":nosnap") : "") +
+                     (argBool(a, "eval_loops", true) ? "" : ":noloops");
                  if (auto stored = ctx.session.cachedLift(key))
                    return *stored;
                  std::set<uint64_t> deps{addr};
@@ -300,6 +301,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   req.devirtualize = argBool(a, "devirtualize", false);
   req.snapshot = a.getBoolean("snapshot");
   req.mba = argBool(a, "mba", false);
+  req.evalLoops = argBool(a, "eval_loops", true);
   req.returnRax = argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
   req.cancel = ctx.cancel;
   {
@@ -1075,12 +1077,15 @@ std::vector<Tool> makeTools() {
                }});
 
   t.push_back({"define_data",
-               "Define a data item in a data section (d / a / u): "
+               "Define an item of the listing (d / a / u / c): "
                "\"db\", \"dw\", \"dd\", \"dq\", \"string\" (to its "
-               "terminator; UTF-16 when it looks like one) or \"undefine\" "
-               "(back to the automatic view). Shown in the user's listing.",
+               "terminator; UTF-16 when it looks like one), \"undefine\" "
+               "(an instruction becomes bytes: junk after a jump; a data "
+               "item goes back to the automatic view) or \"code\" (an "
+               "instruction starts here, also in a data section). Shown in "
+               "the user's listing; the lifter follows flow and ignores it.",
                schema({{"addr", prop("string", kAddrDesc)},
-                       {"type", prop("string", "db, dw, dd, dq, string or undefine")}},
+                       {"type", prop("string", "db, dw, dd, dq, string, undefine or code")}},
                       {"addr", "type"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
@@ -1090,19 +1095,26 @@ std::vector<Tool> makeTools() {
                                  : ty == "dd"     ? 4
                                  : ty == "dq"     ? 8
                                  : ty == "string" ? Session::kStringType
+                                 : ty == "code"   ? Session::kCodeType
                                  : ty == "undefine"
                                      ? 0
                                      : ~0u;
                  if (code == ~0u)
-                   throw ToolError{"type is one of db, dw, dd, dq, string, undefine"};
+                   throw ToolError{"type is one of db, dw, dd, dq, string, undefine, code"};
                  auto img = ctx.session.image();
-                 bool data = false;
+                 bool mapped = false;
                  for (const auto &sg : img->segments())
                    if (addr >= sg.addr && addr < sg.addr + sg.bytes.size())
-                     data = !sg.executable;
-                 if (!data)
-                   throw ToolError{hex(addr) + " is not in a data section"};
-                 ctx.session.setDataType(addr, code);
+                     mapped = true;
+                 if (!mapped)
+                   throw ToolError{hex(addr) + " is not in the image"};
+                 std::vector<Insn> at = ctx.session.listing(addr, 1);
+                 if (code == Session::kCodeType)
+                   ctx.session.makeCode(addr);
+                 else if (code == 0 && !at.empty() && at[0].addr == addr && at[0].kind != Insn::Kind::Data)
+                   ctx.session.undefineCode(addr, at[0].length);
+                 else
+                   ctx.session.setDataType(addr, code);
                  if (ctx.emit)
                    ctx.emit("annotate", json::Object{{"addr", hex(addr)}});
                  return disasmLines(ctx, addr, 1);
@@ -1182,6 +1194,7 @@ std::vector<Tool> makeTools() {
                                             {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
+                       {"eval_loops", prop("boolean", "run loops whose state is known (anti-tamper checksums over the code, decryption over constant data) and keep only their result (default true; false shows them)")},
                        {"devirtualize", prop("boolean", "evaluate the function through an interpreter it runs over constant bytecode (VM devirtualization; the trace shows as vm.insn in the mach view)")},
                        {"snapshot", prop("boolean", "treat the binary as a memory snapshot: fold loads from writable data sections (.data) when unwritten by the function")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
@@ -1556,7 +1569,7 @@ std::vector<Tool> makeTools() {
                  // The variables of the pseudo C as the printer names them.
                  // (the lift's options as the caller lifted it)
                  json::Object la{{"addr", hex(addr)}, {"view", "c"}};
-                 for (const char *k : {"abi", "resolve", "mba", "devirtualize", "snapshot", "callee_arity", "returns"})
+                 for (const char *k : {"abi", "resolve", "mba", "devirtualize", "snapshot", "callee_arity", "returns", "eval_loops"})
                    if (const json::Value *v = a.get(k))
                      la[k] = *v;
                  std::map<std::string, std::string> stored = ctx.session.varNames(addr), cur;

@@ -1,6 +1,6 @@
 # Kraftwerk for ML model files: pickle, GGUF and friends (plan)
 
-Status: planned (not started). Read with `docs/design.md`, `docs/webui.md`
+Status: M1 (pickle), M2 (GGUF) and M3 (Studio) done, see "M1/M2/M3 as built" at the end; M4 open. Read with `docs/design.md`, `docs/webui.md`
 and one of the existing non-native front ends (`docs/wasm-design.md`,
 `docs/dex-design.md`) for how a format gets its own session, panes and
 agent tools.
@@ -252,7 +252,206 @@ models, HDF5 (`.h5` Keras files), TensorFlow SavedModel graphs.
 
 ## Open decisions
 
-- Order: M1 (pickle) before M2 (GGUF), as recommended, or GGUF first?
-- One `ModelSession` for all formats, or a session per format?
+- Order: settled, M1 (pickle) first as recommended (2026-12-08).
+- One `ModelSession` for all formats, or a session per format? (decide at
+  M3; `analyzeModelFile` already sniffs every format behind one entry
+  point, which suits one session.)
 - Do verdicts block anything (e.g. the agent refusing to suggest loading),
-  or only report?
+  or only report? So far they only report; `kraftwerk-model --fail-on=`
+  gives an exit status for CI, opt-in.
+
+## M1 as built (2026-12-08)
+
+- **Library** `lib/ML` (`KraftwerkML`, links zlib only):
+  - `Pickle.cpp`: opcode table (all 68 opcodes, protocols 0-5) and decoder.
+    Arguments are read exactly as pickletools reads them (escape_decode for
+    `STRING`/`GLOBAL` lines, raw-unicode-escape, surrogatepass UTF-8 kept
+    as WTF-8, `00`/`01` booleans, two's complement longs as `APInt`).
+    Framing checks: FRAME past the end, opcodes crossing a frame end, a
+    new frame before the current one ends, STOP inside a frame. Protocol
+    above 5, PROTO not first, opcodes above the declared protocol. A
+    `BuildHook` lets a caller skip raw bytes after a BUILD (joblib).
+  - `PickleEval.cpp`: the abstract Unpickler (stack, mark stack with
+    Python's quirks such as POP on an empty stack popping a mark, exact
+    memo). Folds calls whose result is known: `getattr` on a module or
+    import (dotted names), `__import__`/`importlib.import_module`,
+    `operator.attrgetter(...)(obj)`, `operator.add`/`concat` on str or
+    bytes, `str.join`, `chr`, `_codecs.encode(s, "latin1")` (protocol 2
+    bytes), `codecs.decode` (rot13, hex, base64, latin1, utf-8),
+    `base64.b64decode`/`binascii.a2b_base64`/`unhexlify`/`bytes.fromhex`.
+    `torch._tensor._rebuild_from_type_v2(func, type, args, state)` records
+    the inner `func(*args)` call. Reachability from the loaded object marks
+    payloads run only for their effect ("result unused"). BUILD on an
+    import (attribute writes on a class or module) is its own finding.
+    Values live in a `ValueArena` that unlinks them on release (memo
+    cycles, a million nested lists); printing has a character budget (memo
+    sharing can describe exponentially large trees).
+  - Pseudo-Python: a statement per call that is not allowed or whose
+    result is unused, memo slots as `_N`, folded calls printed as their
+    value with `# = ...`; torch rebuilds as `tensor(float32[64, 64], data/0)`
+    and `Parameter(...)`; long dicts and filled `OrderedDict`s one entry
+    per line.
+  - `PickleVerdict.cpp`: allowed / dangerous / unknown lists, Python 2
+    module names mapped (`__builtin__`, `copy_reg`, ...), any dunder part
+    of a dotted name is dangerous, sklearn and `torch.nn.modules` classes
+    (capitalized, undotted names) allowed. `weights_only` is an
+    approximation: torch's default allowed globals (no `add_safe_globals`,
+    no NumPy), computed (getattr) names rejected, INST/OBJ/EXT rejected.
+  - `ModelFile.cpp`: sniffing and containers. Own zip reader with zip64
+    (big checkpoints) that keeps the layout: local vs central name and
+    method, duplicate names, encrypted entries, bytes in no entry (a
+    pickle there is decoded and judged, marked "not read by the loader"),
+    a pickle that also parses as a zip. PyTorch zip: `version`,
+    `byteorder`, storages referenced by `data.pkl` checked against
+    `<prefix>/data/<key>` entries and their sizes, several `data.pkl`,
+    extra `.pkl` entries, TorchScript `code/` counted (not analyzed yet).
+    Legacy torch: the five pickles, storages skipped by their element
+    counts and types, anything after them decoded and flagged. Plain
+    files: every concatenated pickle, trailing bytes. NumPy `.npy` (1.x,
+    2.x, 3.x headers; object arrays are pickles; data size vs header),
+    `.npz`. joblib: plain, zlib and gzip; the raw array bytes joblib
+    writes after a `NumpyArrayWrapper`'s BUILD (alignment byte and
+    padding, shape x itemsize; object arrays as a nested pickle) are
+    skipped. xz/bzip2/lz4/zstd are named, not decompressed.
+- **Tool** `kraftwerk-model FILE [--emit=summary|calls|python|disasm|ops]
+  [--pickle=NAME|N] [--no-fold-tensors] [--max-string=N]
+  [--fail-on=dangerous|unknown]`; `ops` is the canonical listing for the
+  pickletools cross-check.
+- **Tests** `test/ML/{pickletools,pickle-verdict,malformed,containers,numpy}.test`;
+  inputs written by `test/Inputs/ml/make-models.py` (stand-in `torch`,
+  `joblib` and `numpy.dtype` modules registered only in the generator, so
+  neither torch nor joblib is needed), `test/Inputs/ml/pickletools-ops.py`
+  prints pickletools' view in the same canonical form. Lit feature
+  `numpy` for the `.npy`/`.npz` test.
+- **Robustness**: 3,000 mutated inputs x 4 output modes without a crash;
+  a million nested lists, a million MARKs, 40 levels of 64-way memo
+  sharing and 5,000 nested dicts each run in under 0.4 s.
+- **Not checked against the real libraries**: torch and joblib are not
+  installed here, so the containers follow their source's layout as
+  imitated by our generator. Try a real `torch.save` file, a legacy one
+  and a `joblib.dump` (plain and compressed) when available.
+- Next: M2 (GGUF), or M3 (`ModelSession`, Studio panes, agent tools);
+  the server one-shot tools listed above (`model_info`, `pickle_disasm`,
+  ...) come with M3 and can wrap `analyzeModelFile`.
+
+## M2 as built (2026-12-08)
+
+- **`lib/ML/Gguf.cpp`**: GGUF v1-v3 in either byte order (big-endian
+  detected from the version field), metadata types 0-12, the ggml type
+  table (ids, block size, bytes per block; up to MXFP4 = 39). Never fails:
+  everything unreadable is a finding with its file offset.
+  - Header and metadata: unknown version, counts that cannot fit in the
+    file, strings past the end, unknown value types (the rest cannot be
+    read), nested arrays (llama.cpp rejects them), duplicate keys,
+    `general.alignment` not a u32 power of two.
+  - Tensors: names of 64 bytes or more, duplicates, more than 4
+    dimensions, negative dimensions, element/byte count overflow, first
+    dimension not a multiple of the block size, offsets not aligned, data
+    past the end, overlaps, llama.cpp's exact layout (back to back in info
+    order, padded; the first mismatch as a warning, then a count), bytes
+    after the last tensor, non-zero padding.
+  - Unknown ggml types (newer than the table, or a fork's own: one real
+    file has type 42) are a warning per type; the size is the distance to
+    the next tensor's data, shown as `~N` bytes, and the layout check
+    resumes after it.
+  - Consistency: architecture present (not required in shards after the
+    first of a gguf-split model: `split.no` > 0), `block_count` vs the
+    `blk.N` tensors, `embedding_length` vs `token_embd`, vocabulary vs
+    `token_embd` rows, scores/token_type lengths, special token ids in
+    range, `expert_count`, template key types.
+  - Tokens (also findings): bidirectional overrides, zero-width
+    characters, normal tokens that look like special markers,
+    user-defined tokens that hold sentence-like text.
+  - Views: summary (incl. split shard N of M), metadata, tensors (bits per
+    weight), structure (layer stacks `blk.N`, `v.blk.N`, ...; layers
+    grouped into kinds by their tensor sets, the other kinds shown as
+    +added/-missing against the most common; index lists compacted as
+    `0,2,4-6,3-39/4`; quantization mix overall and per layer), tokenizer.
+- **`lib/ML/Jinja.cpp`**: lexer and recursive-descent parser after
+  jinja2's own (precedence, filters/tests binding tighter than unary minus,
+  whitespace control, `{% raw %}`, trim_blocks as chat renderers set it);
+  `generation`, `with`, `autoescape`, `do`, loop controls parsed. Nothing
+  is rendered. Nesting is capped (256 levels of tree height, a recursion
+  budget of 4x that): deeper input is a parse error, every walk stays
+  bounded. Lint:
+  - error (dangerous): a dunder attribute (`x.__class__`, `x['__class__']`),
+    `attr`/`map`/`selectattr`/... with a dunder attribute name (dotted
+    names split), a dunder built from pieces (`~`, `+`, `*`, `join`,
+    `reverse`, `[::-1]`, `replace`, `lower`/`upper`, `format`), `str.format`
+    with field access.
+  - warning (unknown): private attributes, `attr` at all, a computed
+    attribute name, gadget names (`self`, `cycler`, `joiner`, `lipsum`,
+    `config`, `request`, ...), a string naming a dunder, `include`/
+    `import`/`extends`, syntax errors, unknown statements, more than
+    64 KiB, nesting deeper than 32.
+  - Text runs of 6 or more words the template emits, with "always" or
+    "conditional" (hidden system prompts).
+  - SHA-256 of the text and a known-template lookup. The built-in table
+    is empty (no template texts here to hash); `--known-templates=FILE`
+    loads lines `SHA256 NAME`. With hashes only, a modified template
+    cannot be diffed against its original: a match or no match.
+- **`ModelFile`**: GGUF sniffed first by its magic; `gguf` holds the
+  parsed file, `templates` each chat template (`tokenizer.chat_template`
+  as "default", `tokenizer.chat_template.NAME`) with its lint. The verdict
+  is the worst template verdict; the file itself is "no code".
+- **Tool**: `kraftwerk-model --emit=metadata|tensors|structure|tokenizer|
+  template|lint|ast [--template=NAME] [--max-items=N]
+  [--known-templates=FILE]`, `--jinja` for a template file on its own,
+  `--fail-on` for GGUF too.
+- **Tests**: `test/ML/{gguf,gguf-errors,template-lint,jinja-crosscheck}.test`;
+  `test/Inputs/ml/make-gguf.py` writes a valid file (little/big endian,
+  v1), one file per validation rule, our own templates (benign and
+  hostile) and the cases seen in real files (unknown type, second shard,
+  vision stack). `jinja-crosscheck.py` checks parse agreement with jinja2
+  on 50 templates (feature `jinja2`).
+- **Real files**: seven local GGUFs (0.9-40 GB: two MoE models in four
+  quantizations, split shards, two vision projectors, a fork architecture
+  with a custom quant type) parse in 0.05 s and about 128 MB each (only
+  the header is touched); their three chat templates parse identically
+  with jinja2 (plus the `generation` extension) and lint clean. Fuzzing
+  (1500 mutated files and templates, every view) found no crash.
+
+## M3 as built (2026-12-08)
+
+- **`ModelSession`** (`lib/Service/ModelSession.cpp`): opens files whose
+  extension is a model extension (`.pkl .pickle .pt .pth .ckpt .bin .npy
+  .npz .joblib .gguf .sav .dat .model`) and whose content
+  `looksLikeModelFile` accepts, or any file with the GGUF magic;
+  executables never. The file is mapped, analyzed once, served as JSON:
+  overview (format, verdict, entries, pickles, templates, every finding
+  with a navigation target `hex|pickle|tensor|metadata|template`, worst
+  first), one pickle (disassembly with the file offset per line,
+  pseudo-Python, calls, callees, findings), GGUF metadata/tensors/
+  structure/tokenizer, a chat template (text, lint, syntax tree), hex.
+  `extra` in the SQLite sidecar like the other sessions (opening a file
+  in Studio creates `FILE.kraftwerk.db` next to it).
+- **Server**: `state.model` first in `currentSessionJson`/`openSession`
+  (kind `"model"`), routes `/api/model/overview`, `/api/model/pickle?unit=`,
+  `/api/model/gguf/{metadata,tensors,structure,tokenizer}`,
+  `/api/model/template?name=`, `/api/model/hex?offset=&len=`; `/api/extra`,
+  the agent loop, `/api/agent/tools`, `/api/agent/tool` and the one-shot
+  `kraftwerk-server FILE --tool=NAME --tool-args=JSON`.
+- **Agent tools** (`ModelTools.cpp`): `model_info`, `pickle_disasm`
+  (`from_offset`, `max_lines`), `pickle_eval`, `pickle_calls`,
+  `gguf_validate`, `gguf_metadata` (`filter`), `gguf_tensors` (`filter`),
+  `gguf_structure`, `gguf_tokenizer`, `template_text`, `template_lint`,
+  `template_ast`, `hexdump`. The system prompt states that nothing is
+  executed and asks for offsets.
+- **Studio** (`web/src/components/ModelPanes.tsx`): its own dock per
+  kind, layouts kept apart for GGUF and pickle files. Overview (findings
+  first: a click jumps to the opcode, tensor, metadata key, template line
+  or bytes; pickles, templates, GGUF header, container entries; a text
+  view of the summary), Pickle (Opcodes with unknown/dangerous calls
+  marked | Pseudo-Python | Calls), Chat Template (lint marks at the
+  findings, findings and emitted text below, syntax tree), Metadata (with
+  the full value of a key), Tensors, Structure/Tokenizer, Hex, Agent.
+  Highlighters for pseudo-Python, pickle disassembly and Jinja in
+  `web/src/lang/languages.ts`. Checked in headless Firefox: both docks
+  render, a finding click scrolls the opcode view to its offset.
+- **Tests**: `test/ML/agent-tools.test` (every tool through the one-shot
+  CLI). Full suite: 175 passed, 1 unsupported.
+- **Open**: the toolbar still shows the native-binary controls (as for
+  WebAssembly); the Agent pane's "Context" line shows only native
+  contexts; the known-template table is empty; no real torch/joblib
+  files tried yet.
+

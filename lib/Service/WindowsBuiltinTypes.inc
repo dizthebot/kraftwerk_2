@@ -149,4 +149,53 @@ typedef struct _KUSER_SHARED_DATA {
   ULONG64 UserPointerAuthMask;
   ULONG Reserved10[210]; // XSTATE_CONFIGURATION XStateArm64 on ARM64
 } KUSER_SHARED_DATA, *PKUSER_SHARED_DATA;
+
+// The x64 thread environment block that gs points to (NtCurrentTeb()):
+// the fields the kernel's assembly constants name (ksamd64.inc, WDK
+// 10.0.26100: TeThreadLocalStoragePointer 0x58, TePeb 0x60, ...), the
+// rest padding. winternl.h's _TEB names only a few of them.
+typedef struct _TEB64 {
+  NT_TIB NtTib;
+  PVOID EnvironmentPointer;
+  CLIENT_ID ClientId;
+  PVOID ActiveRpcHandle;
+  PVOID ThreadLocalStoragePointer;
+  PPEB ProcessEnvironmentBlock;
+  ULONG LastErrorValue;
+  ULONG CountOfOwnedCriticalSections;
+  PVOID CsrClientThread;
+  PVOID Win32ThreadInfo;
+  ULONG User32Reserved[26];
+  ULONG UserReserved[5];
+  ULONG Padding0;
+  PVOID WOW32Reserved;
+  ULONG CurrentLocale;
+  ULONG FpSoftwareStatusRegister;
+  BYTE Reserved110[0x2C0 - 0x110];
+  LONG ExceptionCode;
+  ULONG Padding1;
+  PVOID ActivationContextStackPointer;
+  ULONG_PTR InstrumentationCallbackSp;
+  ULONG_PTR InstrumentationCallbackPreviousPc;
+  ULONG_PTR InstrumentationCallbackPreviousSp;
+  BYTE Reserved2E8[0x7F0 - 0x2E8];
+  ULONG GdiClientPID;
+  ULONG GdiClientTID;
+  PVOID GdiThreadLocalInfo;
+  BYTE Reserved800[0x1478 - 0x800];
+  PVOID DeallocationStack;
+  PVOID TlsSlots[64];
+  LIST_ENTRY TlsLinks;
+  PVOID Vdm;
+  BYTE Reserved1698[0x16B8 - 0x1698];
+  PVOID Instrumentation[11];
+  BYTE Reserved1710[0x1740 - 0x1710];
+  ULONG GdiBatchCount;
+  ULONG CurrentIdealProcessor; // PROCESSOR_NUMBER
+  ULONG GuaranteedStackBytes;
+  BYTE Reserved174C[0x1780 - 0x174C];
+  PVOID TlsExpansionSlots;
+  BYTE Reserved1788[0x17C8 - 0x1788];
+  PVOID FlsData;
+} TEB64, *PTEB64;
 )KWTYPES"

@@ -289,6 +289,16 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
                         isType("KUSER_SHARED_DATA");
   if (sharedUserData)
     roots.push_back("KUSER_SHARED_DATA");
+  // NtCurrentTeb()->Field: the full x64 TEB (winternl's _TEB names few
+  // fields), and the PEB where the code reads through it.
+  bool teb = !userOnly && code.find("NtCurrentTeb()->") != std::string::npos && isType("TEB64");
+  if (teb) {
+    llvm::erase(funcs, "NtCurrentTeb");
+    llvm::erase_if(decls, [](const std::string &d) { return d.find("NtCurrentTeb(") != std::string::npos; });
+    roots.push_back("TEB64");
+    if (code.find("ProcessEnvironmentBlock->") != std::string::npos && isType("PEB"))
+      roots.push_back("PEB");
+  }
   for (const std::string &r : roots)
     emit(r);
 
@@ -388,6 +398,11 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
     if (constValues.empty() && !out.back().empty())
       out.push_back("");
     out.push_back("#define SharedUserData ((KUSER_SHARED_DATA *const)0x7FFE0000)");
+  }
+  if (teb) {
+    if (!sharedUserData && constValues.empty() && !out.back().empty())
+      out.push_back("");
+    out.push_back("TEB64 *NtCurrentTeb(void); // gs:[0x30]");
   }
   if (!decls.empty() && !out.back().empty())
     out.push_back("");

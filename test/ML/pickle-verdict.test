@@ -1,0 +1,74 @@
+# Static evaluation of pickles: what loading would import and call, with a
+# verdict. Nothing is loaded.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-models.py %t
+# RUN: kraftwerk-model %t/plain-p4.pkl | FileCheck %s --check-prefix=PLAIN
+# RUN: kraftwerk-model %t/reduce-os-system.pkl --emit=python | FileCheck %s --check-prefix=REDUCE
+# RUN: kraftwerk-model %t/reduce-eval.pkl | FileCheck %s --check-prefix=EVAL
+# RUN: kraftwerk-model %t/getattr-import.pkl --emit=python | FileCheck %s --check-prefix=GETATTR
+# RUN: kraftwerk-model %t/getattr-import.pkl --emit=calls | FileCheck %s --check-prefix=GETATTR-CALLS
+# RUN: kraftwerk-model %t/stack-global-computed.pkl --emit=python | FileCheck %s --check-prefix=COMPUTED
+# RUN: kraftwerk-model %t/b64-arg.pkl --emit=python | FileCheck %s --check-prefix=B64
+# RUN: kraftwerk-model %t/concatenated.pkl | FileCheck %s --check-prefix=CONCAT
+# RUN: kraftwerk-model %t/discarded-result.pkl --emit=python | FileCheck %s --check-prefix=DISCARD
+# RUN: kraftwerk-model %t/build-on-global.pkl | FileCheck %s --check-prefix=BUILD
+# RUN: kraftwerk-model %t/rebuild-from-type.pkl --emit=python | FileCheck %s --check-prefix=RFT
+# RUN: kraftwerk-model %t/stack-global-unknown.pkl | FileCheck %s --check-prefix=UNRESOLVED
+# RUN: kraftwerk-model %t/ext-code.pkl | FileCheck %s --check-prefix=EXT
+# RUN: kraftwerk-model %t/recursive.pkl --emit=python | FileCheck %s --check-prefix=REC
+# RUN: kraftwerk-model %t/getattr-import.pkl --emit=disasm | FileCheck %s --check-prefix=DISASM
+# RUN: kraftwerk-model %t/plain-p4.pkl --fail-on=dangerous
+# RUN: not kraftwerk-model %t/reduce-eval.pkl --fail-on=dangerous
+
+# PLAIN: format: pickle
+# PLAIN: verdict: allowed
+# PLAIN-NOT: findings
+
+# REDUCE: _9 = posix.system('echo pwned')  # dangerous: posix: os functions
+# REDUCE: result = {'weights': [1, 2], 'x': _9}
+
+# EVAL: verdict: dangerous
+# EVAL-NEXT: dangerous builtins.eval (evaluates Python code)
+
+# GETATTR: v0 = builtins.__import__('os')  # dangerous: imports modules; = os
+# GETATTR-NEXT: v1 = builtins.getattr(os, 'system')  # dangerous: reaches arbitrary attributes; = os.system
+# GETATTR-NEXT: v2 = os.system('id')  # dangerous: os: runs commands / touches files
+# GETATTR-NEXT: result = v2
+
+# GETATTR-CALLS: dangerous os.system  called 1x at 0x4b
+# GETATTR-CALLS-NEXT: via builtins.getattr(os, 'system')
+# GETATTR-CALLS-NEXT: args ('id',)
+
+# COMPUTED: = 'os'
+# COMPUTED: = 'system'
+# COMPUTED: os.system('touch /tmp/x')  # dangerous
+
+# B64: base64.b64decode('ZWNobyBoaQ==')  # unknown: not in the allowed list; = b'echo hi'
+# B64-NEXT: posix.system(b'echo hi')
+
+# CONCAT: pickles: 2
+# CONCAT: pickle 2: {{.*}} dangerous (not read by the format's loader)
+# CONCAT: verdict: dangerous
+# CONCAT: 2 pickles concatenated
+
+# DISCARD: v0 = os.system('rm -rf ~')  # dangerous: os: runs commands / touches files; result unused
+# DISCARD-NEXT: result = 'innocent'
+
+# BUILD: verdict: dangerous
+# BUILD: BUILD on an imported object
+
+# RFT: v0 = os.system('id')  # dangerous
+# RFT-NOT: result unused
+# RFT: result = torch._tensor._rebuild_from_type_v2(os.system, torch.Tensor, ('id',), {})
+
+# UNRESOLVED: verdict: dangerous
+# UNRESOLVED-NEXT: dangerous <unresolved> (the imported name is computed at load time
+# UNRESOLVED: STACK_GLOBAL with a module or name that is not a constant string: 'os', mymod.name_of()
+
+# EXT: verdict: unknown
+# EXT: <extension 7>
+
+# REC: result = [1, <cycle: memo[0]>]
+
+# DISASM: 0000001e    1 ! STACK_GLOBAL
+# DISASM: 0000004b    1 ! REDUCE
+# DISASM-NEXT: 0000004c    0   STOP

@@ -33,9 +33,13 @@
 # USER-NEXT: 0x38e dw 0x4628
 # USER-NEXT: 0x390 dd 0x462944
 
-# Code is not data; undefine restores the automatic view.
+# Data items in code too (listing-marks.test has u / c); undefine
+# restores the automatic view.
 # RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x1043c","type":"dd"}' 2>&1 | FileCheck %s --check-prefix=CODE
-# CODE: not in a data section
+# CODE: 0x1043c dd
+# RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x1043c","type":"undefine"}' > /dev/null
+# RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x1043c","count":1}' | FileCheck %s --check-prefix=CODE2
+# CODE2-NOT: dd
 # RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x389","type":"undefine"}'
 # RUN: kraftwerk-server %t/lib.so --tool=define_data --tool-args='{"addr":"0x38e","type":"undefine"}'
 # RUN: kraftwerk-server %t/lib.so --tool=disassemble --tool-args='{"addr":"0x388","count":2}' | FileCheck %s --check-prefix=AUTO2

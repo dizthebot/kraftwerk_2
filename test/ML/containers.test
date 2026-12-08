@@ -1,0 +1,64 @@
+# PyTorch zip and legacy checkpoints and joblib dumps, written by our own
+# scripts in the layout torch.save and joblib use.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-models.py %t
+# RUN: kraftwerk-model %t/model.pt | FileCheck %s --check-prefix=ZIP
+# RUN: kraftwerk-model %t/model.pt --emit=python | FileCheck %s --check-prefix=ZIP-PY
+# RUN: kraftwerk-model %t/model.pt --emit=python --no-fold-tensors | FileCheck %s --check-prefix=NOFOLD
+# RUN: kraftwerk-model %t/model-evil.pt | FileCheck %s --check-prefix=EVIL
+# RUN: kraftwerk-model %t/model-missing-storage.pt | FileCheck %s --check-prefix=MISSING
+# RUN: kraftwerk-model %t/model-dup.pt | FileCheck %s --check-prefix=DUP
+# RUN: kraftwerk-model %t/zip-hidden.pt | FileCheck %s --check-prefix=HIDDEN
+# RUN: kraftwerk-model %t/legacy.pt | FileCheck %s --check-prefix=LEGACY
+# RUN: kraftwerk-model %t/legacy-trailer.pt | FileCheck %s --check-prefix=TRAILER
+# RUN: kraftwerk-model %t/model.joblib | FileCheck %s --check-prefix=JOBLIB
+# RUN: kraftwerk-model %t/model-zlib.joblib | FileCheck %s --check-prefix=ZLIB
+
+# ZIP: format: PyTorch zip
+# ZIP: version: 3
+# ZIP: byteorder: little
+# ZIP: archive/data.pkl: 0x2e-0x198, protocol 2, 113 opcodes, allowed
+# ZIP: storages: 3
+# ZIP: verdict: allowed
+# ZIP: weights_only: loads
+
+# ZIP-PY: result = collections.OrderedDict([
+# ZIP-PY-NEXT: ('fc.weight', Parameter(tensor(float32[64, 64], data/0))),
+# ZIP-PY-NEXT: ('fc.bias', tensor(float32[64], data/1)),
+# ZIP-PY-NEXT: ('steps', tensor(int64[], data/2)),
+# ZIP-PY-NEXT: ])
+
+# NOFOLD: torch._utils._rebuild_tensor_v2(storage('1', torch.FloatStorage, 'cpu', 64), 0, (64,), (1,), False, collections.OrderedDict())
+
+# EVIL: verdict: dangerous
+# EVIL-NEXT: dangerous posix.system
+# EVIL: weights_only: rejects (posix.system at 0x1a2)
+
+# MISSING: storages: 3 (1 missing)
+# MISSING: error: storage 1 referenced by archive/data.pkl has no entry archive/data/1
+
+# DUP: duplicate entry archive/data.pkl: readers disagree on which one is used
+
+# HIDDEN: outside the zip entries at 0x3f: {{.*}} dangerous (not read by the format's loader)
+# HIDDEN: verdict: dangerous
+# HIDDEN: weights_only: loads
+# HIDDEN: 33 bytes at 0x3f belong to no zip entry
+
+# LEGACY: format: PyTorch legacy
+# LEGACY: protocol version: 1001
+# LEGACY: legacy: data: 0x89-0x1f6, protocol 2, 116 opcodes, allowed
+# LEGACY: storages: 3
+# LEGACY-NOT: missing
+# LEGACY: verdict: allowed
+# LEGACY-NOT: findings
+
+# TRAILER: after the storages: {{.*}} dangerous (not read by the format's loader)
+# TRAILER: data after the last storage: legacy torch.load does not read it
+
+# JOBLIB: format: joblib
+# JOBLIB: verdict: allowed
+# JOBLIB: joblib array data: 96 bytes (f8[12]) at 0xe0
+# JOBLIB: joblib array data: 8 bytes (i4[2]) at 0x1a0
+
+# ZLIB: format: joblib (zlib)
+# ZLIB: (offsets inside the decompressed data)
+# ZLIB: verdict: allowed

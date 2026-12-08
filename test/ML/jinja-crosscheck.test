@@ -1,0 +1,5 @@
+# Our Jinja parser agrees with jinja2 on which templates parse.
+# REQUIRES: jinja2
+# RUN: %python %S/../Inputs/ml/jinja-crosscheck.py kraftwerk-model | FileCheck %s
+# CHECK-NOT: disagree
+# CHECK: agree [[N:[0-9]+]]/[[N]]

@@ -1,0 +1,27 @@
+# u on an instruction turns its bytes into db items (junk after a jump the
+# linear sweep decoded); c makes code again, also in a data section. User
+# items are boundaries of the sweep. The marks persist in the project DB.
+# RUN: clang -O1 -nostdlib -static -Wl,-e,0 -Wl,--section-start=.text=0x401000 -fno-asynchronous-unwind-tables %S/../Inputs/listing-marks.c -o %t.elf
+# RUN: rm -f %t.elf.kraftwerk.db
+# RUN: kraftwerk-server %t.elf --tool=disassemble --tool-args='{"addr":"thunk","count":4}' | FileCheck %s --check-prefix=AUTO
+# AUTO: jmp
+# AUTO-NEXT: db 0x2e
+# AUTO-NEXT: db 0x27
+# AUTO-NEXT: vpunpckhbw
+# RUN: kraftwerk-server %t.elf --tool=define_data --tool-args='{"addr":"0x401017","type":"undefine"}' > /dev/null
+# RUN: kraftwerk-server %t.elf --tool=disassemble --tool-args='{"addr":"thunk","count":6}' | FileCheck %s --check-prefix=UNDEF
+# UNDEF: jmp
+# UNDEF-NEXT: db 0x2e
+# UNDEF-NEXT: db 0x27
+# UNDEF-NEXT: db 0xc5
+# UNDEF-NEXT: db 0x59
+# UNDEF-NEXT: db 0x68
+# RUN: kraftwerk-server %t.elf --tool=define_data --tool-args='{"addr":"0x401017","type":"code"}' > /dev/null
+# RUN: kraftwerk-server %t.elf --tool=disassemble --tool-args='{"addr":"0x401017","count":1}' | FileCheck %s --check-prefix=CODE
+# CODE: vpunpckhbw
+# A code mark in a data section: decoded to the end of its flow.
+# RUN: kraftwerk-server %t.elf --tool=define_data --tool-args='{"addr":"code_in_data","type":"code"}' > /dev/null
+# RUN: kraftwerk-server %t.elf --tool=disassemble --tool-args='{"addr":"code_in_data","count":3}' | FileCheck %s --check-prefix=DATA
+# DATA: xor eax, eax
+# DATA-NEXT: ret
+# DATA-NEXT: {{dd|db}}

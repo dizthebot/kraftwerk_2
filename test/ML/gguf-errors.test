@@ -1,0 +1,105 @@
+# One broken field per file; each yields its own finding.
+# RUN: rm -rf %t %t.out && %python %S/../Inputs/ml/make-gguf.py %t
+# RUN: rm -f %t.out
+# RUN: echo "== bad-version" >> %t.out
+# RUN: kraftwerk-model %t/bad-version.gguf >> %t.out
+# RUN: echo "== kv-count" >> %t.out
+# RUN: kraftwerk-model %t/kv-count.gguf >> %t.out
+# RUN: echo "== tensor-count" >> %t.out
+# RUN: kraftwerk-model %t/tensor-count.gguf >> %t.out
+# RUN: echo "== string-past-end" >> %t.out
+# RUN: kraftwerk-model %t/string-past-end.gguf >> %t.out
+# RUN: echo "== unknown-value-type" >> %t.out
+# RUN: kraftwerk-model %t/unknown-value-type.gguf >> %t.out
+# RUN: echo "== nested-array" >> %t.out
+# RUN: kraftwerk-model %t/nested-array.gguf >> %t.out
+# RUN: echo "== dup-key" >> %t.out
+# RUN: kraftwerk-model %t/dup-key.gguf >> %t.out
+# RUN: echo "== alignment-pow2" >> %t.out
+# RUN: kraftwerk-model %t/alignment-pow2.gguf >> %t.out
+# RUN: echo "== alignment-type" >> %t.out
+# RUN: kraftwerk-model %t/alignment-type.gguf >> %t.out
+# RUN: echo "== long-name" >> %t.out
+# RUN: kraftwerk-model %t/long-name.gguf >> %t.out
+# RUN: echo "== dup-tensor" >> %t.out
+# RUN: kraftwerk-model %t/dup-tensor.gguf >> %t.out
+# RUN: echo "== too-many-dims" >> %t.out
+# RUN: kraftwerk-model %t/too-many-dims.gguf >> %t.out
+# RUN: echo "== negative-dim" >> %t.out
+# RUN: kraftwerk-model %t/negative-dim.gguf >> %t.out
+# RUN: echo "== overflow" >> %t.out
+# RUN: kraftwerk-model %t/overflow.gguf >> %t.out
+# RUN: echo "== unknown-ggml-type" >> %t.out
+# RUN: kraftwerk-model %t/unknown-ggml-type.gguf >> %t.out
+# RUN: echo "== block-size" >> %t.out
+# RUN: kraftwerk-model %t/block-size.gguf >> %t.out
+# RUN: echo "== unaligned" >> %t.out
+# RUN: kraftwerk-model %t/unaligned.gguf >> %t.out
+# RUN: echo "== past-end" >> %t.out
+# RUN: kraftwerk-model %t/past-end.gguf >> %t.out
+# RUN: echo "== overlap" >> %t.out
+# RUN: kraftwerk-model %t/overlap.gguf >> %t.out
+# RUN: echo "== layout" >> %t.out
+# RUN: kraftwerk-model %t/layout.gguf >> %t.out
+# RUN: echo "== trailer" >> %t.out
+# RUN: kraftwerk-model %t/trailer.gguf >> %t.out
+# RUN: echo "== block-count" >> %t.out
+# RUN: kraftwerk-model %t/block-count.gguf >> %t.out
+# RUN: echo "== embd-mismatch" >> %t.out
+# RUN: kraftwerk-model %t/embd-mismatch.gguf >> %t.out
+# RUN: echo "== vocab-mismatch" >> %t.out
+# RUN: kraftwerk-model %t/vocab-mismatch.gguf >> %t.out
+# RUN: echo "== token-id" >> %t.out
+# RUN: kraftwerk-model %t/token-id.gguf >> %t.out
+# RUN: FileCheck %s < %t.out
+
+# CHECK-LABEL: == bad-version
+# CHECK: 0x4 error: unknown GGUF version 7
+# CHECK-LABEL: == kv-count
+# CHECK: error: key/value count 1099511627776 cannot fit in the file
+# CHECK-LABEL: == tensor-count
+# CHECK: error: tensor count 1099511627776 cannot fit in the file
+# CHECK-LABEL: == string-past-end
+# CHECK: error: key 1: length 1073741824 runs past the end of the file
+# CHECK-LABEL: == unknown-value-type
+# CHECK: error: x.y: unknown value type 77
+# CHECK-LABEL: == nested-array
+# CHECK: warning: nested: nested array (llama.cpp rejects nested arrays)
+# CHECK-LABEL: == dup-key
+# CHECK: error: duplicate key llama.block_count (first at 0x94)
+# CHECK-LABEL: == alignment-pow2
+# CHECK: error: general.alignment 48 is not a power of two
+# CHECK-LABEL: == alignment-type
+# CHECK: error: general.alignment has type u64, llama.cpp requires u32
+# CHECK-LABEL: == long-name
+# CHECK: name of 64 bytes (llama.cpp rejects 64 or more)
+# CHECK-LABEL: == dup-tensor
+# CHECK: error: tensor 'output.weight': duplicate tensor name
+# CHECK-LABEL: == too-many-dims
+# CHECK: error: tensor 'five.weight': 5 dimensions (GGML_MAX_DIMS is 4)
+# CHECK-LABEL: == negative-dim
+# CHECK: error: tensor 'neg.weight': dimension 0 is negative
+# CHECK-LABEL: == overflow
+# CHECK: error: tensor 'huge.weight': element count overflows int64
+# CHECK-LABEL: == unknown-ggml-type
+# CHECK: warning: tensor 'odd.weight': unknown ggml type 99
+# CHECK-LABEL: == block-size
+# CHECK: first dimension 33 is not a multiple of the Q8_0 block size 32
+# CHECK-LABEL: == unaligned
+# CHECK: offset 0x4 is not a multiple of the alignment 32
+# CHECK-LABEL: == past-end
+# CHECK: error: tensor 'far.weight': data [0x100001100, +128) runs past the end of the file
+# CHECK-LABEL: == overlap
+# CHECK: error: tensor 'token_embd.weight' overlaps tensor 'blk.0.attn_norm.weight'
+# CHECK-LABEL: == layout
+# CHECK: warning: tensor 'gap.weight': offset 0x43200, llama.cpp expects 0x17fa0
+# CHECK-LABEL: == trailer
+# CHECK: warning: 120 bytes after the last tensor belong to nothing
+# CHECK-LABEL: == block-count
+# CHECK: warning: llama.block_count is 3, the tensors have 2 blocks
+# CHECK-LABEL: == embd-mismatch
+# CHECK: warning: llama.embedding_length is 128, token_embd.weight has 64
+# CHECK-LABEL: == vocab-mismatch
+# CHECK: warning: 90 tokens, token_embd.weight has 100 rows
+# CHECK-LABEL: == token-id
+# CHECK: error: tokenizer.ggml.eos_token_id is 500, outside the 100 tokens

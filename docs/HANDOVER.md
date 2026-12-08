@@ -4,13 +4,13 @@ Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 153 lit tests at 2026-12-07 (152 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 176 lit tests at 2026-12-08 (175 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Todo
 
 - **PDB and DWARF support: done** (`docs/debuginfo-design.md`, all six phases, "Phase N as built" there, 2026-12-07): locate + status, names and function starts, types and prototypes as a debug layer, globals and stack variables, the project cache and load job, and in phase 6 source lines, register-held variables of optimized code, split DWARF (.dwo/.dwp) and opt-in downloads (`--symbol-server`, `--debuginfod`). Open there: register variables in the pseudo C itself, inlined-code variables, compressed (`.pd_`) symbol server files, peak memory of a cold load.
 - Studio: `g` (Go to) now shows the target function's lift, like the function list (`goTo` in `web/src/store.ts`; it only moved the cursor before). Checked by type-check and build only (no browser here).
-- ML model files (planned, not started): `docs/ml-models-design.md` (pickle opcodes and a static "what runs on load" evaluation for PyTorch/NumPy files; GGUF as a validator and viewer with a chat-template lint, no opcodes since GGUF holds no code). Open decisions at its end.
+- ML model files: `docs/ml-models-design.md`. **M1 (pickle), M2 (GGUF) and M3 (Studio) done 2026-12-08** ("M1/M2/M3 as built" there): `lib/ML` (pickle decoder identical to pickletools, static evaluator, verdicts, weights_only; PyTorch zip/legacy, NumPy, joblib; GGUF parser and validator incl. llama.cpp layout rules, structure/tokenizer views; Jinja chat-template parser and lint, parse agreement with jinja2), tool `kraftwerk-model`, `ModelSession`/`ModelTools` with `/api/model/*` routes, 13 agent tools and the one-shot `--tool=`, Studio `ModelPanes.tsx` with findings navigation; 10 lit tests in `test/ML`. Tried on seven real GGUFs (`~/github/Strata-data/models`, up to 40 GB). Not yet tried on real torch/joblib files. Next: M4 (TorchScript code, safetensors, ONNX, Keras Lambda) or filling the known-template hash table.
 - .NET (planned, not started): `docs/dotnet-design.md` (ECMA-335 reader, `cil`/`clr` dialects, pseudo-C#, deobfuscation incl. method body decryption and IL VMs). Decisions settled (pseudo-C# default, new `clr` dialect, v1 = IL assemblies); the user installs the .NET SDK when the work starts.
 - Type libraries for linux-arm64 (needs an aarch64 sysroot, `--arm64-sysroot`) and macOS arm64/x64 (manually run CI job on a macOS runner; `docs/types-design.md` Phase 2).
 
@@ -625,6 +625,55 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   (saturn uses the lowest TEB) and thread contexts as entry state; the
   module choice in the UI. Test `minidump.test`
   (`test/Inputs/make-minidump.py` writes a dump of our own test PE).
+- Compared with the reference lifter (saturn, with the same full dump) on
+  a protected game function: it gave one call, a store of the call's
+  xmm0, the return; we gave an integrity loop and a store of 0. Two fixes:
+  - Loops computed at lift time (`lib/Service/LoopEvaluation.cpp`,
+    `evaluateConstantLoops`, in the C view after the call rewrite and in
+    the MBA rounds): an interpreter over the loop's IR (constants,
+    pointers as object + offset, outside values passed through); loads
+    from constant addresses read `mappedBytes` (snapshot) or
+    `readOnlyBytes`; stores kept per slot. Aborts on an unknown branch,
+    address or exit value, calls, overlaps, 4M steps. The preheader then
+    branches to the exit with the last stores and the live values; uses
+    behind other exits are left (unreachable). `KRAFTWERK_DEBUG_LOOPS=1`
+    prints why a loop stays. The game's checksum (0x554 bytes of its code
+    summed and compared) is only computed with MBA on: a branch in it is
+    an opaque predicate over the stack address (`(c - x) & (x - c - 1)`,
+    the MBA prover decides it). With MBA the lift equals the reference's
+    (one call, the xmm0 store, the return; four parameters).
+  - `eliminateDeadStackStores` also accepts the stack's own address
+    stored (unscrambled) into a stack slot nobody reads back (the
+    obfuscator saves rsp-derived flags there), and runs again after each
+    evaluated loop: the saved-register stores before the call went.
+  - A caller-saved register read after a call that does not set it
+    (xmm0 after a function returning in rax) was poison and printed as
+    0: now an opaque `xmm0_after_<callee>()` when the value reaches a
+    store or the return (`clobberedAfterCall`; junk stays poison).
+  Lift format 14. Test `loop-eval.test`. Option "Evaluate constant loops"
+  in the Deobfuscation menu (on; off keeps anti-tamper checks visible as
+  loops): `LiftRequest::evalLoops`, API `evalLoops`, tool `eval_loops`,
+  in the stored-lift keys (`:noloops`).
+- TEB/PEB: on Windows x64 a gs-based access prints as
+  `NtCurrentTeb()->Field` (type `TEB64` in WindowsBuiltinTypes.inc, its
+  offsets checked against ksamd64.inc of WDK 10.0.26100), also through
+  NtTib.Self and into `->ProcessEnvironmentBlock->`. Self-contained C
+  declares TEB64 and `NtCurrentTeb`. Test `teb.test`.
+- Listing marks in code: `u` on an instruction makes its bytes db items
+  (junk after a jmp), `c` makes code (also in a data section, to the end
+  of its flow), `p` on bytes makes code then a function. User items are
+  sweep boundaries (an instruction across one shows as bytes), so
+  scrolling up lines up after junk. `Session::kCodeType`, `makeCode`,
+  `undefineCode`; tool `define_data` types `code`/`undefine`. Display
+  only: the lifter follows flow. Test `listing-marks.test`.
+- Big dumps: `stringAt` copied the whole string table per listing line
+  (`strings()` returns by value): 0.83 s per 600 lines, now ~1 ms. The
+  string index is built at open in the background (a 900 MB dump: ~4 s).
+- Sparse extents: a function's end is its highest instruction, so a far
+  tail jump spans megabytes (thousands in a protected dump).
+  `functionContaining` and the web app's "still inside" check go by the
+  instructions reached; navigate forgets the old function at once, so F5
+  never lifts it meanwhile. Test `sparse-extent.test`.
 - Sections pane (Windows > Sections, next to Functions in a new layout):
   name, range, size, permissions (W+X red), file offset and bytes in the
   file; click goes to the start, the cursor's section is marked. The

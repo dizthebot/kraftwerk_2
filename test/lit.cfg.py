@@ -17,7 +17,7 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-java", "kraftwerk-js", "kraftwerk-wasm"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-java", "kraftwerk-js", "kraftwerk-wasm", "kraftwerk-model"], tool_dirs)
 
 # Android/JVM tools for the DEX tests: javac, d8 and dexdump from the SDK
 # build tools ($ANDROID_HOME or ~/Android/Sdk), java and the JNI headers.
@@ -39,6 +39,13 @@ if d8 and dexdump and shutil.which("javac"):
     config.substitutions.append(("%d8", d8))
     config.substitutions.append(("%dexdump", dexdump))
 config.substitutions.append(("%python", sys.executable))
+# ML model tests: NumPy writes the .npy/.npz inputs.
+import subprocess as _sp
+if _sp.run([sys.executable, "-c", "import numpy"], capture_output=True).returncode == 0:
+    config.available_features.add("numpy")
+# Chat templates are cross-checked against jinja2's parser.
+if _sp.run([sys.executable, "-c", "import jinja2"], capture_output=True).returncode == 0:
+    config.available_features.add("jinja2")
 # The JavaScript parser is checked against Babel (node and the Studio's
 # web/node_modules/@babel/parser).
 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
