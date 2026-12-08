@@ -10,6 +10,7 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
 
 - **PDB and DWARF support: done** (`docs/debuginfo-design.md`, all six phases, "Phase N as built" there, 2026-12-07): locate + status, names and function starts, types and prototypes as a debug layer, globals and stack variables, the project cache and load job, and in phase 6 source lines, register-held variables of optimized code, split DWARF (.dwo/.dwp) and opt-in downloads (`--symbol-server`, `--debuginfod`). Open there: register variables in the pseudo C itself, inlined-code variables, compressed (`.pd_`) symbol server files, peak memory of a cold load.
 - Studio: `g` (Go to) now shows the target function's lift, like the function list (`goTo` in `web/src/store.ts`; it only moved the cursor before). Checked by type-check and build only (no browser here).
+- ML model files (planned, not started): `docs/ml-models-design.md` (pickle opcodes and a static "what runs on load" evaluation for PyTorch/NumPy files; GGUF as a validator and viewer with a chat-template lint, no opcodes since GGUF holds no code). Open decisions at its end.
 - Type libraries for linux-arm64 (needs an aarch64 sysroot, `--arm64-sysroot`) and macOS arm64/x64 (manually run CI job on a macOS runner; `docs/types-design.md` Phase 2).
 
 ## Starting a new session
