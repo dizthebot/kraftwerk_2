@@ -1,0 +1,41 @@
+# Calls to variadic imports pass what a constant format asks for (integers
+# and doubles in convention order, then the stack), else the argument
+# registers the caller sets; Win64 passes arguments by position.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/printf-calls.c -o %t/p.so
+# RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"show","view":"c"}' | FileCheck %s --check-prefix=SHOW
+# SHOW: int show(uint64_t rdi, double xmm0) {
+# SHOW-NEXT: printf("%d: %.2f\n", rdi & 0xffffffff, xmm0);
+# RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"many","view":"c"}' | FileCheck %s --check-prefix=MANY
+# MANY: printf("%d %d %d %d %d %d %d\n", rdi & 0xffffffff, rsi & 0xffffffff, rdx & 0xffffffff, rcx & 0xffffffff, r8 & 0xffffffff, {{.*}}, {{.*}});
+# RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"parse","view":"c"}' | FileCheck %s --check-prefix=SCANF
+# SCANF: int parse(const char *rdi, uint64_t rsi, uint64_t rdx) {
+# SCANF-NEXT: sscanf(rdi, "%d %15s", rsi, rdx);
+# RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"plain","view":"c"}' | FileCheck %s --check-prefix=PLAIN
+# PLAIN: int plain() {
+# PLAIN-NEXT: printf("hello 100%%\n");
+# A format that is not constant: the registers the caller sets; its own
+# parameter passed on counts once its prototype declares it.
+# RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"via_import","view":"c"}' | FileCheck %s --check-prefix=VIA
+# VIA: uint64_t via_import(const char *rdi) {
+# VIA-NEXT: printf(rdi);
+# RUN: kraftwerk-server %t/p.so --tool=apply_type --tool-args='{"target":"via_import","decl":"int via_import(const char *fmt, int x)"}'
+# RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"via_import","view":"c"}' | FileCheck %s --check-prefix=VIAP
+# VIAP: printf(fmt, (uint64_t)x);
+#
+# RUN: printf 'LIBRARY msvcrt.dll\nEXPORTS\nprintf\n' > %t/c.def
+# RUN: llvm-dlltool -d %t/c.def -l %t/c.lib -m i386:x86-64
+# RUN: clang --target=x86_64-pc-windows-msvc -O2 -c %S/../Inputs/printf-calls-win64.c -o %t/w.obj
+# RUN: lld-link /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/w.obj %t/c.lib /out:%t/w.exe
+# A double at position 1 is xmm1 (no xmm0 parameter); printf gets it there.
+# RUN: kraftwerk-server %t/w.exe --tool=lift --tool-args='{"addr":"0x140001000","view":"c"}' | FileCheck %s --check-prefix=WSHOW
+# WSHOW: int sub_140001000(uint64_t rcx, double xmm1) {
+# WSHOW-NEXT: printf("%d: %.2f\n", rcx & 0xffffffff, xmm1);
+# The fourth value on the stack (the call's slot past the home space).
+# RUN: kraftwerk-server %t/w.exe --tool=lift --tool-args='{"addr":"0x140001030","view":"c"}' | FileCheck %s --check-prefix=WMANY
+# WMANY: int sub_140001030(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+# WMANY-NEXT: printf("%d %d %d %d\n", rcx & 0xffffffff, rdx & 0xffffffff, r8 & 0xffffffff, r9 & 0xffffffff);
+# Callers pass each position's own register.
+# RUN: kraftwerk-server %t/w.exe --tool=lift --tool-args='{"addr":"0x140001090","view":"c"}' | FileCheck %s --check-prefix=WMAIN
+# WMAIN: uint64_t sub_140001090() {
+# WMAIN-NEXT: sub_140001000(1, (unsigned __int128)0x4004000000000000);

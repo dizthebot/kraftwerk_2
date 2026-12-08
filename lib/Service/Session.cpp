@@ -611,7 +611,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 11; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64
+  constexpr int kLiftFormat = 12; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -678,9 +678,10 @@ void Session::openDatabase() {
     c.returnsRax = ret == 1 || ret == 2;
     c.returnsPair = ret == 2;
     c.returnsFP = ret == 32 || ret == 64 ? unsigned(ret) : 0;
-    int flags = sqlite3_column_int(st, 7); // 1 complete, 2 variadic
+    int flags = sqlite3_column_int(st, 7); // 1 complete, 2 variadic, bits 8-11 Win64 float positions
     c.complete = flags & 1;
     c.variadic = flags & 2;
+    c.winFloatPositions = unsigned(flags >> 8) & 0xf;
     c.source = text(st, 8);
     sums[{sqlite3_column_int(st, 0), sqlite3_column_int(st, 1)}]
         [uint64_t(sqlite3_column_int64(st, 2))] = c;
@@ -775,7 +776,8 @@ void Session::setSummaries(
     sqlite3_bind_int(st, 6, int(c.stackArgs));
     sqlite3_bind_int(st, 7, c.returnsRax ? (c.returnsPair ? 2 : 1)
                                          : int(c.returnsFP));
-    sqlite3_bind_int(st, 8, (c.complete ? 1 : 0) | (c.variadic ? 2 : 0));
+    sqlite3_bind_int(st, 8, (c.complete ? 1 : 0) | (c.variadic ? 2 : 0) |
+                                int((c.winFloatPositions & 0xf) << 8));
     sqlite3_bind_text(st, 9, c.source.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(st);
     sqlite3_reset(st);

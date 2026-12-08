@@ -42,10 +42,11 @@
 # OPEN: define {{.*}}i64 @open_file(i64 %rcx)
 # OPEN: call ptr @CreateFileW(ptr %{{.*}}, i32 -2147483648, i32 1, ptr null, i32 3, i32 128, ptr null)
 
-# Variadic: the fixed parameter typed, the integer registers passed on.
+# Variadic: the fixed parameter typed, the further arguments what the
+# constant format asks for ("%d\n": one).
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"say","abi":"win64"}' | FileCheck %s --check-prefix=SAY
-# SAY: define {{.*}}i64 @say(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9)
-# SAY: call i32 (ptr, ...) @printf(ptr
+# SAY: define {{.*}}i64 @say(i64 %rcx)
+# SAY: call i32 (ptr, ...) @printf(ptr {{.*}}, i64 %{{[0-9a-z]+}})
 
 # Signatures for callers come from the prototypes too.
 # RUN: kraftwerk-server %t.exe --analyze | FileCheck %s --check-prefix=SIGS

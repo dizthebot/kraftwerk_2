@@ -35,6 +35,15 @@ struct CallSummary {
   /// the named arguments; a caller passes more (the GPRs it sets, al
   /// vector registers).
   bool variadic = false;
+  /// A variadic import with a printf/scanf format parameter: its index in
+  /// the integer argument registers (Win64: its position), -1 if none; a
+  /// constant format at the call gives the extra arguments exactly.
+  /// Win64: bit j set when argument position j is a float (xmm_j, not the
+  /// integer register); positions below max(intArgs, fpArgs) not set are
+  /// integers.
+  unsigned winFloatPositions = 0;
+  int formatArg = -1;
+  bool formatScanf = false, formatWide = false;
   std::string source;     // "lifted", "import", or why it is unknown
   /// "i64 (rcx, rdx, xmm0, stack+1)" style prototype.
   std::string prototype(x86::Convention conv) const;
@@ -57,6 +66,9 @@ std::optional<CallSummary> importSummary(llvm::StringRef name,
 /// Argument registers, stack slots and rax return of a C prototype under
 /// `conv` (Win64 assigns registers by position, SysV per class).
 CallSummary summaryFromPrototype(const Prototype &p, x86::Convention conv);
+/// The extra arguments a printf (scanf) format asks for, in order: true for
+/// a floating-point one. nullopt if it cannot tell (long double, %n$, ...).
+std::optional<std::vector<bool>> formatArguments(llvm::StringRef format, bool scanf);
 /// Per thread: whether signature analysis types other virtual calls by the
 /// union of the functions some vtable of the image has in their slot (on by
 /// default; the first, bottom-up analysis pass turns it off so its results

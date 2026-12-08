@@ -40,3 +40,6 @@
 # RUN: kraftwerk-server %t/a.dylib --tool=lift --tool-args='{"addr":"show","view":"c"}' | FileCheck %s --check-prefix=APPLE-PRINTF
 # APPLE-PRINTF: uint64_t show(uint64_t x0, uint64_t x1) {
 # APPLE-PRINTF-NEXT: printf("%d %ld\n", x0, x1);
+# `push rax` overwritten after homing r8 and r9 is no read of rax.
+# RUN: kraftwerk-server %t/w.exe --tool=function_signature --tool-args='{"addr":"0x140001040"}' | FileCheck %s --check-prefix=WIN-COMPLETE
+# WIN-COMPLETE: sub_140001040: i64 (rcx, rdx, ...){{$}}

@@ -741,6 +741,104 @@ std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
 /// Apple arm64's variadic convention (arguments past the named ones on the
 /// stack): set while analysing or rewriting a Mach-O arm64 function.
 thread_local bool tlAppleVariadic = false;
+/// The image being analysed or rewritten (constant format strings of
+/// variadic imports); null outside.
+thread_local const BinaryImage *tlImage = nullptr;
+/// The lifted function's own declared argument registers (its prototype)
+/// and its name: passed on as they came in, they are real arguments of a
+/// variadic call (the signature walk's ownArgRegs).
+thread_local std::set<unsigned> tlOwnArgRegs;
+thread_local std::string tlOwnFunction;
+
+/// The format parameter of a variadic C library function: the last named
+/// parameter, a (wide) character pointer named like a format, or any
+/// character pointer of a *printf/*scanf function.
+static std::optional<unsigned> formatParam(const Prototype &p) {
+  if (!p.variadic || p.params.empty())
+    return std::nullopt;
+  const auto &[n, t] = p.params.back();
+  std::string sp = llvm::StringRef(t.spelling).lower();
+  bool chars = t.pointer && (sp.find("char") != std::string::npos || sp.find("wstr") != std::string::npos ||
+                             sp.find("lpcstr") != std::string::npos || sp.find("lpstr") != std::string::npos);
+  std::string ln = llvm::StringRef(n).lower(), fn = llvm::StringRef(p.name).lower();
+  bool named = ln.find("format") != std::string::npos || ln.find("fmt") != std::string::npos;
+  bool family = fn.find("printf") != std::string::npos || fn.find("scanf") != std::string::npos;
+  if (chars && (named || family))
+    return unsigned(p.params.size() - 1);
+  return std::nullopt;
+}
+
+std::optional<std::vector<bool>> formatArgs(llvm::StringRef f, bool scanf) {
+  std::vector<bool> out;
+  for (size_t i = 0; i < f.size(); ++i) {
+    if (f[i] != '%')
+      continue;
+    if (++i >= f.size())
+      return std::nullopt;
+    if (f[i] == '%')
+      continue;
+    bool suppress = false;
+    if (scanf && f[i] == '*') {
+      suppress = true;
+      ++i;
+    }
+    // positional arguments (%1$d): not counted here
+    size_t j = i;
+    while (j < f.size() && llvm::isDigit(f[j]))
+      ++j;
+    if (j < f.size() && f[j] == '$')
+      return std::nullopt;
+    while (i < f.size() && llvm::StringRef("-+ #0'").contains(f[i]))
+      ++i;
+    // width, precision ('*': an int argument)
+    for (int part = 0; part < 2; ++part) {
+      if (part == 1) {
+        if (i >= f.size() || f[i] != '.')
+          break;
+        ++i;
+      }
+      if (i < f.size() && f[i] == '*') {
+        if (scanf)
+          return std::nullopt;
+        out.push_back(false);
+        ++i;
+      } else {
+        while (i < f.size() && llvm::isDigit(f[i]))
+          ++i;
+      }
+    }
+    bool longDouble = false;
+    while (i < f.size() && llvm::StringRef("hlLqjztIw").contains(f[i])) {
+      if (f[i] == 'L')
+        longDouble = true;
+      if (f[i] == 'I') { // MSVC I32 / I64
+        while (i + 1 < f.size() && llvm::isDigit(f[i + 1]))
+          ++i;
+      }
+      ++i;
+    }
+    if (i >= f.size())
+      return std::nullopt;
+    char c = f[i];
+    if (scanf && c == '[') { // a scanset: up to its ]
+      size_t e = f.find(']', i + (i + 1 < f.size() && f[i + 1] == ']' ? 2 : 1));
+      if (e == llvm::StringRef::npos)
+        return std::nullopt;
+      i = e;
+    } else if (!llvm::StringRef("diouxXcsCSpneEfFgGaA").contains(c)) {
+      return std::nullopt;
+    }
+    if (suppress)
+      continue;
+    bool fp = !scanf && llvm::StringRef("eEfFgGaA").contains(c);
+    if (fp && longDouble)
+      return std::nullopt; // x87 long double: on the stack
+    out.push_back(fp);
+    if (out.size() > 64)
+      return std::nullopt;
+  }
+  return out;
+}
 
 /// Virtual calls typed by the union of what some vtable has in their slot
 /// (CallSummary.h, setVtableUnion); off in the first analysis pass.
@@ -1739,17 +1837,75 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     int64_t appleVa = 0;
     if (s && s->variadic && appleVariadic)
       appleVa = 8 * int64_t(appleVaSlots(state[kSp]));
-    readFrom(state[kSp], s ? int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1, true);
+    // A variadic import with a constant format: exactly its arguments, in
+    // registers in convention order (Win64: by position), then stack slots.
+    std::optional<std::vector<unsigned>> fmtRegs;
+    if (s && s->variadic && !appleVariadic && s->formatArg >= 0 &&
+        unsigned(s->formatArg) < intArgs.size()) {
+      llvm::APInt at;
+      std::optional<std::vector<bool>> seq;
+      if (matchPattern(state[intArgs[s->formatArg]], m_ConstantInt(&at)))
+        if (auto str = argnotes::cString(image, at.getZExtValue(), s->formatWide ? 2 : 1))
+          seq = formatArgs(*str, s->formatScanf);
+      if (seq) {
+        fmtRegs.emplace();
+        bool win = conv == x86::Convention::Win64;
+        unsigned ni = s->intArgs, nf = s->fpArgs, pos = std::max(s->intArgs, s->fpArgs), stack = 0;
+        for (bool fp : *seq) {
+          if (win) {
+            if (pos < intArgs.size())
+              fmtRegs->push_back(fp ? fpArgs[pos] : intArgs[pos]);
+            else
+              ++stack;
+            ++pos;
+          } else if (fp ? nf < fpArgs.size() : ni < intArgs.size()) {
+            fmtRegs->push_back(fp ? fpArgs[nf++] : intArgs[ni++]);
+          } else {
+            ++stack;
+          }
+        }
+        appleVa = 8 * int64_t(stack); // (stack slots past the named ones)
+      }
+    }
+    // (From the call's rsp, which points at the pushed return address.)
+    readFrom(state[kSp],
+             s ? int64_t(arch->callPushBytes) + int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1,
+             true);
     push(target);
     if (s) {
+      // (Win64: each position passes its integer or its float register.)
+      bool win = conv == x86::Convention::Win64;
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
-        push(state[intArgs[j]]);
+        if (!(win && (s->winFloatPositions >> j & 1)))
+          push(state[intArgs[j]]);
       for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
-        push(state[fpArgs[j]]);
+        if (!win || (s->winFloatPositions >> j & 1) || !s->winFloatPositions)
+          push(state[fpArgs[j]]);
       // A variadic callee: the extra arguments this caller sets (not the
       // registers it leaves as they came in), as many vector registers as
       // al says.
-      if (s->variadic && !appleVariadic) {
+      if (fmtRegs) {
+        for (unsigned r : *fmtRegs)
+          push(state[r]);
+        if (conv != x86::Convention::Win64)
+          push(state[kRet]); // al
+      } else if (s->variadic && !appleVariadic && conv == x86::Convention::Win64) {
+        // Win64: the further integer registers the caller sets (variadic
+        // floats are copied into them).
+        auto passed = [&](unsigned reg) {
+          Value v = state[reg];
+          if (isa_and_nonnull<mach::UndefOp>(v.getDefiningOp()))
+            return false;
+          auto a = dyn_cast<BlockArgument>(v);
+          return !(a && a.getOwner() == &entry && a.getArgNumber() == reg) || ownArgRegs.test(reg);
+        };
+        unsigned last = std::max(s->intArgs, s->fpArgs);
+        for (unsigned j = last; j < intArgs.size(); ++j)
+          if (passed(intArgs[j]))
+            last = j + 1;
+        for (unsigned j = std::max(s->intArgs, s->fpArgs); j < last; ++j)
+          push(state[intArgs[j]]);
+      } else if (s->variadic && !appleVariadic) {
         auto passed = [&](unsigned reg) {
           Value v = state[reg];
           if (isa_and_nonnull<mach::UndefOp>(v.getDefiningOp()))
@@ -1924,15 +2080,32 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       // A store the next memory operation overwrites in full before
       // anything reads memory (`push rax` as an 8-byte allocation, then
       // `mov qword [rsp], 0`): what it stored is no input.
+      // (Also past stores to other frame slots in between: `push rax`,
+      // homing r8 and r9, then `mov [rsp], rdx`.)
       if (auto st = dyn_cast<mach::StoreOp>(d); st && st.getResult().hasOneUse()) {
-        auto next = dyn_cast<mach::StoreOp>(*st.getResult().getUsers().begin());
-        bool same = next && next.getMem() == st.getResult();
-        if (same && next.getAddr() != st.getAddr()) {
-          auto a = offsetFrom(st.getAddr(), entryRsp), b = offsetFrom(next.getAddr(), entryRsp);
-          same = a && b && *a == *b;
+        auto bytesOf = [](Type t) -> int64_t {
+          return t.isIntOrFloat() ? std::max<int64_t>(1, t.getIntOrFloatBitWidth() / 8) : 0;
+        };
+        auto a = offsetFrom(st.getAddr(), entryRsp);
+        int64_t aw = bytesOf(st.getValue().getType());
+        bool overwritten = false;
+        mach::StoreOp cur = st;
+        for (int step = 0; step < 8 && cur.getResult().hasOneUse(); ++step) {
+          auto next = dyn_cast<mach::StoreOp>(*cur.getResult().getUsers().begin());
+          if (!next || next.getMem() != cur.getResult())
+            break;
+          auto b = next.getAddr() == st.getAddr() ? a : offsetFrom(next.getAddr(), entryRsp);
+          int64_t bw = bytesOf(next.getValue().getType());
+          if (next.getAddr() == st.getAddr() || (a && b && *a == *b)) {
+            overwritten = bw >= aw;
+            break;
+          }
+          // another slot: disjoint from the stored bytes, or give up
+          if (!a || !b || !aw || !bw || !(*b + bw <= *a || *a + aw <= *b))
+            break;
+          cur = next;
         }
-        if (same && next.getValue().getType().getIntOrFloatBitWidth() >=
-                        st.getValue().getType().getIntOrFloatBitWidth()) {
+        if (overwritten) {
           push(st.getMem());
           push(st.getAddr());
           continue;
@@ -2044,7 +2217,10 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     // The named arguments are parameters; al (the vector count tested
     // before the saves) is not.
     for (unsigned j = 0; j < vaNamedInt && j < intArgs.size(); ++j)
-      used.set(intArgs[j]);
+      // (Win64: a named float position reads its xmm register, not the GPR.)
+      if (!(conv == x86::Convention::Win64 && j < fpArgs.size() && used.test(fpArgs[j]) &&
+            !used.test(intArgs[j])))
+        used.set(intArgs[j]);
     for (unsigned j = 0; j < vaNamedFp && j < fpArgs.size(); ++j)
       used.set(fpArgs[j]);
     if (vaFpSaved)
@@ -2064,6 +2240,18 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   };
   sig.intCount = addPrefix(intArgs);
   sig.fpCount = addPrefix(fpArgs);
+  // Win64 assigns argument registers by position: a position is an integer
+  // or a float, so the other register of a used position is no filler
+  // parameter (`f(int a, double d)`: rcx, xmm1; not xmm0).
+  if (conv == x86::Convention::Win64)
+    for (unsigned j = 0; j < intArgs.size() && j < fpArgs.size(); ++j) {
+      bool i = used.test(intArgs[j]), f = used.test(fpArgs[j]);
+      unsigned drop = i && !f ? fpArgs[j] : f && !i ? intArgs[j] : ~0u;
+      if (drop != ~0u && taken.test(drop)) {
+        llvm::erase(sig.params, drop);
+        taken.reset(drop);
+      }
+    }
   sig.stackArgs = stackSlots;
   unsigned rsp = kSp;
   sig.ownStack = used.test(rsp) && stackSlots == 0;
@@ -2685,9 +2873,69 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     llvm::IRBuilder<> sb(c);
     for (llvm::Value *v : appleStackVarArgs(c, state(archI.spIdx), sb))
       args.push_back(v);
+  } else if (proto.variadic && (win || conv == Convention::SysV)) {
+    // Further arguments: what a constant format asks for (in its order:
+    // integers and doubles from their registers, then the stack), else the
+    // integer registers up to the last one the caller sets and (SysV) as
+    // many vector registers as a constant al says.
+    llvm::Type *dbl = llvm::Type::getDoubleTy(ctx);
+    std::optional<std::vector<bool>> seq;
+    CallSummary fs = summaryFromPrototype(proto, conv);
+    if (tlImage && fs.formatArg >= 0 && unsigned(fs.formatArg) < intRegs.size())
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(state(intRegs[fs.formatArg])))
+        if (auto str = argnotes::cString(*tlImage, k->getZExtValue(), fs.formatWide ? 2 : 1))
+          seq = formatArgs(*str, fs.formatScanf);
+    if (seq) {
+      for (bool fp : *seq) {
+        llvm::Type *ty = fp ? dbl : i64;
+        if (win) {
+          args.push_back(pos < intRegs.size()
+                             ? fromReg(state(fp ? fpRegs[pos] : intRegs[pos]), ty)
+                             : fromStack(ty));
+          ++pos;
+        } else if (fp) {
+          args.push_back(fps < fpRegs.size() ? fromReg(state(fpRegs[fps++]), ty) : fromStack(ty));
+        } else {
+          args.push_back(ints < intRegs.size() ? fromReg(state(intRegs[ints++]), ty) : fromStack(ty));
+        }
+      }
+    } else {
+      auto set = [&](unsigned reg) {
+        llvm::Value *v = state(reg);
+        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+          return false;
+        if (auto *fr = llvm::dyn_cast<llvm::FreezeInst>(v);
+            fr && (llvm::isa<llvm::PoisonValue>(fr->getOperand(0)) || llvm::isa<llvm::UndefValue>(fr->getOperand(0))))
+          return false;
+        if (auto *a = llvm::dyn_cast<llvm::Argument>(v))
+          return !(a->getParent()->arg_size() == kNumStateValues && a->getArgNo() == reg) ||
+                 (tlOwnArgRegs.count(reg) && a->getParent()->getName().starts_with(tlOwnFunction));
+        return true;
+      };
+      unsigned from = win ? pos : ints, last = from;
+      for (unsigned j = from; j < intRegs.size(); ++j)
+        if (set(intRegs[j]))
+          last = j + 1;
+      for (unsigned j = from; j < last; ++j)
+        args.push_back(state(intRegs[j]));
+      if (!win) {
+        namespace pm = llvm::PatternMatch;
+        const llvm::APInt *al = nullptr, *mask = nullptr;
+        llvm::Value *rax = state(kRet);
+        std::optional<uint64_t> n;
+        if (pm::match(rax, pm::m_APInt(al)))
+          n = al->getZExtValue() & 0xff;
+        else if (pm::match(rax, pm::m_c_Or(pm::m_And(pm::m_Value(), pm::m_APInt(mask)), pm::m_APInt(al))) &&
+                 (mask->getZExtValue() & 0xff) == 0)
+          n = al->getZExtValue() & 0xff;
+        if (n)
+          for (unsigned j = fps; j < *n && j < fpRegs.size(); ++j)
+            args.push_back(fromReg(state(fpRegs[j]), dbl));
+      }
+    }
   } else if (proto.variadic) {
     // Further arguments the caller may pass: the remaining integer argument
-    // registers (Win64 copies variadic floats there too).
+    // registers.
     unsigned from = win ? pos : ints;
     for (unsigned j = from; j < intRegs.size(); ++j)
       args.push_back(state(intRegs[j]));
@@ -3578,9 +3826,11 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
                                 const BinaryImage &image) {
   struct AppleVa {
     bool saved = tlAppleVariadic;
-    ~AppleVa() { tlAppleVariadic = saved; }
+    const BinaryImage *savedImage = tlImage;
+    ~AppleVa() { tlAppleVariadic = saved; tlImage = savedImage; }
   } appleVa;
   tlAppleVariadic = conv == x86::Convention::AAPCS64 && image.isMachO();
+  tlImage = &image;
   if (conv == x86::Convention::None)
     return 0;
   const unsigned kNumStateValues = convInfo(conv).arch->numValues;
@@ -3772,9 +4022,11 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                            const std::function<std::string(uint64_t)> &nameOf) {
   struct AppleVa {
     bool saved = tlAppleVariadic;
-    ~AppleVa() { tlAppleVariadic = saved; }
+    const BinaryImage *savedImage = tlImage;
+    ~AppleVa() { tlAppleVariadic = saved; tlImage = savedImage; }
   } appleVa;
   tlAppleVariadic = conv == x86::Convention::AAPCS64 && image.isMachO();
+  tlImage = &image;
   using x86::Convention;
   ConventionInfo ci = convInfo(conv);
   const common::ArchInfo &archI = *ci.arch;
@@ -4031,9 +4283,17 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       types.push_back(v->getType());
     };
     unsigned namedArgs = 0; // variadic callee: its named arguments
+    // Win64: each position passes its integer or its float register.
+    auto intPos = [&](unsigned j) {
+      return !(conv == Convention::Win64 && (s->winFloatPositions >> j & 1));
+    };
+    auto fpPos = [&](unsigned j) {
+      return conv != Convention::Win64 || !s->winFloatPositions || (s->winFloatPositions >> j & 1);
+    };
     if (s) {
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
-        add(state(intArgs[j]));
+        if (intPos(j))
+          add(state(intArgs[j]));
       if (s->variadic && tlAppleVariadic) {
         // Apple arm64: the named arguments in registers, the others in the
         // 8-byte slots the caller stored from the call's sp up (in this
@@ -4076,7 +4336,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         if (al)
           nFp = std::max<unsigned>(nFp, unsigned(std::min<uint64_t>(*al, fpArgs.size())));
         for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
-          add(state(fpArgs[j]));
+          if (fpPos(j))
+            add(state(fpArgs[j]));
         namedArgs = unsigned(args.size());
         for (unsigned j = s->intArgs; j < last; ++j)
           add(state(intArgs[j]));
@@ -4084,7 +4345,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           add(state(fpArgs[j]));
       } else {
         for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
-          add(state(fpArgs[j]));
+          if (fpPos(j))
+            add(state(fpArgs[j]));
       }
       // Stack arguments: the callee's entry rsp is the call's rsp.
       for (unsigned j = 0; j < s->stackArgs; ++j) {
@@ -4986,6 +5248,15 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     // own stack addressed so that LLVM can promote its slots; then clean
     // up.
     if (csig && req.llvmOptLevel > 0) {
+      tlOwnArgRegs.clear();
+      tlOwnFunction = name;
+      if (auto own = ownPrototype(image, req.addr, *conv); own && !own->variadic) {
+        CallSummary ps = summaryFromPrototype(*own, *conv);
+        std::vector<unsigned> ir, fr;
+        argRegs(*conv, ir, fr);
+        for (unsigned j = 0; j < ps.intArgs && j < ir.size(); ++j)
+          tlOwnArgRegs.insert(ir[j]);
+      }
       bool again =
           rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf);
       again |= rewriteImportTailJumps(*optMod, *conv, image) > 0;
@@ -5213,6 +5484,13 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   out.returnsFP = sig->returnsFP;
   out.complete = sig->complete;
   out.variadic = sig->variadic;
+  if (conv == x86::Convention::Win64) {
+    std::vector<unsigned> ir, fr;
+    argRegs(conv, ir, fr);
+    for (unsigned j = 0; j < ir.size() && j < fr.size(); ++j)
+      if (llvm::is_contained(sig->params, fr[j]) && !llvm::is_contained(sig->params, ir[j]))
+        out.winFloatPositions |= 1u << j;
+  }
   if (!sig->complete)
     out.source = sig->reason;
   return out;
@@ -5244,6 +5522,10 @@ std::string CallSummary::prototype(x86::Convention conv) const {
 }
 
 void service::setVtableUnion(bool on) { tlVtableUnion = on; }
+
+std::optional<std::vector<bool>> service::formatArguments(llvm::StringRef format, bool scanf) {
+  return formatArgs(format, scanf);
+}
 
 CallSummary service::summaryFromPrototype(const Prototype &p,
                                           x86::Convention conv) {
@@ -5325,10 +5607,12 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
     bool fp = t.cls == CType::FP && t.size <= 8; // x87 long double: memory
     if (win) {
       if (pos < 4) {
-        if (fp)
+        if (fp) {
           s.fpArgs = std::max(s.fpArgs, pos + 1);
-        else
+          s.winFloatPositions |= 1u << pos;
+        } else {
           s.intArgs = std::max(s.intArgs, pos + 1);
+        }
       } else {
         ++s.stackArgs;
       }
@@ -5356,6 +5640,26 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
     // Apple arm64: the named arguments in registers, the others on the
     // stack (the caller's slots: CallSummary::variadic).
     s.variadic = true;
+  } else if (p.variadic && (conv == x86::Convention::SysV || win)) {
+    // The named arguments; a caller passes more (the argument registers it
+    // sets, al vector registers; exactly what a constant format asks for).
+    s.variadic = true;
+    if (auto fi = formatParam(p)) {
+      unsigned k = 0;
+      if (win) {
+        k = *fi + (hidden && !p.hiddenReturn ? 1 : 0);
+      } else {
+        for (unsigned j = 0; j < *fi; ++j)
+          if (!(p.params[j].second.cls == CType::FP && p.params[j].second.size <= 8))
+            ++k;
+        if (hidden && !p.hiddenReturn)
+          ++k;
+      }
+      s.formatArg = int(k);
+      s.formatScanf = llvm::StringRef(p.name).lower().find("scanf") != std::string::npos;
+      std::string fs = llvm::StringRef(p.params[*fi].second.spelling).lower();
+      s.formatWide = fs.find("wchar") != std::string::npos || fs.find("wstr") != std::string::npos;
+    }
   } else if (p.variadic) {
     // The caller passes an unknown number of further arguments: Win64
     // variadic callees read them from the integer registers (floats are

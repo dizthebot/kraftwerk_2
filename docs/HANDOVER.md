@@ -640,6 +640,21 @@ unpacking, Studio view.
   `appleVaSlots` in the signature walk, `appleStackVarArgs` in the call
   rewrite, also for variadic imports, whose summaries then keep only the
   named registers; `tlAppleVariadic`); test `summary-variadic-abis.test`.
+  Calls to variadic imports (2026-12-08, SysV and Win64): the summary
+  keeps the named registers (`variadic`) and `formatArg` marks a printf
+  or scanf format parameter (the last named one, a character pointer
+  named like a format or of a *printf/*scanf function); a constant format
+  gives the extra arguments exactly (`formatArguments`: integers and
+  doubles in convention order, Win64 by position, then stack slots), else
+  the registers the caller sets (its own declared parameters count:
+  `tlOwnArgRegs`), SysV vector registers as a constant al says. Win64
+  arguments by position: the signature drops the other register of a
+  used position (`f(int, double)`: rcx, xmm1), `winFloatPositions` in the
+  summary (stored in the flags column, bits 8-11) makes callers pass each
+  position's own register. A call's stack read now starts at the pushed
+  return address (`callPushBytes` + home space + slots; the last stack
+  argument was missed before). `push rax` overwritten after stores to
+  other slots is no read. Lift format 12; test `variadic-imports.test`.
   Test `summary-variadic.test`
   (`Inputs/variadic.c`). Studio: Esc / Alt+Left / Alt+Right into another
   function now show its lift, as Go to does.
