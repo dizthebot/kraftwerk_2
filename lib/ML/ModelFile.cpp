@@ -7,6 +7,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
 
 #include <zlib.h>
 
@@ -411,6 +412,8 @@ private:
                    StringRef prefix, const std::string &note);
   void analyzeZip(const Zip &z);
   void analyzeTorchZip(const Zip &z, StringRef prefix);
+  void rejudgeTorchScript(const StringMap<const ZipEntry *> &byName,
+                          StringRef prefix);
   bool analyzeLegacyTorch();
   void analyzeNpy(ArrayRef<uint8_t> data, uint64_t bias, StringRef name,
                   const std::string &note);
@@ -746,6 +749,73 @@ bool Analyzer::analyzeLegacyTorch() {
   return true;
 }
 
+/// TorchScript archives are read by torch.jit.load's C++ unpickler, which
+/// imports no Python: it resolves `__torch__.*` to the classes compiled
+/// from the archive's code/, `torch.jit._pickle.*` and a few torch names to
+/// its own handlers, and refuses anything else. The code itself (which
+/// runs: __setstate__ methods at load, forward later) is what matters, and
+/// it is not analyzed yet.
+void Analyzer::rejudgeTorchScript(const StringMap<const ZipEntry *> &byName,
+                                  StringRef prefix) {
+  static const char *builtin[] = {
+      "torch._utils._rebuild_tensor_v2", "torch._utils._rebuild_qtensor",
+      "torch._utils._rebuild_sparse_tensor", "collections.OrderedDict",
+      "builtins.set", "torch.device", "torch.Size"};
+  for (PickleUnit &u : m.pickles) {
+    if (!StringRef(u.name).starts_with(prefix))
+      continue;
+    PickleReport &r = u.report;
+    r.verdict = Verdict::Allowed;
+    for (CalleeReport &c : r.callees) {
+      StringRef n = c.name;
+      bool known = false;
+      for (const char *b : builtin)
+        known |= n == b;
+      if (n.starts_with("__torch__.")) {
+        // __torch__.a.b.Class is defined in code/__torch__/a/b.py.
+        StringRef mod = n.rsplit('.').first;
+        std::string file = (prefix + "code/" + mod + ".py").str();
+        std::replace(file.begin() + prefix.size() + 5, file.end() - 3, '.', '/');
+        if (byName.count(file)) {
+          c.verdict = Verdict::Allowed;
+          c.why = "TorchScript class compiled from " + file.substr(prefix.size());
+        } else {
+          c.verdict = Verdict::Unknown;
+          c.why = "TorchScript class with no code/ file (" +
+                  file.substr(prefix.size()) + "): torch.jit.load fails";
+        }
+      } else if (n.starts_with("torch.jit._pickle.") ||
+                 (n.starts_with("torch.") && n.ends_with("Storage")) || known) {
+        c.verdict = Verdict::Allowed;
+        c.why = "handled by the TorchScript unpickler itself";
+      } else {
+        if (c.verdict == Verdict::Dangerous && !c.offsets.empty())
+          finding(c.offsets.front(), Severity::Warning,
+                  c.name + " in a TorchScript archive: torch.jit.load "
+                           "refuses it, but Python's pickle would call it ("
+                           "torch.load if constants.pkl were removed)");
+        c.verdict = Verdict::Unknown;
+        c.why = "not a name the TorchScript unpickler knows: torch.jit.load "
+                "refuses the archive (no Python is imported)";
+      }
+      r.verdict = std::max(r.verdict, c.verdict);
+    }
+    for (const Finding &f : r.reasons)
+      if (f.severity != Severity::Info)
+        r.verdict = std::max(r.verdict, Verdict::Unknown);
+    r.weightsOnlyLoads = false;
+    r.weightsOnlyReject =
+        "a TorchScript archive: torch.load(weights_only=True) refuses it";
+    // The code runs (class __setstate__ at load, methods later) and is not
+    // analyzed: at least unknown.
+    r.verdict = std::max(r.verdict, Verdict::Unknown);
+  }
+  finding(0, Severity::Info,
+          "TorchScript: the code in code/ runs when the model is loaded "
+          "(__setstate__) and used; it is not analyzed yet, so the verdict "
+          "is at most unknown");
+}
+
 void Analyzer::analyzeTorchZip(const Zip &z, StringRef prefix) {
   StringMap<const ZipEntry *> byName;
   for (const ZipEntry &ze : z.entries)
@@ -777,6 +847,15 @@ void Analyzer::analyzeTorchZip(const Zip &z, StringRef prefix) {
     m.format = "TorchScript zip";
     m.info.push_back(
         {"TorchScript", formatv("{0} code files (code/ not analyzed yet)", code)});
+    // torch.load hands an archive to torch.jit.load only if it has
+    // constants.pkl (torch.serialization._is_torchscript_zip); otherwise
+    // data.pkl goes through Python's unpickler.
+    if (byName.count((prefix + "constants.pkl").str()))
+      rejudgeTorchScript(byName, prefix);
+    else
+      finding(0, Severity::Warning,
+              "code/ without constants.pkl: torch.load does not treat it as "
+              "TorchScript and unpickles data.pkl with Python's pickle");
   }
   // Storages of the data pickle.
   for (PickleUnit &u : m.pickles) {
@@ -922,7 +1001,9 @@ void Analyzer::analyzeZip(const Zip &z) {
     unsigned other = 0;
     for (const ZipEntry *ze : pkls) {
       StringRef n = ze->e.name;
-      if (!n.ends_with("data.pkl") && !n.ends_with("constants.pkl"))
+      if (!n.ends_with("data.pkl") && !n.ends_with("constants.pkl") &&
+          !(StringRef(m.format).contains("TorchScript") &&
+            n.ends_with("traced_inputs.pkl")))
         ++other;
     }
     if (other)
@@ -944,6 +1025,171 @@ void Analyzer::finish() {
     m.weightsOnlyLoads = true;
 }
 
+/// safetensors: u64 header length, a JSON header, the tensor bytes. Holds
+/// no code; checked as the safetensors library checks it (offsets
+/// contiguous from 0 to the end of the file, sizes from dtype x shape).
+static bool looksLikeSafetensors(ArrayRef<uint8_t> d) {
+  if (d.size() < 10)
+    return false;
+  uint64_t n = 0;
+  for (int k = 7; k >= 0; --k)
+    n = n << 8 | d[k];
+  return n >= 2 && n <= d.size() - 8 && d[8] == '{';
+}
+
+static void analyzeSafetensors(ArrayRef<uint8_t> d, ModelFile &m) {
+  auto finding = [&](uint64_t off, Severity s, const Twine &msg) {
+    m.findings.push_back({off, s, msg.str()});
+  };
+  uint64_t n = 0;
+  for (int k = 7; k >= 0; --k)
+    n = n << 8 | d[k];
+  StringRef header(reinterpret_cast<const char *>(d.data() + 8), n);
+  if (n > 100 * 1024 * 1024)
+    finding(0, Severity::Warning,
+            formatv("header of {0} bytes (the safetensors library refuses "
+                    "more than 100 MB)",
+                    n));
+  auto parsed = json::parse(header.rtrim(' '));
+  if (!parsed) {
+    finding(8, Severity::Error,
+            "header is not valid JSON: " + toString(parsed.takeError()));
+    return;
+  }
+  const json::Object *o = parsed->getAsObject();
+  if (!o) {
+    finding(8, Severity::Error, "header is not a JSON object");
+    return;
+  }
+  // Size in bits per element.
+  static const std::pair<const char *, unsigned> dtypes[] = {
+      {"BOOL", 8},     {"U8", 8},       {"I8", 8},       {"F8_E5M2", 8},
+      {"F8_E4M3", 8},  {"F8_E8M0", 8},  {"I16", 16},     {"U16", 16},
+      {"F16", 16},     {"BF16", 16},    {"I32", 32},     {"U32", 32},
+      {"F32", 32},     {"I64", 64},     {"U64", 64},     {"F64", 64},
+      {"C64", 64},     {"F4", 4},       {"F6_E2M3", 6},  {"F6_E3M2", 6}};
+  uint64_t dataStart = 8 + n, dataSize = d.size() - dataStart;
+  struct T {
+    std::string name;
+    uint64_t begin, end;
+  };
+  std::vector<T> ts;
+  std::map<std::string, std::pair<unsigned, uint64_t>> mix;
+  uint64_t params = 0;
+  for (const auto &kv : *o) {
+    std::string name = kv.first.str();
+    if (name == "__metadata__") {
+      const json::Object *md = kv.second.getAsObject();
+      if (!md) {
+        finding(8, Severity::Error, "__metadata__ is not an object");
+        continue;
+      }
+      for (const auto &mkv : *md) {
+        auto v = mkv.second.getAsString();
+        if (!v)
+          finding(8, Severity::Warning,
+                  "__metadata__." + mkv.first.str() +
+                      " is not a string (the safetensors library refuses it)");
+        else
+          m.info.push_back({"metadata " + mkv.first.str(),
+                            pyStrRepr(*v, 120)});
+      }
+      continue;
+    }
+    std::string label = "tensor " + pyStrRepr(name, 60);
+    const json::Object *t = kv.second.getAsObject();
+    if (!t) {
+      finding(8, Severity::Error, label + ": not an object");
+      continue;
+    }
+    auto dt = t->getString("dtype");
+    const json::Array *shape = t->getArray("shape");
+    const json::Array *offs = t->getArray("data_offsets");
+    if (!dt || !shape || !offs || offs->size() != 2) {
+      finding(8, Severity::Error,
+              label + ": needs dtype, shape and data_offsets [begin, end]");
+      continue;
+    }
+    unsigned bits = 0;
+    for (auto &[dn, b] : dtypes)
+      if (*dt == dn)
+        bits = b;
+    if (!bits)
+      finding(8, Severity::Warning, label + ": unknown dtype " + dt->str());
+    uint64_t numel = 1;
+    bool ok = true;
+    for (const json::Value &dim : *shape) {
+      auto v = dim.getAsInteger();
+      if (!v || *v < 0) {
+        finding(8, Severity::Error, label + ": shape entry is not a "
+                                            "non-negative integer");
+        ok = false;
+        break;
+      }
+      if (*v && numel > UINT64_MAX / uint64_t(*v) / 64) {
+        finding(8, Severity::Error, label + ": element count overflows");
+        ok = false;
+        break;
+      }
+      numel *= uint64_t(*v);
+    }
+    auto b = (*offs)[0].getAsInteger(), e = (*offs)[1].getAsInteger();
+    if (!b || !e || *b < 0 || *e < *b) {
+      finding(8, Severity::Error, label + ": bad data_offsets");
+      continue;
+    }
+    if (uint64_t(*e) > dataSize)
+      finding(8, Severity::Error,
+              label + formatv(": data [{0}, {1}) runs past the end of the "
+                              "file (data section of {2} bytes)",
+                              *b, *e, dataSize));
+    if (ok && bits && (numel * bits + 7) / 8 != uint64_t(*e - *b))
+      finding(8, Severity::Error,
+              label + formatv(": {0} x {1} needs {2} bytes, data_offsets "
+                              "give {3}",
+                              dt->str(), numel, (numel * bits + 7) / 8,
+                              *e - *b));
+    if (ok)
+      params += numel;
+    auto &mx = mix[dt->str()];
+    ++mx.first;
+    mx.second += uint64_t(*e - *b);
+    ts.push_back({name, uint64_t(*b), uint64_t(*e)});
+  }
+  // Contiguous from 0, no gaps, no overlaps, nothing after the last.
+  std::sort(ts.begin(), ts.end(),
+            [](const T &a, const T &b) { return a.begin < b.begin; });
+  uint64_t at = 0;
+  for (const T &t : ts) {
+    if (t.begin < at)
+      finding(dataStart + t.begin, Severity::Error,
+              "tensor " + pyStrRepr(t.name, 60) + " overlaps the one before");
+    else if (t.begin > at)
+      finding(dataStart + at, Severity::Warning,
+              formatv("{0} bytes before tensor {1} belong to no tensor (the "
+                      "safetensors library refuses gaps)",
+                      t.begin - at, pyStrRepr(t.name, 60))
+                  .str());
+    at = std::max(at, t.end);
+  }
+  if (at < dataSize)
+    finding(dataStart + at, Severity::Warning,
+            formatv("{0} bytes after the last tensor belong to no tensor",
+                    dataSize - at)
+                .str());
+  m.info.push_back({"header", formatv("{0} bytes, data at 0x{1:x-}", n,
+                                      dataStart)});
+  m.info.push_back({"tensors", std::to_string(ts.size())});
+  m.info.push_back({"parameters", std::to_string(params)});
+  std::string mixText;
+  for (auto &[dn, cb] : mix)
+    mixText += formatv("{0}{1} x{2} ({3} bytes)", mixText.empty() ? "" : ", ",
+                       dn, cb.first, cb.second)
+                   .str();
+  if (!mixText.empty())
+    m.info.push_back({"dtypes", mixText});
+}
+
 ModelFile Analyzer::run() {
   if (isGguf(d)) {
     m.format = "GGUF";
@@ -958,6 +1204,12 @@ ModelFile Analyzer::run() {
       m.verdict = std::max(m.verdict, t.lint.verdict);
       m.templates.push_back(std::move(t));
     }
+    return std::move(m);
+  }
+  if (looksLikeSafetensors(d)) {
+    m.format = "safetensors";
+    analyzeSafetensors(d, m);
+    m.verdict = Verdict::Allowed;
     return std::move(m);
   }
   if (d.size() >= 4 && rd32(d, 0) == 0x04034b50) {
@@ -1061,7 +1313,7 @@ ModelFile analyzeModelFile(ArrayRef<uint8_t> data, StringRef fileName) {
 }
 
 bool looksLikeModelFile(ArrayRef<uint8_t> d) {
-  if (isGguf(d))
+  if (isGguf(d) || looksLikeSafetensors(d))
     return true;
   if (d.size() >= 6 && memcmp(d.data(), "\x93NUMPY", 6) == 0)
     return true;
@@ -1097,7 +1349,7 @@ void printModelSummary(const ModelFile &m, raw_ostream &os) {
                                     : "method " + std::to_string(e.method),
                     e.size, e.dataOffset);
   }
-  if (!m.gguf)
+  if (!m.gguf && m.format != "safetensors")
     os << "pickles: " << m.pickles.size() << "\n";
   for (const PickleUnit &u : m.pickles) {
     os << formatv("  {0}: 0x{1:x-}-0x{2:x-}, protocol {3}, {4} opcodes, {5}",
@@ -1138,8 +1390,9 @@ void printModelSummary(const ModelFile &m, raw_ostream &os) {
     }
   } else {
     os << "verdict: "
-       << (m.noCode() ? "no code (no pickle in the file)"
-                      : verdictName(m.verdict))
+       << (m.format == "safetensors" ? "no code (safetensors holds data only)"
+           : m.noCode()              ? "no code (no pickle in the file)"
+                                     : verdictName(m.verdict))
        << "\n";
   }
   if (!m.noCode()) {

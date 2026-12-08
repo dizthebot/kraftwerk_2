@@ -1,0 +1,50 @@
+# TorchScript archives (judged as torch.jit.load reads them) and
+# safetensors files (header and layout checks), written by our own code.
+# RUN: rm -rf %t && %python %S/../Inputs/ml/make-ts-st.py %t
+# RUN: kraftwerk-model %t/script.pt | FileCheck %s --check-prefix=TS
+# RUN: kraftwerk-model %t/script-missing.pt | FileCheck %s --check-prefix=MISS
+# RUN: kraftwerk-model %t/script-evil.pt | FileCheck %s --check-prefix=EVIL
+# RUN: kraftwerk-model %t/script-noconst.pt | FileCheck %s --check-prefix=NOCONST
+# RUN: kraftwerk-model %t/good.safetensors | FileCheck %s --check-prefix=ST
+# RUN: kraftwerk-model %t/st-size.safetensors | FileCheck %s --check-prefix=SIZE
+# RUN: kraftwerk-model %t/st-gap.safetensors | FileCheck %s --check-prefix=GAP
+# RUN: kraftwerk-model %t/st-overlap.safetensors | FileCheck %s --check-prefix=OVER
+# RUN: kraftwerk-model %t/st-past-end.safetensors | FileCheck %s --check-prefix=END
+# RUN: kraftwerk-model %t/st-trailer.safetensors | FileCheck %s --check-prefix=TRAIL
+# RUN: kraftwerk-model %t/st-json.safetensors | FileCheck %s --check-prefix=JSON
+# RUN: kraftwerk-model %t/st-metadata.safetensors | FileCheck %s --check-prefix=MD
+# RUN: kraftwerk-model %t/st-dtype.safetensors | FileCheck %s --check-prefix=DT
+
+# TS: format: TorchScript zip
+# TS: verdict: unknown
+# TS: weights_only: rejects (a TorchScript archive
+# TS: info: TorchScript: the code in code/ runs
+# TS-NOT: more .pkl entries
+
+# MISS: unknown   __torch__.gone.Net (TorchScript class with no code/ file (code/__torch__/gone.py)
+
+# EVIL: verdict: unknown
+# EVIL: unknown   posix.system (not a name the TorchScript unpickler knows
+# EVIL: warning: posix.system in a TorchScript archive: torch.jit.load refuses it, but Python's pickle would call it
+
+# NOCONST: verdict: dangerous
+# NOCONST: dangerous posix.system
+# NOCONST: warning: code/ without constants.pkl
+
+# ST: format: safetensors
+# ST: metadata format: 'pt'
+# ST: tensors: 3
+# ST: parameters: 43
+# ST: dtypes: BF16 x1 (16 bytes), F32 x1 (128 bytes), U8 x1 (3 bytes)
+# ST-NOT: pickles:
+# ST: verdict: no code (safetensors holds data only)
+# ST-NOT: findings
+
+# SIZE: error: tensor 'a': F32 x 32 needs 128 bytes, data_offsets give 100
+# GAP: warning: 4 bytes before tensor 'b' belong to no tensor
+# OVER: error: tensor 'b' overlaps the one before
+# END: error: tensor 'a': data [0, 64) runs past the end of the file (data section of 16 bytes)
+# TRAIL: warning: 16 bytes after the last tensor belong to no tensor
+# JSON: error: header is not valid JSON
+# MD: warning: __metadata__.n is not a string
+# DT: warning: tensor 'a': unknown dtype Q9

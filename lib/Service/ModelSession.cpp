@@ -84,7 +84,7 @@ bool ModelSession::looksLikeModel(StringRef path) {
   StringRef ext = llvm::sys::path::extension(path);
   static const char *exts[] = {".pkl", ".pickle", ".pt", ".pth", ".ckpt",
                                ".bin", ".npy", ".npz", ".joblib", ".gguf",
-                               ".sav", ".dat", ".model"};
+                               ".sav", ".dat", ".model", ".safetensors"};
   bool known = false;
   for (const char *e : exts)
     known |= ext.equals_insensitive(e);

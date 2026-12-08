@@ -455,3 +455,32 @@ models, HDF5 (`.h5` Keras files), TensorFlow SavedModel graphs.
   contexts; the known-template table is empty; no real torch/joblib
   files tried yet.
 
+
+## M4 so far (2026-12-08)
+
+Tried on real files (`~/tests/pytorch_test`): a `.pth` state dict (30
+float32 CUDA tensors; allowed, weights_only loads), the same model traced
+(`torch.jit.trace`) and as safetensors.
+
+- **TorchScript pickles** (`rejudgeTorchScript` in `ModelFile.cpp`):
+  torch.jit.load reads them with its C++ unpickler, which imports no
+  Python. `__torch__.a.b.C` is allowed when `code/__torch__/a/b.py`
+  exists (unknown otherwise: the load fails); `torch.jit._pickle.*`,
+  storages and the rebuild functions are its own handlers; any other name
+  is unknown (refused), with a warning when Python's pickle would have
+  called something dangerous. The verdict is at most unknown, since the
+  code in `code/` runs and is not analyzed; weights_only rejects. Only
+  archives with `constants.pkl` count as TorchScript (as torch.load
+  decides); without it a warning, and data.pkl is judged as a pickle.
+  Before this the real traced file was "dangerous" for every class (dunder
+  attribute walk on `__torch__`). `traced_inputs.pkl` is no longer an
+  "extra .pkl".
+- **safetensors**: u64 length + JSON header; checks the JSON, dtype x
+  shape against data_offsets, data past the end, gaps, overlaps, bytes
+  after the last tensor, non-string `__metadata__` values, unknown dtypes,
+  headers over 100 MB. Shows header size, tensor count, parameters, dtype
+  mix and metadata. Verdict "no code (safetensors holds data only)". The
+  real file matches the `.pth` (705979 parameters). Studio opens
+  `.safetensors` (overview only; no tensor table yet).
+- Test `torchscript-safetensors.test`, inputs from
+  `test/Inputs/ml/make-ts-st.py`.
