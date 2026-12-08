@@ -559,8 +559,12 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
   stored), then every function without a stored lift, in parallel (up to
   16 threads), each stored under the key /api/lift uses (`makeLiftSetup`,
   shared with /api/lift; `storeJobLift`). Opening another file cancels it.
-  Progress: the toolbar button ("Lifting 42%…", click cancels) and a bar
-  on top of the Jobs pane; the client refreshes functions (lifted tags)
+  Progress: one percentage over both phases (signatures and lifts against
+  their sum: `liftAllPercent`), the phase as "1/2 signatures"/"2/2
+  lifting", functions per second and the time left in the current phase
+  (`phaseSeconds` from the server; stored lifts not counted in the rate),
+  in the toolbar button ("Lift all 42% (2/2 lifting)…", click cancels)
+  and a bar on top of the Jobs pane; the client refreshes functions (lifted tags)
   and summaries every 3 s while it runs. Not tested in lit (no HTTP in the
   tool mode); tried by hand on a 168-function PE (2 s, all tagged).
 - Functions pane keys: arrow keys, PageUp/PageDown, Home/End walk the

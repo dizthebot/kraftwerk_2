@@ -356,6 +356,7 @@ struct LiftAllJob {
   double seconds = 0;
   std::mutex mu;
   std::string phase; // "signatures", "lifting", "done", "cancelled"
+  std::chrono::steady_clock::time_point phaseStarted; // (rates, estimates)
   AnalysisProgress analysis;
 };
 
@@ -4474,6 +4475,7 @@ void addRoutes(httplib::Server &svr) {
       auto setPhase = [&](const char *p) {
         std::lock_guard<std::mutex> g(job->mu);
         job->phase = p;
+        job->phaseStarted = std::chrono::steady_clock::now();
       };
       auto img = s->image();
       std::vector<uint64_t> addrs;
@@ -4551,9 +4553,13 @@ void addRoutes(httplib::Server &svr) {
     if (!j)
       return sendJson(res, json::Object{{"running", false}});
     std::string phase;
+    double phaseSecs = 0;
     {
       std::lock_guard<std::mutex> g(j->mu);
       phase = j->phase;
+      phaseSecs = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                j->phaseStarted)
+                      .count();
     }
     double secs = j->running ? std::chrono::duration<double>(
                                    std::chrono::steady_clock::now() - j->started)
@@ -4567,6 +4573,7 @@ void addRoutes(httplib::Server &svr) {
                                {"already", j->already.load()},
                                {"signaturesTotal", j->analysis.total.load()},
                                {"signaturesDone", j->analysis.done.load()},
+                               {"phaseSeconds", j->running ? phaseSecs : 0.0},
                                {"seconds", secs}});
   });
 

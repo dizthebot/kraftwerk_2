@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { COPYRIGHT, Logo } from './Logo';
 import { api, type RecentFile } from '../api';
 import { PANES, showPane, resetLayout } from '../App';
-import { cancelAnalysis, cancelLiftAll, clearLiftCache, liftAllPercent, loadSession, setStatus, startAnalysis, startLiftAll } from '../store';
+import { cancelAnalysis, cancelLiftAll, clearLiftCache, liftAllPercent, liftAllPhase, loadSession, setStatus, startAnalysis, startLiftAll } from '../store';
 import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLiftOptions, setState, useStore } from '../store';
 
 export function Toolbar() {
@@ -153,7 +153,7 @@ export function Toolbar() {
         : <button className="btn primary" disabled={!session} onClick={() => liftCurrent(true)} title="Lift the current function (F5)">Lift (F5)</button>}
       {liftAll?.running
         ? <button className="btn" onClick={cancelLiftAll} title="Cancel lifting all functions (the lifts done so far stay stored)">
-            {liftAll.phase === 'signatures' ? 'Signatures' : 'Lifting'} {liftAllPercent(liftAll)}%…
+            Lift all {liftAllPercent(liftAll)}% ({liftAllPhase(liftAll)})…
           </button>
         : analysis?.running
         ? <button className="btn" onClick={cancelAnalysis} title="Cancel the analysis">Analyzing {analysis.done}/{analysis.total}…</button>

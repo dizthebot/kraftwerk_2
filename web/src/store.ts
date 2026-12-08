@@ -679,11 +679,45 @@ export function pollLiftAll() {
 
 export function cancelLiftAll() { api.cancelLiftAll().catch(() => {}); }
 
-/** Progress of lifting all functions, 0-100 (the signatures phase counts
- *  on its own). */
+/** Progress of lifting all functions, 0-100, over both phases: the
+ *  signatures and the lifts count against their sum (one run from 0 to
+ *  100, not one per phase). */
 export function liftAllPercent(a: LiftAllStatus): number {
-  const [d, t] = a.phase === 'signatures' ? [a.signaturesDone ?? 0, a.signaturesTotal ?? 0] : [a.done ?? 0, a.total ?? 0];
-  return t ? Math.min(100, Math.floor((100 * d) / t)) : 0;
+  if (a.phase === 'done') return 100;
+  const st = a.signaturesTotal ?? 0, sd = Math.min(a.signaturesDone ?? 0, st);
+  const lt = a.total ?? 0;
+  const ld = a.phase === 'signatures' ? 0 : Math.min(a.done ?? 0, lt);
+  const t = st + lt;
+  return t ? Math.min(100, Math.floor((100 * (sd + ld)) / t)) : 0;
+}
+
+/** "1/2 signatures" / "2/2 lifting", the phase of lifting all functions. */
+export function liftAllPhase(a: LiftAllStatus): string {
+  return a.phase === 'signatures' ? '1/2 signatures' : a.phase === 'lifting' ? '2/2 lifting' : a.phase ?? '';
+}
+
+/** Functions per second in the current phase and the seconds it still
+ *  needs (stored lifts skipped in the lifting phase are not counted in the
+ *  rate); null until there is enough to measure. */
+export function liftAllRate(a: LiftAllStatus): { perSecond: number; left: number } | null {
+  const secs = a.phaseSeconds ?? 0;
+  if (!a.running || secs < 1) return null;
+  const [done, total, skipped] = a.phase === 'signatures'
+    ? [a.signaturesDone ?? 0, a.signaturesTotal ?? 0, 0]
+    : [a.done ?? 0, a.total ?? 0, a.already ?? 0];
+  const worked = done - skipped;
+  if (worked <= 0) return null;
+  const perSecond = worked / secs;
+  return { perSecond, left: Math.max(0, total - done) / perSecond };
+}
+
+/** 75 -> "1 m 15 s". */
+export function shortDuration(s: number): string {
+  s = Math.round(s);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} m ${s % 60} s`;
+  return `${Math.floor(m / 60)} h ${m % 60} m`;
 }
 
 /** Short argument column text: "2", "1+s2", "?" (not reliable). */

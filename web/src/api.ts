@@ -125,6 +125,8 @@ export interface Summary { addr: Hex; intArgs: number; fpArgs: number; stackArgs
 export interface LiftAllStatus {
   running: boolean; phase?: string; total?: number; done?: number; failed?: number; already?: number;
   signaturesTotal?: number; signaturesDone?: number; seconds?: number;
+  /** Seconds in the current phase (for the rate and the estimate). */
+  phaseSeconds?: number;
 }
 export interface AnalysisStatus { running: boolean; phase?: string; total?: number; done?: number; incomplete?: number; failed?: number; seconds?: number }
 export interface NamingStatus {

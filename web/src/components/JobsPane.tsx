@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from 'react';
 import { api, big, type JobInfo } from '../api';
-import { cancelJob, cancelLiftAll, liftAllPercent, openFunction, useStore } from '../store';
+import { cancelJob, cancelLiftAll, liftAllPercent, liftAllPhase, liftAllRate, openFunction, shortDuration, useStore } from '../store';
 
 export function JobsPane() {
   const session = useStore((s) => s.session);
@@ -32,19 +32,25 @@ export function JobsPane() {
         {running ? `${running} running` : 'No lift running'} · {jobs.length} jobs
       </div>
       {liftAll && (() => {
-        const pct = liftAll.running ? liftAllPercent(liftAll) : liftAll.phase === 'done' ? 100 : liftAllPercent(liftAll);
-        const what = liftAll.phase === 'signatures'
-          ? `signatures ${liftAll.signaturesDone ?? 0}/${liftAll.signaturesTotal ?? 0}`
-          : `${liftAll.done ?? 0}/${liftAll.total ?? 0} functions`;
+        const pct = liftAllPercent(liftAll);
+        const rate = liftAllRate(liftAll);
+        const count = liftAll.phase === 'signatures'
+          ? `${liftAll.signaturesDone ?? 0}/${liftAll.signaturesTotal ?? 0}`
+          : `${liftAll.done ?? 0}/${liftAll.total ?? 0}`;
         return (
-          <div className="liftall-row mono" title={`Lift all functions: ${liftAll.phase}` +
+          <div className="liftall-row mono" title={`Lift all functions: ${liftAllPhase(liftAll)}` +
+               '\nPhase 1 computes the signatures (argument counts for calls), phase 2 lifts every function.' +
                (liftAll.already ? `\n${liftAll.already} were already stored` : '') +
                (liftAll.failed ? `\n${liftAll.failed} failed` : '')}>
             <span style={{ color: 'var(--func)' }}>Lift all</span>
+            <span style={{ color: liftAll.running ? 'var(--accent)' : 'var(--fg-dim)' }}>{liftAllPhase(liftAll)}</span>
             <div className="progress"><div style={{ width: `${pct}%` }} /></div>
             <span style={{ color: liftAll.running ? 'var(--accent)' : 'var(--fg-dim)', minWidth: '4ch', textAlign: 'right' }}>{pct}%</span>
             <span style={{ color: 'var(--fg-dim)' }}>
-              {liftAll.running ? what : `${liftAll.phase} · ${what}`} · {(liftAll.seconds ?? 0).toFixed(0)} s
+              {count}
+              {rate ? ` · ${rate.perSecond >= 10 ? rate.perSecond.toFixed(0) : rate.perSecond.toFixed(1)} funcs/s` : ''}
+              {rate ? ` · ~${shortDuration(rate.left)} left${liftAll.phase === 'signatures' ? ' in this phase' : ''}` : ''}
+              {` · ${shortDuration(liftAll.seconds ?? 0)}`}
               {liftAll.failed ? <span style={{ color: 'var(--danger)' }}> · {liftAll.failed} failed</span> : null}
             </span>
             {liftAll.running && <button className="btn small" onClick={cancelLiftAll}>Cancel</button>}
