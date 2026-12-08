@@ -1,0 +1,40 @@
+# GitHub sometimes cancels the macOS arm64 job of the release workflow
+# because no hosted runner picks it up ("The job was not acquired by Runner
+# of type hosted even after multiple attempts"). This reruns the failed jobs
+# of such a run, up to 3 attempts in all; other failures are left alone.
+# (A run is only rerun once it has completed, hence a separate workflow.)
+
+name: retry-macos
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun if a job found no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          retry=false
+          for job in $(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.conclusion == "cancelled") | .id'); do
+            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q "not acquired by Runner"; then
+              retry=true
+            fi
+          done
+          if [ "$retry" = true ]; then
+            echo "A job found no runner; rerunning the failed jobs of run $RUN."
+            gh run rerun "$RUN" --failed --repo "$REPO"
+          else
+            echo "No job was cancelled for lack of a runner; nothing to do."
+          fi
