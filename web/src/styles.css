@@ -311,6 +311,8 @@ input[type='checkbox'] { accent-color: var(--accent); }
 }
 .frow .fsize { color: var(--fg-dim); width: 5ch; text-align: right; flex: none; }
 .frow.current .fname { font-weight: 700; }
+.frow.selected { background: var(--hl); box-shadow: inset 3px 0 0 var(--warn, #e8a33d); }
+.frow.selected.cursor { background: linear-gradient(var(--hl), var(--hl)), var(--sel); }
 
 /* Disassembly */
 .d-seg { color: var(--addr); }

@@ -792,6 +792,11 @@ class Printer {
   Expr Constant(const llvm::APInt &v);
   Expr Float(const llvm::ConstantFP *c);
   Expr FCompare(const llvm::FCmpInst *c);
+  /// A float compare's predicate on the given operands (a lane's).
+  Expr FCompareOf(const llvm::FCmpInst *c, const Expr &a, const Expr &b);
+  /// Lane k of a vector of bools (compares, and/or/xor/not of them,
+  /// constants) as a C condition.
+  std::optional<Expr> LaneCond(const llvm::Value *v, unsigned k);
   Expr Vector(const llvm::Instruction *i);
   std::optional<Expr> TableLoad(const llvm::LoadInst *l);
   // a vector value's lane k, as its C type (FP lanes as double / float)
@@ -1776,6 +1781,54 @@ Expr Printer::LaneOf(const llvm::Value *v, unsigned k) {
   if (auto *kc = llvm::dyn_cast<llvm::Constant>(v); kc && lt->isIntegerTy())
     if (auto bits = VectorBits(kc))
       return Constant(bits->extractBits(ew, k * ew));
+  if (auto *kc = llvm::dyn_cast<llvm::Constant>(v))
+    if (auto *cf = llvm::dyn_cast_or_null<llvm::ConstantFP>(kc->getAggregateElement(k)))
+      return Float(cf);
+  // Kraftwerk: a lane-wise operation printed in place (no variable of its
+  // own): lane k of it from lane k of its operands, not the whole vector
+  // rebuilt and shifted.
+  if (auto *in = llvm::dyn_cast<llvm::Instruction>(v); in && !names.count(in) &&
+      in->getType()->isVectorTy()) {
+    if (auto *c = llvm::dyn_cast<llvm::CastInst>(in); c && c->getOperand(0)->getType()->isVectorTy() &&
+        llvm::cast<llvm::FixedVectorType>(c->getOperand(0)->getType())->getNumElements() ==
+            llvm::cast<llvm::FixedVectorType>(in->getType())->getNumElements()) {
+      llvm::Type *st = Lane(c->getOperand(0)->getType());
+      const unsigned sw = st->getPrimitiveSizeInBits();
+      const bool ok = (st->isIntegerTy() ? UType(sw).size() : CType(st).size()) && CType(lt).size() && sw > 1;
+      switch (c->getOpcode()) {
+        case llvm::Instruction::SIToFP:
+          if (ok) return Cast(CType(lt), Cast(SType(sw), LaneOf(c->getOperand(0), k)));
+          break;
+        case llvm::Instruction::UIToFP: case llvm::Instruction::FPToUI:
+        case llvm::Instruction::FPExt: case llvm::Instruction::FPTrunc:
+          if (ok) return Cast(CType(lt), LaneOf(c->getOperand(0), k));
+          break;
+        case llvm::Instruction::FPToSI:
+          if (ok) return Cast(UType(ew), Cast(SType(ew), LaneOf(c->getOperand(0), k)));
+          break;
+        case llvm::Instruction::ZExt: case llvm::Instruction::Trunc:
+          if (ok) return Cast(UType(ew), LaneOf(c->getOperand(0), k));
+          break;
+        case llvm::Instruction::SExt:
+          if (ok) return Cast(UType(ew), Cast(SType(sw), LaneOf(c->getOperand(0), k)));
+          break;
+        default: break;
+      }
+    }
+    if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(in); b && !lt->isIntegerTy()) {
+      const char *op = nullptr;
+      int prec = kAdditive;
+      switch (b->getOpcode()) {
+        case llvm::Instruction::FAdd: op = "+"; break;
+        case llvm::Instruction::FSub: op = "-"; break;
+        case llvm::Instruction::FMul: op = "*"; prec = kMultiplicative; break;
+        case llvm::Instruction::FDiv: op = "/"; prec = kMultiplicative; break;
+        default: break;
+      }
+      if (op && CType(lt).size())
+        return Bin(LaneOf(b->getOperand(0), k), op, LaneOf(b->getOperand(1), k), prec);
+    }
+  }
   const Expr whole = Value(v);
   const Expr bits = k == 0 ? Cast(UType(ew), whole)
                            : Cast(UType(ew), Bin(whole, ">>", {std::to_string(k * ew), kPrimary}, kShift));
@@ -1940,11 +1993,7 @@ Expr Printer::Vector(const llvm::Instruction *i) {
     std::vector<std::optional<Expr>> lanes(n);
     for (unsigned k = 0; k < n; ++k) {
       if (sw == 1) {  // a bool lane: all ones (sext) or 1 (zext)
-        std::optional<Expr> b;
-        if (auto *sc = llvm::dyn_cast<llvm::ICmpInst>(src))
-          b = LaneCompare(sc, k);
-        else if (Width(src->getType()))
-          b = Bin(Bin(Value(src), ">>", {std::to_string(k), kPrimary}, kShift), "&", {"1", kPrimary}, kBitAnd);
+        std::optional<Expr> b = LaneCond(src, k);
         if (!b)
           return Unsupported(i);
         const Expr one = c->getOpcode() == Instruction::SExt
@@ -1962,7 +2011,86 @@ Expr Printer::Vector(const llvm::Instruction *i) {
     }
     return pack(lanes);
   }
+  // Kraftwerk: a lane-wise select (blendv, the saturation of cvttps2dq):
+  // each lane its own ?:.
+  if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(i); sel && sel->getCondition()->getType()->isVectorTy()) {
+    std::vector<std::optional<Expr>> lanes(n);
+    for (unsigned k = 0; k < n; ++k) {
+      auto cond = LaneCond(sel->getCondition(), k);
+      if (!cond)
+        return Unsupported(i);
+      const Expr a = LaneOf(sel->getTrueValue(), k), b = LaneOf(sel->getFalseValue(), k);
+      lanes[k] = Expr{Paren(*cond, kTernary + 1) + " ? " + Paren(a, kTernary + 1) + " : " + Paren(b, kTernary), kTernary};
+    }
+    return pack(lanes);
+  }
+  // Kraftwerk: lane-wise conversions between integers and floating point
+  // (cvtdq2ps & co., and the uitofp LLVM forms from zero-extended lanes).
+  if (auto *c = llvm::dyn_cast<llvm::CastInst>(i); c && c->getOperand(0)->getType()->isVectorTy()) {
+    const auto op = c->getOpcode();
+    if (op == Instruction::SIToFP || op == Instruction::UIToFP || op == Instruction::FPToSI ||
+        op == Instruction::FPToUI || op == Instruction::FPExt || op == Instruction::FPTrunc) {
+      const llvm::Value *src = c->getOperand(0);
+      llvm::Type *st = Lane(src->getType());
+      const unsigned sw = st->getPrimitiveSizeInBits();
+      if ((st->isIntegerTy() && !UType(sw).size()) || (!st->isIntegerTy() && !CType(st).size()))
+        return Unsupported(i);
+      std::vector<std::optional<Expr>> lanes(n);
+      for (unsigned k = 0; k < n; ++k) {
+        Expr l = LaneOf(src, k);
+        if (op == Instruction::SIToFP)
+          l = Cast(SType(sw), l);
+        if (op == Instruction::FPToSI)
+          lanes[k] = Cast(UType(ew), Cast(SType(ew), l));
+        else
+          lanes[k] = Cast(CType(lt), l);
+      }
+      return pack(lanes);
+    }
+  }
   return Unsupported(i);
+}
+
+// Kraftwerk: lane k of a vector of bools as a C condition.
+std::optional<Expr> Printer::LaneCond(const llvm::Value *v, unsigned k) {
+  if (auto *c = llvm::dyn_cast<llvm::ICmpInst>(v))
+    return LaneCompare(c, k);
+  if (auto *c = llvm::dyn_cast<llvm::FCmpInst>(v)) {
+    llvm::Type *t = c->getOperand(0)->getType();
+    if (!t->isVectorTy() || !CType(Lane(t)).size())
+      return std::nullopt;
+    return FCompareOf(c, LaneOf(c->getOperand(0), k), LaneOf(c->getOperand(1), k));
+  }
+  if (auto *cv = llvm::dyn_cast<llvm::Constant>(v)) {
+    if (auto *e = llvm::dyn_cast_or_null<llvm::ConstantInt>(cv->getAggregateElement(k)))
+      return Expr{e->isZero() ? "0" : "1", kPrimary};
+    return std::nullopt;
+  }
+  if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    const char *op = nullptr;
+    int prec = 0;
+    switch (b->getOpcode()) {
+      case llvm::Instruction::And: op = "&&"; prec = kLogAnd; break;
+      case llvm::Instruction::Or: op = "||"; prec = kLogOr; break;
+      case llvm::Instruction::Xor: op = "!="; prec = kEquality; break;
+      default: return std::nullopt;
+    }
+    // xor with all ones: not
+    if (b->getOpcode() == llvm::Instruction::Xor)
+      if (auto *k1 = llvm::dyn_cast<llvm::Constant>(b->getOperand(1)); k1 && k1->isAllOnesValue()) {
+        auto x = LaneCond(b->getOperand(0), k);
+        if (!x)
+          return std::nullopt;
+        return Expr{"!" + Paren(*x, kUnary), kUnary};
+      }
+    auto l = LaneCond(b->getOperand(0), k), r = LaneCond(b->getOperand(1), k);
+    if (!l || !r)
+      return std::nullopt;
+    return Bin(*l, op, *r, prec);
+  }
+  if (Width(v->getType()))  // a mask computed otherwise: its bit k
+    return Bin(Bin(Value(v), ">>", {std::to_string(k), kPrimary}, kShift), "&", {"1", kPrimary}, kBitAnd);
+  return std::nullopt;
 }
 
 // Kraftwerk: lane k of a vector compare as a C condition.
@@ -1994,7 +2122,10 @@ std::optional<Expr> Printer::LaneCompare(const llvm::ICmpInst *c, unsigned k) {
 }
 
 Expr Printer::FCompare(const llvm::FCmpInst *c) {
-  const Expr a = Value(c->getOperand(0)), b = Value(c->getOperand(1));
+  return FCompareOf(c, Value(c->getOperand(0)), Value(c->getOperand(1)));
+}
+
+Expr Printer::FCompareOf(const llvm::FCmpInst *c, const Expr &a, const Expr &b) {
   auto call = [&](const char *fn) { return Expr{std::string(fn) + "(" + a.s + ", " + b.s + ")", kPrimary}; };
   auto not_ = [&](const Expr &e) { return Expr{"!" + Paren(e, kUnary), kUnary}; };
   switch (c->getPredicate()) {
@@ -2723,7 +2854,7 @@ Expr Printer::Compute(const llvm::Instruction *i) {
     return Vector(i);
   }
   if (auto *s = llvm::dyn_cast<llvm::SelectInst>(i); s && s->getCondition()->getType()->isVectorTy()) {
-    return Unsupported(i);  // a lane-wise select
+    return Vector(i);  // a lane-wise select
   }
   if (auto *e = llvm::dyn_cast<llvm::ExtractElementInst>(i)) {
     auto *idx = llvm::dyn_cast<llvm::ConstantInt>(e->getIndexOperand());

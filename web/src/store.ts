@@ -105,6 +105,8 @@ export interface State {
   liftOptions: LiftOptions;
   lift: LiftState | null;
   outputTab: 'c' | 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag' | 'lean';
+  /** Functions marked in the functions pane (Ctrl/Shift-click), by address. */
+  selectedFunctions: Set<string>;
   theme: ThemeName;
   /** Show C++ names demangled in every view (remembered per browser). */
   demangle: boolean;
@@ -172,6 +174,7 @@ let state: State = {
   liftOptions: savedLiftOptions ?? { abi: '', resolve: true, mba: false, optimize: true, optLevel: 2, returns: 'rax', calleeArity: true, snapshot: false },
   lift: null,
   outputTab: 'c',
+  selectedFunctions: new Set(),
   theme: savedTheme,
   demangle: savedDemangle,
   cve: null,
@@ -234,7 +237,7 @@ export function setLiftOptions(o: Partial<LiftOptions>) {
 
 export async function loadSession(session: SessionInfo | null) {
   setState({
-    session, functions: [], cursor: null, func: null, history: [], future: [],
+    session, functions: [], selectedFunctions: new Set(), cursor: null, func: null, history: [], future: [],
     lift: null, chat: [], agentItems: [], xrefsFor: null, importNames: new Map(),
     cve: null, cveMarks: new Map(), cveDiff: null,
   });

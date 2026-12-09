@@ -362,9 +362,19 @@ function NameAllDialog() {
   const functions = useStore((s) => s.functions);
   const names = useStore((s) => s.names);
   const func = useStore((s) => s.func);
-  // The function shown in the pseudo C view, by default the only one named.
-  const [scope, setScope] = useState<'current' | 'all'>(func ? 'current' : 'all');
-  const [onlyUnnamed, setOnlyUnnamed] = useState(true);
+  const selected = useStore((s) => s.selectedFunctions);
+  // Functions marked in the functions pane, else the function shown in the
+  // pseudo C view, by default the only ones named.
+  type Scope = 'selected' | 'current' | 'all';
+  const [scope, setScopeRaw] = useState<Scope>(selected.size ? 'selected' : func ? 'current' : 'all');
+  // Marked functions are named even if they have a name (that is why they
+  // were marked); all functions: only those without a name, by default.
+  const [onlyUnnamed, setOnlyUnnamed] = useState(!selected.size);
+  const setScope = (sc: Scope) => { setScopeRaw(sc); setOnlyUnnamed(sc === 'all'); };
+  const selectedUnnamed = [...selected].filter((a) => {
+    const f = functions.find((x) => x.addr === a);
+    return f && f.name.startsWith('sub_') && !names.has(big(a));
+  }).length;
   const [comments, setComments] = useState(true);
   const [variables, setVariables] = useState(true);
   const [maxFunctions, setMaxFunctions] = useState(0);
@@ -375,7 +385,9 @@ function NameAllDialog() {
   const start = async () => {
     try {
       await api.nameAll(scope === 'current' && func
-        ? { onlyUnnamed, comments, variables, maxFunctions: 1, parallel: 1, minConfidence, functions: [func.addr] }
+        ? { onlyUnnamed: true, comments, variables, maxFunctions: 1, parallel: 1, minConfidence, functions: [func.addr] }
+        : scope === 'selected' && selected.size
+        ? { onlyUnnamed, comments, variables, maxFunctions: 0, parallel, minConfidence, functions: [...selected] }
         : { onlyUnnamed, comments, variables, maxFunctions, parallel, minConfidence });
       close();
       pollNaming();
@@ -390,14 +402,17 @@ function NameAllDialog() {
         Signatures are analyzed first if that has not been done.
       </div>
       <>
+        <label title="Ctrl+click or Shift+click functions in the functions pane to mark them"><input type="radio" checked={scope === 'selected'} disabled={!selected.size} onChange={() => setScope('selected')} /> the functions marked in the functions pane ({selected.size ? `${selected.size}` : 'none: Ctrl/Shift+click to mark'})</label>
         <label><input type="radio" checked={scope === 'current'} disabled={!func} onChange={() => setScope('current')} /> only the current function{func ? ` (${displayName(big(func.addr))})` : ' (none open)'}</label>
         <label><input type="radio" checked={scope === 'all'} onChange={() => setScope('all')} /> all functions</label>
       </>
       {scope === 'all' && <label><input type="checkbox" checked={onlyUnnamed} onChange={(e) => setOnlyUnnamed(e.target.checked)} /> only functions without a name ({unnamed} of {functions.length})</label>}
+      {scope === 'selected' && <label><input type="checkbox" checked={onlyUnnamed} onChange={(e) => setOnlyUnnamed(e.target.checked)} /> only those without a name ({selectedUnnamed} of {selected.size}; the others keep theirs)</label>}
       <label><input type="checkbox" checked={comments} onChange={(e) => setComments(e.target.checked)} /> also add the model's one-line description as a comment</label>
       <label><input type="checkbox" checked={variables} onChange={(e) => setVariables(e.target.checked)} /> also name parameters and local variables (in the pseudo C; your own variable names stay)</label>
-      {scope === 'all' && <>
-      <div className="row"><label>At most</label><input type="number" min={0} value={maxFunctions} onChange={(e) => setMaxFunctions(Number(e.target.value))} /><span className="hint">functions (0 = all)</span></div>
+      {scope === 'all' &&
+      <div className="row"><label>At most</label><input type="number" min={0} value={maxFunctions} onChange={(e) => setMaxFunctions(Number(e.target.value))} /><span className="hint">functions (0 = all)</span></div>}
+      {scope !== 'current' && <>
       <div className="row"><label>Parallel requests</label><input type="number" min={1} max={16} value={parallel} onChange={(e) => setParallel(Number(e.target.value))} /><span className="hint">needs llama-server -np N</span></div>
       </>}
       <div className="row"><label>Min. confidence</label><input type="number" min={0} max={1} step={0.05} value={minConfidence} onChange={(e) => setMinConfidence(Number(e.target.value))} /><span className="hint">skip less certain names</span></div>

@@ -1,0 +1,11 @@
+# Lane-wise int <-> float conversions and lane-wise selects of vectors print
+# lane by lane (they were UNSUPPORTED): bytes to floats times 1/255, and the
+# truncating conversion whose out-of-range lanes become 0x80000000.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld %S/../Inputs/u8-to-float.c -o %t/u.so
+# RUN: kraftwerk-server %t/u.so --tool=lift --tool-args='{"addr":"u8_to_float","view":"c"}' | FileCheck %s --check-prefix=TOF
+# TOF-NOT: UNSUPPORTED
+# TOF: bits_f32((float)(t{{[0-9]+}} & 0xff) * 0.003921569f)
+# RUN: kraftwerk-server %t/u.so --tool=lift --tool-args='{"addr":"float_to_i32","view":"c"}' | FileCheck %s --check-prefix=TOI
+# TOI-NOT: UNSUPPORTED
+# TOI: f32_bits((uint32_t)t1) < 2.1474836e+09f && f32_bits((uint32_t)t1) >= -2.1474836e+09f ? (uint32_t)(int32_t)f32_bits((uint32_t)t1) : 0x80000000

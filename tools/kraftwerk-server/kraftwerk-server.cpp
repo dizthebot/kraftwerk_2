@@ -2091,8 +2091,28 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     watch.join();
   }
   setPhase("ordering");
-  std::vector<uint64_t> order = no.only.empty() ? bottomUpOrder(*s) : no.only;
   auto img = s->image();
+  std::vector<uint64_t> order;
+  if (no.only.empty()) {
+    order = bottomUpOrder(*s);
+  } else {
+    // The given functions (current or selected ones), callees first among
+    // them, so a caller sees its callees' new names.
+    std::set<uint64_t> chosen(no.only.begin(), no.only.end());
+    std::set<uint64_t> seen;
+    std::function<void(uint64_t)> visit = [&](uint64_t a) {
+      if (!seen.insert(a).second)
+        return;
+      FunctionExtent ext = s->disassembler().walk(*img, a, 5000);
+      for (const std::set<uint64_t> *set : {&ext.calls, &ext.tailCalls})
+        for (uint64_t c : *set)
+          if (chosen.count(c))
+            visit(c);
+      order.push_back(a);
+    };
+    for (uint64_t a : no.only)
+      visit(a);
+  }
   std::vector<uint64_t> todo;
   for (uint64_t a : order) {
     if (!img->isExecutable(a))

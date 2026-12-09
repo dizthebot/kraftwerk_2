@@ -47,6 +47,9 @@ export function FunctionsPane() {
   const functions = useStore((s) => s.functions);
   const func = useStore((s) => s.func);
   const summaries = useStore((s) => s.summaries);
+  const selected = useStore((s) => s.selectedFunctions);
+  // Shift+click marks from here (the last function clicked).
+  const anchor = useRef<string | null>(null);
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<Sort>('addr');
   // Show C++ names demangled, here and in every other view.
@@ -84,6 +87,14 @@ export function FunctionsPane() {
   // opens the function at once.
   const list = useRef<VirtualListHandle>(null);
   const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape' && selected.size) { setState({ selectedFunctions: new Set() }); e.preventDefault(); e.stopPropagation(); return; }
+    if (e.key === 'a' && (e.ctrlKey || e.metaKey) && rows.length) {
+      // Ctrl+A marks every function shown (the filter applies).
+      setState({ selectedFunctions: new Set(rows.map((r) => r.addr)) });
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!rows.length || e.altKey || e.ctrlKey || e.metaKey) return;
     const cur = func ? rows.findIndex((r) => r.addr === func.addr) : -1;
     const el = list.current?.element();
@@ -154,12 +165,33 @@ export function FunctionsPane() {
               const tip = `${f.name}${f.demangled ? `\n${f.demangled}` : ''}\n${f.addr}, ${f.size} bytes, ${f.insns} instructions` +
                 tagsLine +
                 (s ? `\n${s.proto}${s.complete ? '' : `\nnot reliable: ${s.source}`}` : '') +
-                '\nDouble-click or right-click to rename';
+                '\nDouble-click or right-click to rename; Ctrl/Shift+click to mark (Name functions)';
               return (
-                <div key={f.addr} style={style} className={'vrow frow' + (current ? ' cursor current' : '')}
+                <div key={f.addr} style={style} className={'vrow frow' + (current ? ' cursor current' : '') + (selected.has(f.addr) ? ' selected' : '')}
+                     onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); /* no text selection */ }}
                      onClick={(e) => {
                        // the list keeps the keyboard focus for the arrow keys
                        (e.currentTarget.closest('[tabindex]') as HTMLElement | null)?.focus();
+                       if (e.ctrlKey || e.metaKey) {
+                         // Ctrl/Cmd+click marks or unmarks (e.g. for Name functions)
+                         const next = new Set(selected);
+                         if (next.has(f.addr)) next.delete(f.addr); else next.add(f.addr);
+                         // the open function is the start of a selection
+                         if (!selected.size && func && func.addr !== f.addr && !next.has(func.addr) && rows.some((r) => r.addr === func.addr)) next.add(func.addr);
+                         setState({ selectedFunctions: next });
+                         anchor.current = f.addr;
+                         return;
+                       }
+                       if (e.shiftKey) {
+                         const from = rows.findIndex((r) => r.addr === (anchor.current ?? func?.addr));
+                         const lo = Math.min(from < 0 ? i : from, i), hi = Math.max(from < 0 ? i : from, i);
+                         const next = new Set(selected);
+                         for (let k = lo; k <= hi; ++k) next.add(rows[k].addr);
+                         setState({ selectedFunctions: next });
+                         return;
+                       }
+                       if (selected.size) setState({ selectedFunctions: new Set() });
+                       anchor.current = f.addr;
                        openFunction(big(f.addr));
                      }}
                      onDoubleClick={() => rename(f.addr)}
@@ -197,6 +229,8 @@ export function FunctionsPane() {
       </div>
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
         {rows.length} of {functions.length}
+        {selected.size > 0 && <> · <span style={{ color: 'var(--fg)' }}>{selected.size} marked</span>{' '}
+          <a className="addr-link" style={{ fontFamily: 'inherit' }} title="Unmark (Esc)" onClick={() => setState({ selectedFunctions: new Set() })}>clear</a></>}
         {taggedCount ? ` · ${taggedCount} tagged` : ''}
         {liftedCount ? ` · ${liftedCount} lifted` : ''}
         {summaries.size ? ` · ${summaries.size} signatures` : ''}
