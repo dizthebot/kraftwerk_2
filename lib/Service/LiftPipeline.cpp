@@ -5355,6 +5355,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     }
   } else if (req.resolve) { // either architecture
     x86::ResolveOptions ro;
+    ro.stopTargets = req.stopTargets;
     ro.maxIterations = req.resolveIterations;
     ro.cancel = req.cancel;
     if (conv)

@@ -52,6 +52,7 @@ add_mlir_library(KraftwerkService
   Disassembler.cpp
   ${KRAFTWERK_FUNCTION_EMULATOR}
   LiftPipeline.cpp
+  VMHandlers.cpp
   LLVMMBA.cpp
   Patcher.cpp
   JNI.cpp

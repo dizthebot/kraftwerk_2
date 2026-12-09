@@ -64,6 +64,46 @@ regions), dispatches that are compares rather than tables (follow the
 fetched byte), and the protected AArch64 dispatcher once an emulator
 supplies the table state.
 
+## Handler summaries (first cut, 2026-12-08)
+
+For a threaded VM whose program is not fixed (no entry with constant
+bytecode in sight), `service::summarizeHandlers` (`Service/VMHandlers.h`,
+agent and one-shot tool `vm_handlers`) works per handler:
+
+- `readHandlerTable`: int32 entries added to the table address (`rel32`) or
+  absolute ones (`abs64`), from entry 0 while they point at code.
+- Each handler is lifted like a function (resolution on, `returns: state`),
+  with `LiftRequest::stopTargets` = the whole table, so a jump into the
+  table (the dispatch) stays an exit instead of pulling the VM in
+  (`ResolveOptions::stopTargets`). Snapshot and MBA as for lifts.
+- The summary is read from the optimized IR: per exit (dispatch through
+  `__kraftwerk_jump_indirect`, or return), the path condition, the registers
+  changed, the stores in order (stack stores dropped unless `keep_stack`) and
+  the next target, all as expressions over the registers at entry; a load
+  reads memory as of its place among the stores.
+- Liveness across the VM (`live_only`, default): a register is kept if a
+  store, a dispatch target or a condition reads it, or a kept register's new
+  value does (fixed point over the summarized handlers).
+- `hash` of the summary text groups identical handlers, `shapeHash` (hex
+  constants masked) groups mutated copies.
+
+Test `test/Service/vm-handlers.test` (`Inputs/threaded-vm.s`: three
+handlers, two of them the same handler written with other registers).
+
+On the minidump's VM (table 0x14e609052, 5176 entries): without MBA all
+5176 in 333 s (5170 summarized; 3 without an exit, 1 instruction limit, 2
+32-bit string instructions, perhaps not handlers); with MBA about 0.2 s per
+handler (64 in 13 s). The summaries show the instruction format (20 bytes:
+two 64-bit operands minus the key at r10 and r10+8, a 32-bit opcode at
+r10+0x10 xor a key, r10 += 0x14), the rolling key at ctx+0xa8 updated per
+handler, and a register file reached through ctx+0xc0. Open: without MBA
+almost every handler has its own shape (the mutations differ in their MBA
+noise) and the liveness keeps every register; with MBA the summaries are
+much smaller, so grouping and liveness should be run with MBA (about 18
+minutes for the table); then a semantic hash (the summary evaluated on
+random contexts) instead of text, and the trace (pipeline step 4) from a
+VM state taken from a dump thread or a found entry.
+
 ## Pipeline
 
 1. **Entry.** A function whose code enters an interpreter with a constant

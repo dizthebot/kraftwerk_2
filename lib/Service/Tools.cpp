@@ -15,6 +15,7 @@
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/FunctionEmulator.h"
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/VMHandlers.h"
 #include "kraftwerk/Service/LLVMMBA.h"
 
 #ifdef KRAFTWERK_HAVE_SIMBA
@@ -1229,6 +1230,92 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"vm_handlers",
+               "Summaries of a virtual machine's handlers: reads the handler "
+               "table, lifts each handler on its own (whole machine state in "
+               "and out) and lists per exit the registers it changes, its "
+               "stores in order and the next dispatch target, as expressions "
+               "over the registers at the handler's entry. Handlers with the "
+               "same summary hash are identical; with the same shape hash "
+               "(constants masked) they are mutated copies of one handler.",
+               schema({{"table", prop("string", "address of the handler table")},
+                       {"kind", json::Object{{"type", "string"},
+                                             {"enum", json::Array{"rel32", "abs64"}},
+                                             {"description", "rel32 (default): int32 entries added to the table address; abs64: absolute addresses"}}},
+                       {"offset", prop("integer", "first entry to summarize (default 0)")},
+                       {"count", prop("integer", "entries to summarize (default 16, at most 8192)")},
+                       {"snapshot", prop("boolean", "treat the binary as a memory snapshot (minidumps)")},
+                       {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions (slower)")},
+                       {"keep_stack", prop("boolean", "also list stores to the machine stack")},
+                       {"live_only", prop("boolean", "only registers carried between handlers (read by stores, dispatch targets, conditions, or by such registers in a handler); default true")},
+                       {"summaries", prop("boolean", "print each handler's summary (default true; false: only the table and the groups)")}},
+                      {"table"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 auto img = ctx.session.image();
+                 uint64_t table = argAddr(ctx, a, "table");
+                 HandlerTableKind kind = argStr(a, "kind", "rel32") == "abs64"
+                                             ? HandlerTableKind::Abs64
+                                             : HandlerTableKind::Rel32;
+                 bool snapshot = argBool(a, "snapshot", img->isSnapshot());
+                 std::vector<uint64_t> all = readHandlerTable(*img, table, kind);
+                 size_t off = size_t(std::max<int64_t>(0, argInt(a, "offset", 0)));
+                 size_t cnt = size_t(std::clamp<int64_t>(argInt(a, "count", 16), 0, 8192));
+                 std::vector<uint64_t> pick;
+                 for (size_t i = off; i < all.size() && pick.size() < cnt; ++i)
+                   pick.push_back(all[i]);
+                 size_t distinct = std::set<uint64_t>(all.begin(), all.end()).size();
+                 std::string out = "handler table 0x" + llvm::utohexstr(table, true) + ": " +
+                                   std::to_string(all.size()) + " entries (" +
+                                   std::to_string(distinct) + " distinct handlers), summarizing " +
+                                   std::to_string(pick.size()) + " from entry " + std::to_string(off) + "\n";
+                 HandlerSummaryOptions o;
+                 o.snapshot = snapshot;
+                 o.mba = argBool(a, "mba", false);
+                 o.keepStack = argBool(a, "keep_stack", false);
+                 o.liveOnly = argBool(a, "live_only", true);
+                 o.handlers.insert(all.begin(), all.end());
+                 o.cancel = ctx.cancel;
+                 auto t0 = std::chrono::steady_clock::now();
+                 std::vector<std::string> live;
+                 std::vector<HandlerSummary> sums = summarizeHandlers(*img, pick, o, &live);
+                 if (o.liveOnly) {
+                   out += "registers carried between handlers:";
+                   for (auto &r : live)
+                     out += " " + r;
+                   out += "\n";
+                 }
+                 double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                 bool each = argBool(a, "summaries", true);
+                 std::map<uint64_t, std::vector<size_t>> byShape;
+                 std::set<uint64_t> exact;
+                 unsigned failed = 0;
+                 for (size_t i = 0; i < sums.size(); ++i) {
+                   if (each)
+                     out += "entry " + std::to_string(off + i) + ": " + sums[i].text();
+                   if (!sums[i].error.empty()) {
+                     ++failed;
+                     continue;
+                   }
+                   byShape[sums[i].shapeHash].push_back(i);
+                   exact.insert(sums[i].hash);
+                 }
+                 out += "\n" + std::to_string(sums.size() - failed) + " summarized (" +
+                        std::to_string(failed) + " failed) in " +
+                        llvm::formatv("{0:f1}", sec).str() + " s: " + std::to_string(exact.size()) +
+                        " distinct summaries, " + std::to_string(byShape.size()) + " shapes\n";
+                 std::vector<std::pair<uint64_t, std::vector<size_t>>> groups(byShape.begin(), byShape.end());
+                 std::stable_sort(groups.begin(), groups.end(),
+                                  [](auto &x, auto &y) { return x.second.size() > y.second.size(); });
+                 for (auto &[h, idx] : groups) {
+                   if (idx.size() < 2)
+                     break;
+                   out += "shape " + llvm::utohexstr(h, true) + ": " + std::to_string(idx.size()) + " handlers (entries";
+                   for (size_t k = 0; k < idx.size() && k < 12; ++k)
+                     out += " " + std::to_string(off + idx[k]);
+                   out += idx.size() > 12 ? " ...)\n" : ")\n";
+                 }
+                 return out;
+               }});
   t.push_back({"lift",
                "Lift a function with Kraftwerk and return it in one view: "
                "llvm_o2 (LLVM IR after -O2, default and usually the most "

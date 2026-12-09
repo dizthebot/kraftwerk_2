@@ -727,6 +727,13 @@ unpacking, Studio view.
 - Project databases (`*.kraftwerk.db`, all session kinds) and APK native-library extractions no longer go next to the opened file: `Service/ProjectPaths.h` puts them in a per-user directory (`$XDG_DATA_HOME/kraftwerk/projects`, macOS `~/Library/Application Support/kraftwerk/projects`, Windows `%LOCALAPPDATA%\kraftwerk\projects`) as `NAME-HASH.kraftwerk.db` (hash of the absolute path). An existing `FILE.kraftwerk.db` next to the file is still used. `kraftwerk-server --project-dir=DIR|beside`, `$KRAFTWERK_PROJECT_DIR`; lit sets it to `beside` so tests keep writing `%t.kraftwerk.db`. Test `test/Service/project-dir.test`.
 - Lean: MBA statements get a ring route (`docs/lean-verification.md`): linear-basis lemmas for each bitwise subterm proven by bv_decide, then `grind`; bv_decide as fallback. The 64-bit product MBA and the 5-input linear MBA (80 s before) now prove in under a second; corpus fully proven. Runner fix: stale `.out` removed, launch failures are errors. Self-test has a third (false, ring-route) theorem; `lean-run.test` covers `mba_mul`.
 
+## VM handler summaries, TLS through the dump's TEB (2026-12-08)
+
+- Handler summaries for VMs without a fixed program: tool `vm_handlers`, `Service/VMHandlers.{h,cpp}`, design and results in docs/vm-dialect.md "Handler summaries". `LiftRequest::stopTargets` / `ResolveOptions::stopTargets`: jumps to these stay exits. Test `test/Service/vm-handlers.test`.
+- Snapshot of a minidump: while resolving, gs is the TEB of the dump's thread with the lowest TEB (0x275000 on the game dump, the reference lifter's choice too; `KRAFTWERK_TEB=ADDR` picks another, `0` turns it off). Thread-local reads (TEB, TLS slots) then read the dump; targets found that way are known targets and the final lift keeps the unresolved default, so other threads stay exact and the C still prints `NtCurrentTeb()->...`. 0x1402C30A0 with MBA+snapshot: 3266 instead of 2081 instructions; its path now ends at a jump through an unknown pointer. The reference lifter's result for the function differs (it takes an unresolved ret as the function's return and inlines callees), so no direct comparison.
+- Bug found by the bulk run: `FoldCancellingSum` built an APInt without truncation (assertion at narrow widths with large coefficients).
+- Graph view: rets resolved as jumps have edges (`cfg.test`); `read_bytes` takes `size` as an alias of `len`.
+
 ## Two-way call targets, the dispatcher loop, the VM in the minidump (2026-12-08)
 
 - `nameCodeTargets`: a call whose target is `select c, A, B` of two code addresses becomes `if (c) A(...) else B(...)`, two direct calls (the choice passed on as an argument becomes each branch's constant). Lift format 19. `pseudoc-fnptr.test` checks it.

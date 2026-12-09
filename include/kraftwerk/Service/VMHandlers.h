@@ -1,0 +1,91 @@
+//===- VMHandlers.h - Summaries of a VM's handlers --------------*- C++ -*-===//
+//
+// Kraftwerk™ © 2026 Peter Garba
+//
+// The first step of devirtualizing a threaded VM without a fixed program:
+// read its handler table, lift every handler on its own (from the state the
+// previous dispatch hands over) and summarize what it does at each exit, in
+// terms of the registers at its entry: registers changed, stores in program
+// order, the next dispatch target. Handlers with the same summary are exact
+// duplicates; with the same shape (constants masked) they are mutated
+// copies of one handler. See docs/vm-dialect.md, "Handler summaries".
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef KRAFTWERK_SERVICE_VMHANDLERS_H
+#define KRAFTWERK_SERVICE_VMHANDLERS_H
+
+#include "kraftwerk/Service/LiftPipeline.h"
+
+#include <atomic>
+#include <set>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace kraftwerk {
+class BinaryImage;
+
+namespace service {
+
+enum class HandlerTableKind {
+  Rel32, ///< int32 entries added to the table's address
+  Abs64, ///< absolute 64-bit addresses
+};
+
+/// The handlers in the table at `table`: entries from the start while they
+/// point into executable memory, at most `maxEntries`.
+std::vector<uint64_t> readHandlerTable(const BinaryImage &image, uint64_t table,
+                                       HandlerTableKind kind,
+                                       size_t maxEntries = 1 << 16);
+
+/// One way out of a handler.
+struct HandlerExit {
+  std::string kind;  ///< "dispatch" (computed jump), "return", "jump"
+  std::string next;  ///< the jump target as an expression
+  std::string cond;  ///< the path condition, empty if the only exit
+  std::vector<std::string> regs;   ///< "reg = expr" for changed registers
+  std::vector<std::string> stores; ///< "[addr]:bits = expr" in order
+  /// Entry registers (state indexes) each of `regs` reads, its own index,
+  /// and the ones the stores, the target and the condition read.
+  std::vector<std::set<unsigned>> regInputs;
+  std::vector<unsigned> regIndex;
+  std::set<unsigned> baseInputs;
+};
+
+struct HandlerSummary {
+  uint64_t addr = 0;
+  std::string error;              ///< non-empty: lift or summary failed
+  std::vector<HandlerExit> exits;
+  unsigned instructions = 0;      ///< lifted machine instructions
+  uint64_t hash = 0;              ///< of the summary text
+  uint64_t shapeHash = 0;         ///< with constants masked
+  std::string text() const;       ///< the summary, one fact per line
+};
+
+struct HandlerSummaryOptions {
+  bool snapshot = false;
+  bool mba = false;
+  bool keepStack = false;  ///< also list stores to the machine stack
+  /// Show only registers the VM carries from handler to handler: read by a
+  /// store, a dispatch target or a condition, or by such a register at the
+  /// next handler (a fixed point over all summarized handlers).
+  bool liveOnly = true;
+  unsigned threads = 0;    ///< 0: hardware concurrency
+  /// The VM's handlers: a handler's lift ends where it jumps to one (its
+  /// dispatch). Empty: the summarized handlers themselves.
+  std::set<uint64_t> handlers;
+  const std::atomic<bool> *cancel = nullptr;
+};
+
+/// Summaries of the handlers at `addrs`, in order (lifted in parallel).
+/// With liveOnly, `live` receives the registers kept (names).
+std::vector<HandlerSummary>
+summarizeHandlers(const BinaryImage &image, const std::vector<uint64_t> &addrs,
+                  const HandlerSummaryOptions &opts,
+                  std::vector<std::string> *live = nullptr);
+
+} // namespace service
+} // namespace kraftwerk
+
+#endif

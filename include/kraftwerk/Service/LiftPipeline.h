@@ -71,6 +71,8 @@ struct LiftRequest {
   bool lean = false;
   std::string leanBin;          ///< empty: lean::findLean
   unsigned leanSatTimeout = 120; ///< seconds per theorem
+  /// Resolution never follows jumps to these (x86::ResolveOptions).
+  std::shared_ptr<const std::set<uint64_t>> stopTargets;
   bool wantLLVM = true, wantLLVMOpt = true, wantAsm = true;
   unsigned llvmOptLevel = 2;
   const std::atomic<bool> *cancel = nullptr;

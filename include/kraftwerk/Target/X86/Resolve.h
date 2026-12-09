@@ -18,9 +18,15 @@
 #include <map>
 #include <optional>
 
+#include <memory>
+
 namespace kraftwerk::x86 {
 
 struct ResolveOptions {
+  /// Targets never followed: a jump to one stays an unresolved exit (a VM
+  /// handler lifted on its own ends at its dispatch into the handler
+  /// table).
+  std::shared_ptr<const std::set<uint64_t>> stopTargets;
   /// Computed-jump chains reveal one hop per iteration.
   unsigned maxIterations = 256;
   /// Largest jump table (entries) that is enumerated.

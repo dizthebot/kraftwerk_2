@@ -33,6 +33,7 @@
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
+#include "kraftwerk/Support/MiniDump.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -2005,7 +2006,9 @@ struct FoldCancellingSum : OpRewritePattern<OpTy> {
         merged.push_back({v, k});
     }
     llvm::erase_if(merged, [&](auto &m) {
-      return APInt(ty.getWidth(), uint64_t(m.second), true).isZero();
+      return APInt(ty.getWidth(), uint64_t(m.second), /*isSigned=*/true,
+                   /*implicitTrunc=*/true)
+          .isZero();
     });
     if (merged.size() == a.terms.size())
       return failure(); // nothing cancelled
@@ -3454,6 +3457,21 @@ kraftwerk::x86::createFoldPureCallsPass(const BinaryImage &image,
       image, options, std::make_shared<PureCalleeCache>());
 }
 
+/// With a snapshot of a minidump: the TEB of the dump's thread with the
+/// lowest TEB address (usually the main thread; the reference lifter picks
+/// the same), else 0. KRAFTWERK_TEB=ADDR picks another thread's.
+static uint64_t snapshotTeb(const BinaryImage &image) {
+  if (!image.isSnapshot() || !image.memoryDump())
+    return 0;
+  if (const char *e = getenv("KRAFTWERK_TEB"))
+    return std::strtoull(e, nullptr, 16);
+  uint64_t best = 0;
+  for (const auto &t : image.memoryDump()->threads())
+    if (t.teb && (!best || t.teb < best))
+      best = t.teb;
+  return best;
+}
+
 FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     ModuleOp module, const BinaryImage &image, uint64_t entry, StringRef name,
     const LiftOptions &options, const ResolveOptions &resolve,
@@ -3492,6 +3510,26 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     opts.info = nullptr;
     if (failed(fn))
       return failure();
+    // A snapshot of a Windows x64 minidump: gs is a thread's TEB, so
+    // thread-local data (TEB, TLS slots) reads the dumped values while
+    // resolving. Like snapshot data elsewhere, a target found this way is
+    // one more known target; the final lift keeps the unknown default.
+    if (uint64_t teb = snapshotTeb(image))
+      if (const common::ArchInfo *ai = common::archOf(*fn);
+          ai && ai->arch == common::Arch::X86_64)
+        for (unsigned i = 0; i < ai->numValues; ++i)
+          if (ai->valueName(i) == "gsbase") {
+            Block &entryBlk = fn->getBody().front();
+            BlockArgument gs = entryBlk.getArgument(i);
+            if (!gs.use_empty()) {
+              OpBuilder b(ctx);
+              b.setInsertionPointToStart(&entryBlk);
+              Value k = b.create<arith::ConstantIntOp>(
+                  fn->getLoc(), gs.getType(), int64_t(teb));
+              gs.replaceAllUsesWith(k);
+            }
+            break;
+          }
     auto tSimplify = std::chrono::steady_clock::now();
     PassManager pm(ctx);
     // Intermediate resolution passes run on a throwaway scratch module; skip
@@ -3615,6 +3653,12 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           retJumpsNow.insert(*at);
           ++leftReachable;
         }
+      }
+      if (resolve.stopTargets && !targets.empty()) {
+        size_t before = targets.size();
+        llvm::erase_if(targets, [&](uint64_t t) { return resolve.stopTargets->count(t) != 0; });
+        if (targets.size() != before)
+          isComplete = false;
       }
       if (targets.empty()) {
         if (getenv("KRAFTWERK_RESOLVE_TARGETS")) {
