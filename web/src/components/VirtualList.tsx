@@ -3,7 +3,8 @@
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 export interface VirtualListHandle {
-  /** Scrolls so that row `i` is visible (centered if it was far away). */
+  /** Scrolls so that row `i` is visible: centered when it was out of view
+   *  (a jump), or just enough when it is next to the view (arrow keys). */
   reveal(i: number): void;
   element(): HTMLDivElement | null;
   /** Index of the first row in view, and how far it is scrolled past. */
@@ -35,8 +36,9 @@ export const VirtualList = forwardRef<VirtualListHandle, Props>(function Virtual
       if (!e) return;
       const top = i * rowHeight;
       if (top < e.scrollTop || top + rowHeight > e.scrollTop + e.clientHeight) {
-        const far = top < e.scrollTop - e.clientHeight || top > e.scrollTop + 2 * e.clientHeight;
-        e.scrollTop = far ? top - e.clientHeight / 3 : top < e.scrollTop ? top : top + rowHeight - e.clientHeight;
+        const adjacent = top >= e.scrollTop - 2 * rowHeight && top + rowHeight <= e.scrollTop + e.clientHeight + 2 * rowHeight;
+        e.scrollTop = !adjacent ? top - (e.clientHeight - rowHeight) / 2
+          : top < e.scrollTop ? top : top + rowHeight - e.clientHeight;
       }
       // The browser may clamp scrollTop without a scroll event; render from
       // the real position.
@@ -84,6 +86,13 @@ export const VirtualList = forwardRef<VirtualListHandle, Props>(function Virtual
       ref={el}
       tabIndex={0}
       onKeyDown={onKeyDown}
+      onWheel={(e) => {
+        // At the very top a wheel turn scrolls nothing (no scroll event):
+        // ask for more rows above anyway.
+        const t = e.currentTarget;
+        if (onNearStart && e.deltaY < 0 && t.scrollTop < 30 * rowHeight) onNearStart();
+        if (onNearEnd && e.deltaY > 0 && t.scrollTop + t.clientHeight > t.scrollHeight - 30 * rowHeight) onNearEnd();
+      }}
       onScroll={(e) => {
         const t = e.currentTarget;
         setScroll(t.scrollTop);

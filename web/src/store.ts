@@ -40,7 +40,7 @@ export interface ChatMessage {
 
 /** What the agent pane shows: chat history plus tool cards and live text. */
 export interface AgentItem {
-  kind: 'user' | 'assistant' | 'tool' | 'error' | 'reasoning';
+  kind: 'user' | 'assistant' | 'tool' | 'error' | 'reasoning' | 'stepCap';
   text: string;
   tool?: { id: string; name: string; args: string; result?: string; chars?: number; seconds?: number };
 }

@@ -156,6 +156,16 @@ export function DisasmPane() {
     (async () => {
       let r = await api.disasm(start, count);
       if (!r.some((x) => x.addr === c)) r = await api.disasm(cursor, 600); // misaligned: start at the cursor
+      // Little above the cursor (no function around it, or misaligned):
+      // load what comes before, so it can be centered and scrolled up from.
+      const ci = r.findIndex((x) => x.addr === c);
+      if (r.length && ci >= 0 && ci < 200 && token === loadToken.current) {
+        try {
+          const first = big(r[0].addr);
+          const before = await api.disasmBefore(first, 300);
+          r = [...before.filter((x) => big(x.addr) + BigInt(x.len) <= first), ...r];
+        } catch { /* keep the window as it is */ }
+      }
       if (token === loadToken.current) setInsns(r);
     })().catch(() => { if (token === loadToken.current) setInsns([]); })
       .finally(() => { if (token === loadToken.current) loading.current = false; });
@@ -341,6 +351,7 @@ export function DisasmPane() {
       e.preventDefault();
     }
     if (e.key === 'ArrowDown' && i + 40 > insns.length) loadMore();
+    if ((e.key === 'ArrowUp' || e.key === 'PageUp') && i < 40) loadPrev();
   };
 
   if (!session) return <div className="pane"><Splash hint="Open a binary to start." /></div>;

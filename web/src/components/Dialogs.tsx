@@ -280,7 +280,7 @@ function AgentSettingsDialog() {
   const [endpoint, setEndpoint] = useState(agent?.endpoint ?? 'http://127.0.0.1:8080/v1');
   const [model, setModel] = useState(agent?.model ?? '');
   const [temperature, setTemperature] = useState(agent?.temperature ?? 0.2);
-  const [maxSteps, setMaxSteps] = useState(agent?.maxSteps ?? 24);
+  const [maxSteps, setMaxSteps] = useState(agent?.maxSteps ?? 60);
   const [maxToolChars, setMaxToolChars] = useState(agent?.maxToolChars ?? 8000);
   const [apiKey, setApiKey] = useState('');
   const [models, setModels] = useState<string[]>([]);
@@ -389,10 +389,10 @@ function NameAllDialog() {
         <code> j_name</code> without asking. Names are saved in the project database as they come; you can stop at any time.
         Signatures are analyzed first if that has not been done.
       </div>
-      <div className="row">
+      <>
         <label><input type="radio" checked={scope === 'current'} disabled={!func} onChange={() => setScope('current')} /> only the current function{func ? ` (${displayName(big(func.addr))})` : ' (none open)'}</label>
         <label><input type="radio" checked={scope === 'all'} onChange={() => setScope('all')} /> all functions</label>
-      </div>
+      </>
       {scope === 'all' && <label><input type="checkbox" checked={onlyUnnamed} onChange={(e) => setOnlyUnnamed(e.target.checked)} /> only functions without a name ({unnamed} of {functions.length})</label>}
       <label><input type="checkbox" checked={comments} onChange={(e) => setComments(e.target.checked)} /> also add the model's one-line description as a comment</label>
       <label><input type="checkbox" checked={variables} onChange={(e) => setVariables(e.target.checked)} /> also name parameters and local variables (in the pseudo C; your own variable names stay)</label>

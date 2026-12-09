@@ -392,6 +392,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .msg.assistant ul, .msg.assistant ol { margin: 4px 0; padding-left: 20px; }
 .msg.assistant h1, .msg.assistant h2, .msg.assistant h3 { font-size: 14px; margin: 8px 0 4px; }
 .msg.error { color: var(--danger); border: 1px solid var(--danger); }
+.msg.note { color: var(--fg-dim); border: 1px dashed var(--border, #555); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .msg.reasoning { color: var(--fg-dim); font-style: italic; font-size: 12px; border-left: 2px solid var(--border); border-radius: 0; white-space: pre-wrap; max-height: 160px; overflow: auto; }
 .addr-link { color: var(--label); cursor: pointer; font-family: var(--font-mono); }
 .addr-link:hover { text-decoration: underline; }

@@ -182,6 +182,9 @@ export async function askAgent(question: string, selection = '') {
         case 'error':
           pushItem({ kind: 'error', text: e.data.message });
           break;
+        case 'step_cap':
+          pushItem({ kind: 'stepCap', text: String(e.data.steps) });
+          break;
       }
     }, abort.signal);
   } catch (e: any) {
@@ -302,6 +305,14 @@ export function AgentPane() {
             return <div key={i} className={'msg assistant' + (busy && i === items.length - 1 ? ' typing' : '')}><Markdown text={it.text} /></div>;
           if (it.kind === 'reasoning') return <div key={i} className="msg reasoning">{it.text}</div>;
           if (it.kind === 'error') return <div key={i} className="msg error">{it.text}</div>;
+          if (it.kind === 'stepCap')
+            return (
+              <div key={i} className="msg note">
+                Stopped after {it.text} tool steps (Max steps in the agent settings).{' '}
+                {i === items.length - 1 && !busy &&
+                  <button className="btn" onClick={() => askAgent('Continue where you stopped.')}>Continue</button>}
+              </div>
+            );
           return <div key={i} className="msg user">{it.text}</div>;
         })}
         {busy && items[items.length - 1]?.kind !== 'assistant' && (

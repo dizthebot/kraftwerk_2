@@ -478,7 +478,7 @@ struct AgentConfig {
   std::string endpoint;
   std::string model;
   double temperature = 0.2;
-  unsigned maxSteps = 24;
+  unsigned maxSteps = 60;
   unsigned maxToolChars = 8000;
   std::string apiKey;
 };
@@ -1233,12 +1233,13 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
                                              const json::Array &messages,
                                              EventStream &ev,
                                              std::string &error,
-                                             json::Array toolList = toolSchemas()) {
+                                             json::Array toolList = toolSchemas(),
+                                             const char *toolChoice = "auto") {
   Endpoint ep = splitEndpoint(cfg.endpoint);
 
   json::Object body{{"messages", json::Array(messages)},
                     {"tools", std::move(toolList)},
-                    {"tool_choice", "auto"},
+                    {"tool_choice", toolChoice},
                     {"stream", true},
                     {"temperature", cfg.temperature}};
   if (!cfg.model.empty())
@@ -1442,6 +1443,30 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
   return msg;
 }
 
+/// The agent reached its step cap: ask once more without tools for an
+/// answer from what it found so far (else the user gets nothing), then
+/// say so; the user can continue in a new turn.
+void answerAtStepCap(const AgentConfig &cfg, json::Array &messages,
+                     EventStream &ev, json::Array toolList) {
+  messages.push_back(json::Object{
+      {"role", "user"},
+      {"content", formatv("[Kraftwerk Studio] The step limit ({0} tool rounds) is reached. Do not call "
+                          "tools now: answer with what you have found so far, and list briefly what is "
+                          "still open, so the user can tell you to continue.",
+                          cfg.maxSteps)
+                      .str()}});
+  std::string error;
+  auto msg = streamCompletion(cfg, messages, ev, error, std::move(toolList), "none");
+  if (msg) {
+    json::Object forHistory = *msg;
+    forHistory.erase("reasoning_content");
+    forHistory.erase("tool_calls");
+    ev.send("message", json::Object(forHistory));
+    messages.push_back(std::move(forHistory));
+  }
+  ev.send("step_cap", json::Object{{"steps", int64_t(cfg.maxSteps)}});
+}
+
 /// The agent on a DEX/APK: the same loop with the DEX tools.
 void runDexAgent(json::Object body, std::shared_ptr<DexSession> dex, EventStream &ev) {
   AgentConfig cfg;
@@ -1514,7 +1539,7 @@ void runDexAgent(json::Object body, std::shared_ptr<DexSession> dex, EventStream
     if (!ev.alive() || state.agentCancel.load())
       break;
     if (step + 1 == cfg.maxSteps)
-      ev.send("error", json::Object{{"message", formatv("stopped after {0} steps (step cap)", cfg.maxSteps).str()}});
+      answerAtStepCap(cfg, messages, ev, dexToolSchemas());
   }
   ev.send("done", json::Object{});
 }
@@ -1590,7 +1615,7 @@ void runJsAgent(json::Object body, std::shared_ptr<JsSession> js, EventStream &e
     if (!ev.alive() || state.agentCancel.load())
       break;
     if (step + 1 == cfg.maxSteps)
-      ev.send("error", json::Object{{"message", formatv("stopped after {0} steps (step cap)", cfg.maxSteps).str()}});
+      answerAtStepCap(cfg, messages, ev, jsToolSchemas());
   }
   ev.send("done", json::Object{});
 }
@@ -1851,10 +1876,7 @@ void runAgent(json::Object body, httplib::DataSink &sink) {
     if (!ev.alive() || state.agentCancel.load())
       break;
     if (step + 1 == cfg.maxSteps)
-      ev.send("error", json::Object{{"message",
-                                     formatv("stopped after {0} steps (step cap)",
-                                             cfg.maxSteps)
-                                         .str()}});
+      answerAtStepCap(cfg, messages, ev, toolSchemas());
   }
   ev.send("done", json::Object{});
 }
