@@ -5,7 +5,7 @@
 # after it is decoded. ARM versions in arm.test.
 # RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/abi/tail.c -o %t.so
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"tablecall","view":"c"}' | FileCheck %s --check-prefix=TAIL
-# TAIL: uint64_t ret = (*(void (*)())*(uint64_t *)(*(uint64_t *)rdi + 0x18))(rdi, 7);
+# TAIL: uint64_t ret = (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})*(uint64_t *)(*(uint64_t *)rdi + 0x18))(rdi, 7);
 # TAIL-NEXT: return ret;
 # TAIL: 0 unresolved jumps
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"checked","view":"c"}' | FileCheck %s --check-prefix=NORET

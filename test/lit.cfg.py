@@ -17,7 +17,7 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-java", "kraftwerk-js", "kraftwerk-wasm", "kraftwerk-model"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-java", "kraftwerk-js", "kraftwerk-wasm", "kraftwerk-model", "kraftwerk-ir2c"], tool_dirs)
 
 # Android/JVM tools for the DEX tests: javac, d8 and dexdump from the SDK
 # build tools ($ANDROID_HOME or ~/Android/Sdk), java and the JNI headers.

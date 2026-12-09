@@ -45,6 +45,7 @@
 
 #include <llvm/ADT/APFloat.h>
 #include "kraftwerk/Support/Copyright.h"
+#include <llvm/Analysis/VectorUtils.h>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <functional>
@@ -344,7 +345,7 @@ class Printer {
     return t->isIntegerTy() ? t->getIntegerBitWidth() : 0;
   }
   static bool IsFP(llvm::Type *t) {
-    return t->isDoubleTy() || t->isFloatTy() || t->isX86_FP80Ty();
+    return t->isDoubleTy() || t->isFloatTy() || t->isX86_FP80Ty() || t->isHalfTy();
   }
   // a vector's lane: its type and width
   static llvm::Type *Lane(llvm::Type *t) { return llvm::cast<llvm::FixedVectorType>(t)->getElementType(); }
@@ -381,6 +382,20 @@ class Printer {
     }
     if (t->isX86_FP80Ty()) {
       return "long double"; // x87 (i386 st0)
+    }
+    if (t->isHalfTy())
+      return "_Float16";  // Kraftwerk: F16C / AVX-512 FP16 lanes
+    // Kraftwerk: a literal struct (two-register returns, {value, flag}):
+    // its fields f0, f1, ... (extractvalue reads them).
+    if (auto *st = llvm::dyn_cast<llvm::StructType>(t); st && st->isLiteral()) {
+      std::string r = "struct {";
+      for (unsigned k = 0; k < st->getNumElements(); ++k) {
+        const std::string ft = CType(st->getElementType(k));
+        if (ft.empty())
+          return "";
+        r += " " + ft + (ft.back() == '*' ? "" : " ") + "f" + std::to_string(k) + ";";
+      }
+      return r + " }";
     }
     switch (Width(t)) {
       case 1: return "bool";
@@ -738,7 +753,7 @@ class Printer {
       Expr e;
       if (a.reg < 0) {  // on the stack
         const Expr rsp = RegArg(kc, static_cast<int>(remill::kFlatRSPIndex), stored);
-        e = {"*(" + a.type + (a.type.back() == '*' ? "" : " ") + "*)(" + Bin(rsp, "+", {Hex(a.stack), kPrimary}, kAdditive).s + ")", kUnary};
+        e = {"*(" + a.type + (!a.type.empty() && a.type.back() == '*' ? "" : " ") + "*)(" + Bin(rsp, "+", {Hex(a.stack), kPrimary}, kAdditive).s + ")", kUnary};
       } else if (fp) {
         const Expr bits = RegArg(kc, a.reg, stored);
         // a value just made from a double's bits: the double
@@ -755,7 +770,7 @@ class Printer {
         const unsigned bits = IntBits(a.type);
         if (a.text && c && *c == a.text->first) {
           e = {CString(a.text->second), kPrimary};  // the string itself
-        } else if (llvm::isa<llvm::ConstantInt>(v) && a.type.back() != '*' && bits) {
+        } else if (llvm::isa<llvm::ConstantInt>(v) && !a.type.empty() && a.type.back() != '*' && bits) {
           // a literal: as the parameter's type takes it (-1 for an int's 0xffffffff)
           const uint64_t low = bits == 64 ? *c : *c & ((uint64_t(1) << bits) - 1);
           const bool neg = a.type.rfind("unsigned", 0) != 0 && a.type.rfind("uint", 0) != 0 && a.type != "size_t" &&
@@ -1284,7 +1299,25 @@ class Printer {
       else if (t->hasName() && t->getName().starts_with("env->"))
         callee = "(*env)->" + t->getName().drop_front(5).str(); // JNI
       else
-        callee = "(*(void (*)())" + Paren(Value(t), kUnary) + ")";
+      {
+        // Kraftwerk: the pointer typed as the call is made (its result and
+        // arguments), so it compiles (C23 reads () as no parameters).
+        llvm::FunctionType *ft = c->getFunctionType();
+        std::string ret = ft->getReturnType()->isVoidTy() ? "void" : CType(ft->getReturnType());
+        std::string ps;
+        bool ok = !ret.empty();
+        for (llvm::Type *pt : ft->params()) {
+          const std::string t2 = pt->isPointerTy() ? "void *" : CType(pt);
+          ok = ok && !t2.empty();
+          ps += (ps.empty() ? "" : ", ") + t2;
+        }
+        if (ft->isVarArg())
+          ps += ps.empty() ? "..." : ", ...";
+        if (ps.empty())
+          ps = "void";
+        callee = ok ? "(*(" + ret + " (*)(" + ps + "))" + Paren(Value(t), kUnary) + ")"
+                    : "(*(void (*)())" + Paren(Value(t), kUnary) + ")";
+      }
     }
     // A function the platform types declare: its header, and constant
     // arguments by name (the parameter's constant set, NULL, TRUE/FALSE).
@@ -1535,6 +1568,17 @@ class Printer {
   }
   Expr Helper(const std::string &name, unsigned w, std::vector<Expr> args);
   Expr Intrinsic(const llvm::CallBase *c, const llvm::Function *f);
+  /// An intrinsic's operand: its C expression (a lane's, for lane-wise
+  /// vector intrinsics), type, the IR value (identity checks) and constant.
+  struct IArg {
+    Expr e;
+    llvm::Type *t;
+    const llvm::Value *v;
+    const llvm::Constant *k;
+  };
+  Expr IntrinsicOf(llvm::Intrinsic::ID id, llvm::Type *rt, const std::vector<IArg> &a, const llvm::CallBase *c);
+  std::optional<Expr> Reduction(const llvm::CallBase *c, llvm::Intrinsic::ID id);
+  Expr VectorIntrinsic(const llvm::CallBase *c, const llvm::Function *f);
 
   // ---- naming and folding
   void DecideFolding();
@@ -1716,6 +1760,13 @@ Expr Printer::Float(const llvm::ConstantFP *c) {
       t += ".0";
     return {t + "L", t[0] == '-' ? kUnary : kPrimary};
   }
+  if (c->getType()->isHalfTy()) {  // Kraftwerk: exactly representable as a float
+    bool lost = false;
+    llvm::APFloat a = c->getValueAPF();
+    a.convert(llvm::APFloat::IEEEsingle(), llvm::APFloat::rmNearestTiesToEven, &lost);
+    const Expr f = Float(llvm::ConstantFP::get(c->getContext(), a));
+    return Cast("_Float16", f);
+  }
   if (!f32 && !c->getType()->isDoubleTy()) {
     return Unsupported(c);
   }
@@ -1755,6 +1806,10 @@ Expr Printer::FromBits(llvm::Type *t, const Expr &bits) {
     Need("f80_bits", "static inline long double f80_bits(unsigned __int128 x) { long double d = 0; __builtin_memcpy(&d, &x, 10); return d; }");
     return {"f80_bits(" + bits.s + ")", kPrimary};
   }
+  if (t->isHalfTy()) {
+    Need("f16_bits", "static inline _Float16 f16_bits(uint16_t x) { _Float16 h; __builtin_memcpy(&h, &x, 2); return h; }");
+    return {"f16_bits(" + bits.s + ")", kPrimary};
+  }
   return Cast(CType(t), bits);
 }
 
@@ -1770,6 +1825,10 @@ Expr Printer::ToBits(llvm::Type *t, const Expr &v) {
   if (t->isX86_FP80Ty()) {
     Need("bits_f80", "static inline unsigned __int128 bits_f80(long double d) { unsigned __int128 x = 0; __builtin_memcpy(&x, &d, 10); return x; }");
     return {"bits_f80(" + v.s + ")", kPrimary};
+  }
+  if (t->isHalfTy()) {
+    Need("bits_f16", "static inline uint16_t bits_f16(_Float16 h) { uint16_t x; __builtin_memcpy(&x, &h, 2); return x; }");
+    return {"bits_f16(" + v.s + ")", kPrimary};
   }
   return v;
 }
@@ -1873,6 +1932,10 @@ Expr Printer::Vector(const llvm::Instruction *i) {
   }
   const unsigned ew = LaneWidth(t), n = vt->getNumElements();
   llvm::Type *lt = Lane(t);
+  // Kraftwerk: intrinsics of vectors (lane-wise, extract/insert of parts).
+  if (auto *cb = llvm::dyn_cast<llvm::CallBase>(i))
+    if (const llvm::Function *f = Callee(cb); f && f->isIntrinsic())
+      return VectorIntrinsic(cb, f);
   // lane k's value (a C expression of the lane type) placed at its bits
   auto place = [&](const Expr &lane, unsigned k) {
     const Expr bits = Cast(UType(W), lt->isIntegerTy() ? lane : ToBits(lt, lane));  // unsigned: zero-extends
@@ -1890,7 +1953,14 @@ Expr Printer::Vector(const llvm::Instruction *i) {
   };
   if (auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(i)) {
     auto *idx = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
-    if (!idx || idx->getZExtValue() >= n) {
+    if (!idx) {  // Kraftwerk: a variable lane: mask and shift by index * lane width
+      const Expr sh = Bin(Value(ie->getOperand(2)), "*", {std::to_string(ew), kPrimary}, kMultiplicative);
+      const Expr lane = Bin(Cast(UType(W), lt->isIntegerTy() ? Value(ie->getOperand(1)) : ToBits(lt, Value(ie->getOperand(1)))),
+                            "<<", sh, kShift);
+      const Expr mask = Bin(Constant(llvm::APInt::getLowBitsSet(W, ew)), "<<", sh, kShift);
+      return Bin(Bin(Value(ie->getOperand(0)), "&", {"~" + Paren(mask, kUnary), kUnary}, kBitAnd), "|", lane, kBitOr);
+    }
+    if (idx->getZExtValue() >= n) {
       return Unsupported(i);
     }
     const unsigned k = static_cast<unsigned>(idx->getZExtValue());
@@ -1918,6 +1988,34 @@ Expr Printer::Vector(const llvm::Instruction *i) {
         continue;
       }
       lanes[k] = LaneOf(src, static_cast<unsigned>(m) % in_n);
+    }
+    return pack(lanes);
+  }
+  if (auto *u = llvm::dyn_cast<llvm::UnaryOperator>(i); u && u->getOpcode() == Instruction::FNeg) {
+    std::vector<std::optional<Expr>> lanes(n);
+    for (unsigned k = 0; k < n; ++k)
+      lanes[k] = Expr{"-" + Paren(LaneOf(u->getOperand(0), k), kUnary), kUnary};
+    return pack(lanes);
+  }
+  if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(i);
+      b && (b->getOpcode() == Instruction::UDiv || b->getOpcode() == Instruction::SDiv ||
+            b->getOpcode() == Instruction::URem || b->getOpcode() == Instruction::SRem ||
+            b->getOpcode() == Instruction::FRem)) {
+    // Kraftwerk: lane-wise division and remainder (in the lane's type,
+    // signed lanes as signed).
+    const auto op = b->getOpcode();
+    std::vector<std::optional<Expr>> lanes(n);
+    for (unsigned k = 0; k < n; ++k) {
+      Expr l = LaneOf(b->getOperand(0), k), r = LaneOf(b->getOperand(1), k);
+      if (op == Instruction::FRem) {
+        lanes[k] = Expr{std::string(lt->isFloatTy() ? "__builtin_fmodf(" : "__builtin_fmod(") + l.s + ", " + r.s + ")", kPrimary};
+        continue;
+      }
+      const bool sg = op == Instruction::SDiv || op == Instruction::SRem;
+      if (sg)
+        l = Cast(SType(ew), l), r = Cast(SType(ew), r);
+      const Expr q = Bin(l, op == Instruction::UDiv || op == Instruction::SDiv ? "/" : "%", r, kMultiplicative);
+      lanes[k] = sg ? Cast(UType(ew), q) : q;
     }
     return pack(lanes);
   }
@@ -1961,6 +2059,10 @@ Expr Printer::Vector(const llvm::Instruction *i) {
         l = Cast("uint32_t", l);
       }
       lanes[k] = Bin(l, op, LaneOf(b->getOperand(1), k), prec);
+      // Kraftwerk: a narrow lane's result in its own width (a carry or
+      // borrow must not reach the next lane).
+      if (lt->isIntegerTy() && ew < 32)
+        lanes[k] = Cast(UType(ew), *lanes[k]);
     }
     return pack(lanes);
   }
@@ -2690,33 +2792,169 @@ Expr Printer::Helper(const std::string &name, unsigned w, std::vector<Expr> args
 
 Expr Printer::Intrinsic(const llvm::CallBase *c, const llvm::Function *f) {
   const auto id = f->getIntrinsicID();
-  const unsigned w = Width(c->getType());
+  llvm::Type *rt = c->getType();
+  // Kraftwerk: lane-wise intrinsics of vectors (pminsd, pabsb, paddusb,
+  // sqrtps, roundps, ...): each lane printed as the scalar intrinsic on the
+  // operands' lanes; scalar operands (ctlz's flag, powi's exponent) stay.
+  if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(rt); vt && llvm::isTriviallyVectorizable(id)) {
+    const unsigned n = vt->getNumElements();
+    llvm::Type *lt = vt->getElementType();
+    const unsigned ew = LaneWidth(rt);
+    if (!Width(rt) || !(lt->isIntegerTy() ? UType(ew).size() : CType(lt).size()))
+      return Unsupported(c);
+    std::vector<std::optional<Expr>> lanes(n);
+    for (unsigned k = 0; k < n; ++k) {
+      std::vector<IArg> args;
+      for (unsigned a = 0; a < c->arg_size(); ++a) {
+        const llvm::Value *v = c->getArgOperand(a);
+        if (llvm::isVectorIntrinsicWithScalarOpAtArg(id, a, nullptr) || !v->getType()->isVectorTy()) {
+          args.push_back({Value(v), v->getType(), v, llvm::dyn_cast<llvm::Constant>(v)});
+        } else {
+          auto *kc = llvm::dyn_cast<llvm::Constant>(v);
+          args.push_back({LaneOf(v, k), Lane(v->getType()), v, kc ? kc->getAggregateElement(k) : nullptr});
+        }
+      }
+      Expr e = IntrinsicOf(id, lt, args, c);
+      if (e.s.rfind("UNSUPPORTED(", 0) == 0)
+        return e;
+      lanes[k] = e;
+    }
+    std::optional<Expr> out;
+    for (unsigned k = 0; k < n; ++k) {
+      const Expr bits = Cast(UType(Width(rt)), lt->isIntegerTy() ? *lanes[k] : ToBits(lt, *lanes[k]));
+      const Expr p = k == 0 ? bits : Bin(bits, "<<", {std::to_string(k * ew), kPrimary}, kShift);
+      out = out ? Bin(*out, "|", p, kBitOr) : p;
+    }
+    return *out;
+  }
+  // Kraftwerk: reductions (psadbw sums, horizontal min/max, phaddd chains):
+  // the lanes folded left to right.
+  if (auto red = Reduction(c, id))
+    return *red;
+  std::vector<IArg> args;
+  for (unsigned a = 0; a < c->arg_size(); ++a) {
+    const llvm::Value *v = c->getArgOperand(a);
+    args.push_back({Value(v), v->getType(), v, llvm::dyn_cast<llvm::Constant>(v)});
+  }
+  return IntrinsicOf(id, rt, args, c);
+}
+
+// Kraftwerk: intrinsics with a vector result.
+Expr Printer::VectorIntrinsic(const llvm::CallBase *c, const llvm::Function *f) {
+  const auto id = f->getIntrinsicID();
+  const unsigned W = Width(c->getType());
+  if (id == llvm::Intrinsic::vector_extract || id == llvm::Intrinsic::vector_insert) {
+    // A part of a wider vector (ymm halves): its bits.
+    const llvm::Value *whole = c->getArgOperand(0);
+    const llvm::Value *part = id == llvm::Intrinsic::vector_insert ? c->getArgOperand(1) : c;
+    auto *idx = llvm::dyn_cast<llvm::ConstantInt>(c->getArgOperand(id == llvm::Intrinsic::vector_insert ? 2 : 1));
+    const unsigned pw = Width(part->getType()), ww = Width(whole->getType());
+    if (!idx || !pw || !ww || !UType(pw).size() || !UType(ww).size())
+      return Unsupported(c);
+    const unsigned sh = static_cast<unsigned>(idx->getZExtValue()) * LaneWidth(part->getType());
+    if (id == llvm::Intrinsic::vector_extract)
+      return Cast(UType(pw), sh ? Bin(Value(whole), ">>", {std::to_string(sh), kPrimary}, kShift) : Value(whole));
+    const Expr p = Cast(UType(ww), Value(part));
+    const Expr placed = sh ? Bin(p, "<<", {std::to_string(sh), kPrimary}, kShift) : p;
+    llvm::APInt keep = ~llvm::APInt::getBitsSet(ww, sh, sh + pw);
+    return Bin(Bin(Value(whole), "&", Constant(keep), kBitAnd), "|", placed, kBitOr);
+  }
+  (void)W;
+  return Intrinsic(c, f);
+}
+
+std::optional<Expr> Printer::Reduction(const llvm::CallBase *c, llvm::Intrinsic::ID id) {
+  using I = llvm::Intrinsic::ID;
+  const char *op = nullptr, *helper = nullptr, *fpfn = nullptr;
+  int prec = kAdditive;
+  bool start = false;  // fadd/fmul: a start value first
+  switch (id) {
+    case llvm::Intrinsic::vector_reduce_add: op = "+"; break;
+    case llvm::Intrinsic::vector_reduce_mul: op = "*"; prec = kMultiplicative; break;
+    case llvm::Intrinsic::vector_reduce_and: op = "&"; prec = kBitAnd; break;
+    case llvm::Intrinsic::vector_reduce_or: op = "|"; prec = kBitOr; break;
+    case llvm::Intrinsic::vector_reduce_xor: op = "^"; prec = kBitXor; break;
+    case llvm::Intrinsic::vector_reduce_smax: helper = "smax"; break;
+    case llvm::Intrinsic::vector_reduce_smin: helper = "smin"; break;
+    case llvm::Intrinsic::vector_reduce_umax: helper = "umax"; break;
+    case llvm::Intrinsic::vector_reduce_umin: helper = "umin"; break;
+    case llvm::Intrinsic::vector_reduce_fadd: op = "+"; start = true; break;
+    case llvm::Intrinsic::vector_reduce_fmul: op = "*"; prec = kMultiplicative; start = true; break;
+    case llvm::Intrinsic::vector_reduce_fmax: fpfn = "fmax"; break;
+    case llvm::Intrinsic::vector_reduce_fmin: fpfn = "fmin"; break;
+    case llvm::Intrinsic::vector_reduce_fmaximum: fpfn = "elementwise_maximum"; break;
+    case llvm::Intrinsic::vector_reduce_fminimum: fpfn = "elementwise_minimum"; break;
+    default: return std::nullopt;
+  }
+  (void)I{};
+  const llvm::Value *v = c->getArgOperand(start ? 1 : 0);
+  auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(v->getType());
+  llvm::Type *lt = vt ? vt->getElementType() : nullptr;
+  if (!vt || !Width(vt) || !(lt->isIntegerTy() ? UType(LaneWidth(vt)).size() : CType(lt).size()))
+    return std::nullopt;
+  const unsigned ew = LaneWidth(vt);
+  std::optional<Expr> acc;
+  if (start) {
+    auto *k0 = llvm::dyn_cast<llvm::ConstantFP>(c->getArgOperand(0));
+    if (!(k0 && k0->isZero() && op[0] == '+') && !(k0 && k0->isExactlyValue(1.0) && op[0] == '*'))
+      acc = Value(c->getArgOperand(0));
+  }
+  const std::string sfx = lt->isFloatTy() ? "f" : lt->isX86_FP80Ty() ? "l" : "";
+  for (unsigned k = 0; k < vt->getNumElements(); ++k) {
+    Expr l = LaneOf(v, k);
+    if (op && lt->isIntegerTy() && ew < 32)
+      l = Cast("uint32_t", l);
+    if (!acc) {
+      acc = l;
+    } else if (op) {
+      acc = Bin(*acc, op, l, prec);
+    } else if (helper) {
+      acc = Helper(helper, ew, {*acc, l});
+    } else {
+      acc = Expr{"__builtin_" + std::string(fpfn) + (std::string(fpfn).rfind("elementwise", 0) == 0 ? "" : sfx) + "(" +
+                     acc->s + ", " + l.s + ")",
+                 kPrimary};
+    }
+  }
+  if (op && lt->isIntegerTy() && ew < 32)
+    acc = Cast(UType(ew), *acc);
+  return acc;
+}
+
+Expr Printer::IntrinsicOf(llvm::Intrinsic::ID id, llvm::Type *rt, const std::vector<IArg> &a,
+                          const llvm::CallBase *c) {
+  const unsigned w = Width(rt);
   auto arg = [&](unsigned n) {
-    auto *k = llvm::dyn_cast<llvm::ConstantInt>(c->getArgOperand(n));
+    auto *k = llvm::dyn_cast_or_null<llvm::ConstantInt>(a[n].k);
     if (n == 2 && k && k->getBitWidth() <= 64) {  // a funnel shift / rotate count
       return Expr{std::to_string(k->getZExtValue()), kPrimary};
     }
-    return Value(c->getArgOperand(n));
+    return a[n].e;
+  };
+  auto call = [&](const std::string &fn, unsigned nargs) {
+    std::string s = fn + "(";
+    for (unsigned k = 0; k < nargs && k < a.size(); ++k)
+      s += (k ? ", " : "") + a[k].e.s;
+    return Expr{s + ")", kPrimary};
   };
   switch (id) {
     case llvm::Intrinsic::scmp:  // Kraftwerk: three-way compares
     case llvm::Intrinsic::ucmp: {
       const bool sg = id == llvm::Intrinsic::scmp;
-      const llvm::Value *a0 = c->getArgOperand(0), *a1 = c->getArgOperand(1);
-      const std::string t = sg ? SType(Width(a0->getType())) : CType(a0->getType());
-      const std::string x = "(" + t + ")" + Paren(Value(a0), kUnary);
-      const std::string y = "(" + t + ")" + Paren(Value(a1), kUnary);
-      return Cast(CType(c->getType()), {"(" + x + " > " + y + ") - (" + x + " < " + y + ")", kAdditive});
+      const std::string t = sg ? SType(Width(a[0].t)) : CType(a[0].t);
+      const std::string x = "(" + t + ")" + Paren(a[0].e, kUnary);
+      const std::string y = "(" + t + ")" + Paren(a[1].e, kUnary);
+      return Cast(CType(rt), {"(" + x + " > " + y + ") - (" + x + " < " + y + ")", kAdditive});
     }
     case llvm::Intrinsic::ctpop:
-      return Cast(CType(c->getType()), {"__builtin_popcountll(" + arg(0).s + ")", kPrimary});
+      return Cast(CType(rt), {"__builtin_popcountll(" + arg(0).s + ")", kPrimary});
     case llvm::Intrinsic::bswap:
       if (w == 16 || w == 32 || w == 64) {
         return {"__builtin_bswap" + std::to_string(w) + "(" + arg(0).s + ")", kPrimary};
       }
       break;
     case llvm::Intrinsic::fshl:
-      if (c->getArgOperand(0) == c->getArgOperand(1)) {
+      if (a[0].v == a[1].v) {
         return Helper("rotl", w, {arg(0), arg(1), arg(2)});
       }
       return Helper("fshl", w, {arg(0), arg(1), arg(2)});
@@ -2750,13 +2988,56 @@ Expr Printer::Intrinsic(const llvm::CallBase *c, const llvm::Function *f) {
         return {"__builtin_bitreverse" + std::to_string(w) + "(" + arg(0).s + ")", kPrimary};
       }
       break;
+    // Kraftwerk: values passed on unchanged.
+    case llvm::Intrinsic::expect:
+    case llvm::Intrinsic::expect_with_probability:
+    case llvm::Intrinsic::canonicalize:
+    case llvm::Intrinsic::arithmetic_fence:
+    case llvm::Intrinsic::ssa_copy:
+      return a[0].e;
+    case llvm::Intrinsic::ptrmask:
+      return Bin(a[0].e, "&", a[1].e, kBitAnd);
+    case llvm::Intrinsic::readcyclecounter: return {"__builtin_readcyclecounter()", kPrimary};
+    case llvm::Intrinsic::debugtrap: return {"__builtin_debugtrap()", kPrimary};
+    case llvm::Intrinsic::frameaddress: return Cast("uint64_t", call("__builtin_frame_address", 1));
+    case llvm::Intrinsic::returnaddress: return Cast("uint64_t", call("__builtin_return_address", 1));
+    case llvm::Intrinsic::is_fpclass:
+      return call("__builtin_isfpclass", 2);
+    case llvm::Intrinsic::fptosi_sat:
+    case llvm::Intrinsic::fptoui_sat: {
+      // Saturating conversion: NaN is 0, out of range the nearest limit.
+      const bool sg = id == llvm::Intrinsic::fptosi_sat;
+      if (!IsFP(a[0].t) || !UType(w).size())
+        break;
+      const std::string fn = std::string(sg ? "fptosi_sat" : "fptoui_sat") + std::to_string(w) + "_" + CType(a[0].t).substr(0, 1) + std::to_string(a[0].t->getPrimitiveSizeInBits());
+      const std::string it = sg ? SType(w) : UType(w), ft = CType(a[0].t);
+      const std::string lo = sg ? "(" + ft + ")(" + it + ")((" + UType(w) + ")1 << " + std::to_string(w - 1) + ")" : "0";
+      const std::string hi = sg ? "-(" + lo + ")" : "(" + ft + ")(" + UType(w) + ")-1 + 1";
+      Need(fn, "static inline " + UType(w) + " " + fn + "(" + ft + " x) { if (x != x) return 0; if (x <= " + lo +
+                   ") return (" + UType(w) + ")(" + it + ")" + (sg ? lo : "0") + "; if (x >= " + hi + ") return (" +
+                   UType(w) + ")" + (sg ? "(" + it + ")((" + UType(w) + ")-1 >> 1)" : "-1") + "; return (" + UType(w) +
+                   ")(" + it + ")x; }");
+      return {fn + "(" + a[0].e.s + ")", kPrimary};
+    }
+    case llvm::Intrinsic::lrint:
+    case llvm::Intrinsic::llrint:
+    case llvm::Intrinsic::lround:
+    case llvm::Intrinsic::llround: {
+      if (!IsFP(a[0].t))
+        break;
+      const std::string sfx = a[0].t->isFloatTy() ? "f" : a[0].t->isX86_FP80Ty() ? "l" : "";
+      const char *fn = id == llvm::Intrinsic::lrint ? "lrint" : id == llvm::Intrinsic::llrint ? "llrint"
+                       : id == llvm::Intrinsic::lround ? "lround" : "llround";
+      return Cast(CType(rt), {"__builtin_" + std::string(fn) + sfx + "(" + a[0].e.s + ")", kPrimary});
+    }
     default:
       break;
   }
-  if (IsFP(c->getType())) {  // the libm-like intrinsics: a builtin each
-    const std::string f32 = c->getType()->isFloatTy()      ? "f"
-                            : c->getType()->isX86_FP80Ty() ? "l"
-                                                           : "";
+  if (IsFP(rt)) {  // the libm-like intrinsics: a builtin each
+    const std::string f32 = rt->isFloatTy()      ? "f"
+                            : rt->isX86_FP80Ty() ? "l"
+                            : rt->isHalfTy()     ? "f16"
+                                                 : "";
     const char *fn = nullptr;
     switch (id) {
       case llvm::Intrinsic::fabs: fn = "fabs"; break;
@@ -2765,23 +3046,73 @@ Expr Printer::Intrinsic(const llvm::CallBase *c, const llvm::Function *f) {
       case llvm::Intrinsic::ceil: fn = "ceil"; break;
       case llvm::Intrinsic::trunc: fn = "trunc"; break;
       case llvm::Intrinsic::round: fn = "round"; break;
+      case llvm::Intrinsic::roundeven: fn = "roundeven"; break;
       case llvm::Intrinsic::rint: fn = "rint"; break;
       case llvm::Intrinsic::nearbyint: fn = "nearbyint"; break;
       case llvm::Intrinsic::minnum: fn = "fmin"; break;
       case llvm::Intrinsic::maxnum: fn = "fmax"; break;
+      case llvm::Intrinsic::minimum:  // NaN and -0 < +0 propagate (C23 fminimum)
+        return {"__builtin_elementwise_minimum(" + a[0].e.s + ", " + a[1].e.s + ")", kPrimary};
+      case llvm::Intrinsic::maximum:
+        return {"__builtin_elementwise_maximum(" + a[0].e.s + ", " + a[1].e.s + ")", kPrimary};
+      case llvm::Intrinsic::minimumnum: fn = "fminimum_num"; break;
+      case llvm::Intrinsic::maximumnum: fn = "fmaximum_num"; break;
       case llvm::Intrinsic::copysign: fn = "copysign"; break;
       case llvm::Intrinsic::fma: fn = "fma"; break;
+      case llvm::Intrinsic::fmuladd:  // fused or not, as the compiler likes: the plain form
+        return Bin(Bin(a[0].e, "*", a[1].e, kMultiplicative), "+", a[2].e, kAdditive);
+      case llvm::Intrinsic::sin: fn = "sin"; break;
+      case llvm::Intrinsic::cos: fn = "cos"; break;
+      case llvm::Intrinsic::tan: fn = "tan"; break;
+      case llvm::Intrinsic::asin: fn = "asin"; break;
+      case llvm::Intrinsic::acos: fn = "acos"; break;
+      case llvm::Intrinsic::atan: fn = "atan"; break;
+      case llvm::Intrinsic::atan2: fn = "atan2"; break;
+      case llvm::Intrinsic::sinh: fn = "sinh"; break;
+      case llvm::Intrinsic::cosh: fn = "cosh"; break;
+      case llvm::Intrinsic::tanh: fn = "tanh"; break;
+      case llvm::Intrinsic::exp: fn = "exp"; break;
+      case llvm::Intrinsic::exp2: fn = "exp2"; break;
+      case llvm::Intrinsic::exp10: fn = "exp10"; break;
+      case llvm::Intrinsic::log: fn = "log"; break;
+      case llvm::Intrinsic::log2: fn = "log2"; break;
+      case llvm::Intrinsic::log10: fn = "log10"; break;
+      case llvm::Intrinsic::pow: fn = "pow"; break;
+      case llvm::Intrinsic::ldexp: fn = "ldexp"; break;
+      case llvm::Intrinsic::powi: fn = "powi"; break;
       default: break;
     }
     if (fn) {
       std::string s = "__builtin_" + std::string(fn) + f32 + "(";
-      for (unsigned k = 0; k < c->arg_size(); ++k) {
-        s += (k ? ", " : "") + Value(c->getArgOperand(k)).s;
+      for (unsigned k = 0; k < a.size(); ++k) {
+        s += (k ? ", " : "") + a[k].e.s;
       }
       return {s + ")", kPrimary};
     }
   }
-  return Unsupported(c);
+  // Kraftwerk: any other intrinsic as a call of its LLVM name, when its
+  // operands print (the reader sees what it is; better than the raw IR).
+  if (c && !c->getType()->isVectorTy() && !c->getType()->isStructTy()) {
+    const llvm::Function *f = Callee(c);
+    bool ok = f != nullptr;
+    for (const IArg &x : a)
+      ok = ok && !x.t->isVectorTy() && x.e.s.rfind("UNSUPPORTED(", 0) != 0;
+    if (ok) {
+      std::string n = "__" + f->getName().str();
+      for (char &ch : n)
+        if (ch == '.')
+          ch = '_';
+      // declared, so the text compiles; the name says which intrinsic
+      std::string decl = (c->getType()->isVoidTy() ? std::string("void") : CType(c->getType())) + " " + n + "(";
+      for (unsigned k = 0; k < a.size(); ++k)
+        decl += (k ? ", " : "") + (a[k].t->isPointerTy() ? std::string("void *") : CType(a[k].t));
+      if (!c->getType()->isVoidTy() && CType(c->getType()).empty())
+        return Unsupported(c);
+      Need(n, decl + (a.empty() ? "void" : "") + ");  /* LLVM " + f->getName().str() + " */");
+      return call(n, a.size());
+    }
+  }
+  return c ? Unsupported(c) : Expr{"UNSUPPORTED(\"intrinsic\")", kPrimary};
 }
 
 Expr Printer::Compare(const llvm::ICmpInst *c, llvm::CmpInst::Predicate pred) {
@@ -2858,8 +3189,16 @@ Expr Printer::Compute(const llvm::Instruction *i) {
   }
   if (auto *e = llvm::dyn_cast<llvm::ExtractElementInst>(i)) {
     auto *idx = llvm::dyn_cast<llvm::ConstantInt>(e->getIndexOperand());
-    if (!idx || !Width(e->getVectorOperandType())) {
+    if (!Width(e->getVectorOperandType())) {
       return Unsupported(i);
+    }
+    if (!idx) {  // Kraftwerk: a variable lane: shift by index * lane width
+      const unsigned ew = LaneWidth(e->getVectorOperandType());
+      llvm::Type *lt = Lane(e->getVectorOperandType());
+      const Expr bits = Cast(UType(ew), Bin(Value(e->getVectorOperand()), ">>",
+                                            Bin(Value(e->getIndexOperand()), "*", {std::to_string(ew), kPrimary}, kMultiplicative),
+                                            kShift));
+      return lt->isIntegerTy() ? bits : FromBits(lt, bits);
     }
     return LaneOf(e->getVectorOperand(), static_cast<unsigned>(idx->getZExtValue()));
   }
@@ -2990,10 +3329,33 @@ Expr Printer::Compute(const llvm::Instruction *i) {
         // Kraftwerk: a typed pointer parameter in integer arithmetic.
         if (TypedPointerArg(o))
           return Cast("uintptr_t", Value(o));
+        if (o->getType()->getPointerAddressSpace() != 0)  // Kraftwerk: a segment pointer's offset
+          return Cast(CType(i->getType()), Value(o));
         return w == 64 ? Value(o) : Cast(CType(i->getType()), Value(o));
       case Instruction::IntToPtr:
         return w == 64 ? Value(o) : Cast(CType(i->getType()), Value(o));
+      case Instruction::AddrSpaceCast: {
+        // Kraftwerk: x86 segments (256 gs, 257 fs) as clang's qualifiers.
+        const unsigned as = i->getType()->getPointerAddressSpace();
+        const char *q = as == 256 ? "__seg_gs " : as == 257 ? "__seg_fs " : as == 258 ? "__seg_ss " : "";
+        return Cast(std::string(q) + "void *", Value(o));
+      }
       case Instruction::BitCast:
+        // Kraftwerk: a mask of bools to an integer (movmskps, pmovmskb, the
+        // AVX-512 k registers): bit k is lane k's condition.
+        if (auto *mv = llvm::dyn_cast<llvm::FixedVectorType>(o->getType());
+            mv && mv->getElementType()->isIntegerTy(1) && i->getType()->isIntegerTy() && UType(w).size()) {
+          std::optional<Expr> out;
+          for (unsigned k = 0; k < mv->getNumElements(); ++k) {
+            auto cond = LaneCond(o, k);
+            if (!cond)
+              return Unsupported(i);
+            const Expr bit = k == 0 ? Cast(UType(w), *cond)
+                                    : Bin(Cast(UType(w), *cond), "<<", {std::to_string(k), kPrimary}, kShift);
+            out = out ? Bin(*out, "|", bit, kBitOr) : bit;
+          }
+          return *out;
+        }
         if (from && from == w) {
           return Value(o);
         }
@@ -3028,7 +3390,32 @@ Expr Printer::Compute(const llvm::Instruction *i) {
       case llvm::AtomicRMWInst::Or: fn = "__atomic_fetch_or"; break;
       case llvm::AtomicRMWInst::Xor: fn = "__atomic_fetch_xor"; break;
       case llvm::AtomicRMWInst::Nand: fn = "__atomic_fetch_nand"; break;
-      default: return Unsupported(i);
+      // Kraftwerk: min/max (clang's __atomic_fetch_min/max; signedness from
+      // the pointer type) and floating add/sub.
+      case llvm::AtomicRMWInst::Max:
+      case llvm::AtomicRMWInst::Min:
+        if (!SType(Width(i->getType())).size())
+          return Unsupported(i);
+        return {std::string(a->getOperation() == llvm::AtomicRMWInst::Max ? "__atomic_fetch_max" : "__atomic_fetch_min") +
+                    "((" + SType(Width(i->getType())) + " *)" + Paren(Address(a->getPointerOperand()), kUnary) + ", (" +
+                    SType(Width(i->getType())) + ")" + Paren(Value(a->getValOperand()), kUnary) + ", __ATOMIC_SEQ_CST)",
+                kPrimary};
+      case llvm::AtomicRMWInst::UMax: fn = "__atomic_fetch_max"; break;
+      case llvm::AtomicRMWInst::UMin: fn = "__atomic_fetch_min"; break;
+      case llvm::AtomicRMWInst::FAdd: fn = "__atomic_fetch_add"; break;
+      case llvm::AtomicRMWInst::FSub: fn = "__atomic_fetch_sub"; break;
+      default: {
+        // The rest (fmax, uinc_wrap, usub_sat, ...): a call named after the
+        // operation, the old value as its result.
+        std::string op = llvm::AtomicRMWInst::getOperationName(a->getOperation()).str();
+        if (!CType(i->getType()).size())
+          return Unsupported(i);
+        Need("atomic_fetch_" + op, CType(i->getType()) + " atomic_fetch_" + op + "(" + CType(i->getType()) + " *, " +
+                                       CType(i->getType()) + ");  /* LLVM atomicrmw " + op + ", returns the old value */");
+        return {"atomic_fetch_" + op + "((" + CType(i->getType()) + " *)" + Paren(Address(a->getPointerOperand()), kUnary) +
+                    ", " + Value(a->getValOperand()).s + ")",
+                kPrimary};
+      }
     }
     return {std::string(fn) + "((" + CType(i->getType()) + " *)" + Paren(Address(a->getPointerOperand()), kUnary) +
                 ", " + Value(a->getValOperand()).s + ", __ATOMIC_SEQ_CST)",
@@ -3075,6 +3462,27 @@ Expr Printer::Compute(const llvm::Instruction *i) {
         idx = Bin(idx, "*", {Hex(size), kPrimary}, kMultiplicative);
       }
       return Bin(base, "+", idx, kAdditive);
+    }
+    // Kraftwerk: any other GEP as bytes: each variable index times its
+    // element size, plus the constant (struct field) offsets.
+    {
+      llvm::SmallMapVector<llvm::Value *, llvm::APInt, 4> vars;
+      llvm::APInt k(64, 0);
+      if (g->collectOffset(DL, 64, vars, k)) {
+        Expr e = base;
+        for (auto &[v, scale] : vars) {
+          Expr idx = Value(v);
+          if (!scale.isOne())
+            idx = Bin(idx, "*", {Hex(scale.getZExtValue()), kPrimary}, kMultiplicative);
+          e = Bin(e, "+", idx, kAdditive);
+        }
+        if (!k.isZero()) {
+          const int64_t sk = k.getSExtValue();
+          e = sk < 0 ? Bin(e, "-", {Hex(uint64_t(-sk)), kPrimary}, kAdditive)
+                     : Bin(e, "+", {Hex(uint64_t(sk)), kPrimary}, kAdditive);
+        }
+        return e;
+      }
     }
     return Unsupported(i);
   }
@@ -3124,6 +3532,21 @@ Expr Printer::Compute(const llvm::Instruction *i) {
         }
         return Helper(o.helper, ow, {a, b});
       }
+    }
+    // Kraftwerk: a field of a literal struct value (a parameter, a call's
+    // two-register result): .fN.
+    if (auto *st = llvm::dyn_cast<llvm::StructType>(e->getAggregateOperand()->getType());
+        st && st->isLiteral() && !CType(st).empty() && !c) {
+      std::string r = Paren(Value(e->getAggregateOperand()), kPrimary);
+      llvm::Type *t = st;
+      for (unsigned idx : e->getIndices()) {
+        auto *sub = llvm::dyn_cast<llvm::StructType>(t);
+        if (!sub)
+          return Unsupported(i);
+        r += ".f" + std::to_string(idx);
+        t = sub->getElementType(idx);
+      }
+      return {r, kPrimary};
     }
     return Unsupported(i);
   }
@@ -3644,7 +4067,7 @@ std::string Printer::Print() {
                                                        : llvm::Type::getFloatTy(F.getContext()), call).s + ";" + note);
           } else {
             regs_written.insert(0);
-            stmt("c->rax = " + (ret.back() == '*' ? Cast("uint64_t", call).s : call.s) + ";" + note);
+            stmt("c->rax = " + (!ret.empty() && ret.back() == '*' ? Cast("uint64_t", call).s : call.s) + ";" + note);
           }
         } else {
           const std::string name = f->getName().str();
@@ -3795,6 +4218,10 @@ std::string Printer::Print() {
         }
         if (c && !(f && f->isIntrinsic())) {  // Kraftwerk: a call of a function
           stmt(GenericCall(c).s + ";");
+          continue;
+        }
+        if (c && f && f->isIntrinsic() && c->getType()->isVoidTy()) {  // debugtrap & co.
+          stmt(Intrinsic(c, f).s + ";");
           continue;
         }
         stmt(Unsupported(&i).s + ";");
@@ -4353,6 +4780,8 @@ std::string Printer::Print() {
                       : arg_types.count(&a) ? arg_types[&a]
                       : a.getType()->isPointerTy() ? "void *"
                                                    : CType(a.getType());
+      if (t.empty())
+        t = "UNSUPPORTED_TYPE";
       out << (k++ ? ", " : "") << t << (t.back() == '*' ? "" : " ") << names[&a];
     }
     if (F.hasFnAttribute("kraftwerk.variadic"))  // Kraftwerk: SysV va_start save area

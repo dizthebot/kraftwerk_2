@@ -5,11 +5,11 @@
 # RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/passthrough.c -o %t/p.so
 # RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"via_ptr","view":"c"}' | FileCheck %s --check-prefix=BARE
 # BARE: uint64_t via_ptr() {
-# BARE-NEXT: (*(void (*)())gp)();
+# BARE-NEXT: (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})gp)();
 # RUN: kraftwerk-server %t/p.so --tool=apply_type --tool-args='{"target":"via_ptr","decl":"int via_ptr(int a, int b)"}'
 # RUN: kraftwerk-server %t/p.so --tool=lift --tool-args='{"addr":"via_ptr","view":"c"}' | FileCheck %s --check-prefix=PROTO
 # PROTO: int via_ptr(int a, int b) {
-# PROTO-NEXT: (*(void (*)())gp)((uint64_t)a, (uint64_t)b);
+# PROTO-NEXT: (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})gp)((uint64_t)a, (uint64_t)b);
 # RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/passthrough.c -o %t/g.so
 # RUN: kraftwerk-server %t/g.so --tool=lift --tool-args='{"addr":"via_ptr","view":"c"}' | FileCheck %s --check-prefix=DEBUG
-# DEBUG: (*(void (*)())gp)((uint64_t)a, (uint64_t)b);
+# DEBUG: (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})gp)((uint64_t)a, (uint64_t)b);

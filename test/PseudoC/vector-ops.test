@@ -1,0 +1,118 @@
+; Pseudo C of vector and intrinsic forms that printed as UNSUPPORTED (or
+; crashed): lane-wise intrinsics, division, fneg, reductions, variable
+; lanes, mask bitcasts, saturating conversions, half, struct GEPs.
+; RUN: kraftwerk-ir2c %s | FileCheck %s
+; RUN: kraftwerk-ir2c --count-unsupported %s | FileCheck %s --check-prefix=COUNT
+; COUNT-NOT: : {{[1-9]}}
+
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+declare <4 x i32> @llvm.smax.v4i32(<4 x i32>, <4 x i32>)
+declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
+declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)
+declare i32 @llvm.fptosi.sat.i32.f64(double)
+declare double @llvm.fmuladd.f64(double, double, double)
+
+; CHECK-LABEL: smax_lanes(
+; CHECK: smax32((uint32_t)a, (uint32_t)b)
+define void @smax_lanes(i64 %p, <4 x i32> %a, <4 x i32> %b) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = call <4 x i32> @llvm.smax.v4i32(<4 x i32> %a, <4 x i32> %b)
+  store <4 x i32> %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: sqrt_lanes(
+; CHECK: bits_f32(__builtin_sqrtf(f32_bits((uint32_t)a)))
+define void @sqrt_lanes(i64 %p, <4 x float> %a) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %a)
+  store <4 x float> %r, ptr %ptr, align 1
+  ret void
+}
+
+; A carry stays in its lane.
+; CHECK-LABEL: add_bytes(
+; CHECK: (uint8_t)((uint32_t)(uint8_t)a + (uint8_t)b)
+define void @add_bytes(i64 %p, <16 x i8> %a, <16 x i8> %b) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = add <16 x i8> %a, %b
+  store <16 x i8> %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: udiv_lanes(
+; CHECK: (uint32_t)a / (uint32_t)b
+define void @udiv_lanes(i64 %p, <4 x i32> %a, <4 x i32> %b) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = udiv <4 x i32> %a, %b
+  store <4 x i32> %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: reduce_add(
+; CHECK: (uint32_t)a + (uint32_t)(a >> 32) + (uint32_t)(a >> 64) + (uint32_t)(a >> 96)
+define void @reduce_add(i64 %p, <4 x i32> %a) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %a)
+  store i32 %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: lane_var(
+; CHECK: (uint32_t)(a >> (i * 32))
+define void @lane_var(i64 %p, <4 x i32> %a, i64 %i) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = extractelement <4 x i32> %a, i64 %i
+  store i32 %r, ptr %ptr, align 1
+  ret void
+}
+
+; movmskps: bit k is lane k's sign.
+; CHECK-LABEL: movmsk(
+; CHECK: ((unsigned _BitInt(4))((int32_t)(uint32_t)(a >> 32) < (int32_t)0) << 1)
+define void @movmsk(i64 %p, <4 x i32> %a) {
+  %ptr = inttoptr i64 %p to ptr
+  %c = icmp slt <4 x i32> %a, zeroinitializer
+  %m = bitcast <4 x i1> %c to i4
+  %r = zext i4 %m to i8
+  store i8 %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: sat_conv(
+; CHECK: fptosi_sat32_d64(a)
+define void @sat_conv(i64 %p, double %a) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = call i32 @llvm.fptosi.sat.i32.f64(double %a)
+  store i32 %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: muladd(
+; CHECK: a * b + c
+define void @muladd(i64 %p, double %a, double %b, double %c) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = call double @llvm.fmuladd.f64(double %a, double %b, double %c)
+  store double %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: half_param(uint64_t p, _Float16 a)
+; CHECK: (float)a
+define void @half_param(i64 %p, half %a) {
+  %ptr = inttoptr i64 %p to ptr
+  %r = fpext half %a to float
+  store float %r, ptr %ptr, align 1
+  ret void
+}
+
+; CHECK-LABEL: struct_gep(
+; CHECK: *(uint64_t *)(p + i * 0x28 + 0x18)
+define void @struct_gep(i64 %p, i64 %i) {
+  %ptr = inttoptr i64 %p to ptr
+  %q = getelementptr {i32, [4 x i64]}, ptr %ptr, i64 %i, i32 1, i64 2
+  %v = load i64, ptr %q, align 1
+  store i64 %v, ptr %ptr, align 1
+  ret void
+}

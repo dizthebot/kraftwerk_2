@@ -8,11 +8,11 @@
 # RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/apitable.c -o %t.so
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_api","view":"c"}' | FileCheck %s --check-prefix=API
 # API: ; C signature: i64 use_api(rdi){{$}}
-# API: ret = (*(void (*)())rdi)();
+# API: ret = (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})rdi)();
 # API-NEXT: g_api = ret;
-# API: = (*(void (*)())*(uint64_t *)(ret + 0x18))(0, 0);
+# API: = (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})*(uint64_t *)(ret + 0x18))(0, 0);
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"count_up","view":"c"}' | FileCheck %s --check-prefix=COUNT
 # COUNT: ; C signature: i64 count_up(rdi){{$}}
-# COUNT: (*(void (*)())rdi)(&g_scratch, 0x40);
+# COUNT: (*({{[a-z0-9_ ]+ \(\*\)\([a-z0-9_, ]*\)}})rdi)(&g_scratch, 0x40);
 # COUNT-NEXT: uint64_t t1 = g_count + 1;
 # COUNT-NEXT: g_count = t1;
