@@ -191,6 +191,30 @@ class Printer {
   uint64_t base = 0; // Kraftwerk: image base (debug line = address - base + 1)
   std::string display_name; // Kraftwerk: the function's readable name
   std::vector<std::string> param_types; // Kraftwerk: prototype spellings
+  // Kraftwerk: `this` of a C++ class (RTTI; kraftwerk.this_arg): accesses
+  // through it print as fields, this->vftable first when it has one.
+  const llvm::Argument *this_arg = nullptr;
+  bool this_poly = false;
+  std::optional<int64_t> ThisOffset(const llvm::Value *v) const {
+    if (!this_arg)
+      return std::nullopt;
+    if (auto *c = llvm::dyn_cast<llvm::IntToPtrInst>(v))
+      v = c->getOperand(0);
+    else if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v); ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+      v = ce->getOperand(0);
+    if (v == this_arg)
+      return 0;
+    if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(v);
+        add && add->getOpcode() == llvm::Instruction::Add && add->getOperand(0) == this_arg)
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1)); k && k->getSExtValue() >= 0)
+        return k->getSExtValue();
+    return std::nullopt;
+  }
+  std::string ThisField(int64_t off) const {
+    if (off == 0 && this_poly)
+      return "this->vftable";
+    return "this->field_" + llvm::utohexstr(uint64_t(off), /*LowerCase=*/true);
+  }
   std::vector<std::string> param_first_fields;
   const kraftwerk::service::PrototypeDB *types = nullptr; // Kraftwerk: platform types
   uint64_t entry_addr = 0; // Kraftwerk: the function's address (its applied locals)
@@ -1054,6 +1078,26 @@ class Printer {
     }
   }
   Expr Deref(llvm::Type *t, const llvm::Value *ptr) {
+    if (auto off = ThisOffset(ptr))
+      return {ThisField(*off), kPrimary};
+    // Kraftwerk: a slot of this->vftable: this->vftable[i].
+    if (this_poly && this_arg) {
+      const llvm::Value *x = ptr;
+      if (auto *c = llvm::dyn_cast<llvm::IntToPtrInst>(x))
+        x = c->getOperand(0);
+      int64_t off = 0;
+      if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x); add && add->getOpcode() == llvm::Instruction::Add)
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+          off = k->getSExtValue();
+          x = add->getOperand(0);
+        }
+      const uint64_t width = DL.getTypeStoreSize(t).getFixedValue();
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(x);
+          ld && width == DL.getTypeStoreSize(ld->getType()).getFixedValue() && off >= 0 &&
+          off % int64_t(width) == 0)
+        if (auto o = ThisOffset(ld->getPointerOperand()); o && *o == 0)
+          return {"this->vftable[" + std::to_string(off / int64_t(width)) + "]", kPrimary};
+    }
     if (auto e = ArrayElement(t, ptr))
       return {*e, kPrimary};
     // Kraftwerk: a named struct field is an lvalue of its own.
@@ -1294,7 +1338,12 @@ class Printer {
       callee = f->getName().str();
     } else {
       const llvm::Value *t = c->getCalledOperand();
-      if (t->hasName() && t->getName().starts_with("vfn."))
+      // A virtual call RTTI resolved: {label, name of the function}.
+      const llvm::MDNode *vc = c->getMetadata("kraftwerk.vcall");
+      if (vc && vc->getNumOperands() == 2)
+        callee = "/* virtual " + llvm::cast<llvm::MDString>(vc->getOperand(0))->getString().str() +
+                 " */ " + llvm::cast<llvm::MDString>(vc->getOperand(1))->getString().str();
+      else if (t->hasName() && t->getName().starts_with("vfn."))
         callee = "/* virtual */ " + t->getName().drop_front(4).str();
       else if (t->hasName() && t->getName().starts_with("env->"))
         callee = "(*env)->" + t->getName().drop_front(5).str(); // JNI
@@ -2661,6 +2710,10 @@ std::string Printer::NewName(const llvm::Value *v) {
 }
 
 Expr Printer::Value(const llvm::Value *v) {
+  // Kraftwerk: this + N: a field's address.
+  if (v != this_arg && llvm::isa<llvm::BinaryOperator>(v))
+    if (auto off = ThisOffset(v))
+      return {"&" + ThisField(*off), kUnary};
   if (auto f = StructName(v))
     return {"&" + *f, kUnary};
   if (auto *g = llvm::dyn_cast<llvm::GlobalValue>(v))  // Kraftwerk: globals by name
@@ -4877,6 +4930,12 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     p.entry_addr = entry;
     p.read_string = readString;
     p.disabled_ivs = disabled;
+    if (auto a = f.getFnAttribute("kraftwerk.this_arg"); a.isValid()) {
+      unsigned k = 0;
+      if (!llvm::StringRef(a.getValueAsString()).getAsInteger(10, k) && k < f.arg_size())
+        p.this_arg = f.getArg(k);
+      p.this_poly = f.hasFnAttribute("kraftwerk.this_poly");
+    }
     if (auto proto = prototypeFromMangledName(f.getName()))
       p.display_name = proto->name;
     text = p.Print();

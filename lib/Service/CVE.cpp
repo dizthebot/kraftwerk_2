@@ -2041,6 +2041,8 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       req.cancel = cancel;
       Session *sp = &s;
       req.nameOf = [sp](uint64_t t) { return sp->nameAt(t); };
+      req.virtualTarget = [sp](uint64_t m, int64_t o) { return sp->virtualTarget(m, o); };
+      req.thisClass = [sp](uint64_t m, const std::vector<uint64_t> &v) { return sp->thisClass(m, v); };
       // The fix's guards, checked on the lifted function itself.
       std::vector<std::pair<const Resolved *, GuardResult>> guardResults;
       std::deque<Resolved> inferredGuards; // concrete layouts tried per function

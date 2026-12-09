@@ -123,6 +123,8 @@ export interface State {
   agentItems: AgentItem[];
   agentBusy: boolean;
   status: string;
+  /** Opening a binary: what the loading box says (null: hidden). */
+  loading: string | null;
   xrefsFor: bigint | null;
   /** The entry the Types pane shows (set by other panes to open one). */
   typeFocus: { kind: 'func' | 'type' | 'consts'; name: string } | null;
@@ -188,6 +190,7 @@ let state: State = {
   agentItems: [],
   agentBusy: false,
   status: '',
+  loading: null,
   xrefsFor: null,
   typeFocus: null,
   typeHover: null,
@@ -290,8 +293,27 @@ export async function loadSession(session: SessionInfo | null) {
   if (state.liftOptions.abi !== session.abi) setLiftOptions({ abi: session.abi });
   if (session.snapshot && !state.liftOptions.snapshot) setLiftOptions({ snapshot: true });
   setStatus(`Loading ${session.name}…`);
-  const [functions] = await Promise.all([api.functions(), refreshAnnotations(), refreshSummaries()]);
+  setState({ loading: `Loading ${session.name}…` });
+  // The disassembly shows at once (the listing does not wait for the
+  // function list); the list and names follow.
+  const listed = Promise.all([api.functions(), refreshAnnotations(), refreshSummaries()]);
+  let start: bigint | null = null;
+  try {
+    const last = await api.getExtra('cursor');
+    if (typeof last === 'string') start = big(last);
+  } catch { /* ignore */ }
+  if (start === null && big(session.entry) !== 0n) start = big(session.entry);
+  if (start !== null) navigate(start, false);
+  let functions: Awaited<typeof listed>[0];
+  try {
+    setState({ loading: `Loading ${session.name}: reading the functions…` });
+    [functions] = await listed;
+  } finally {
+    if (getState().session === session) setState({ loading: null });
+  }
+  if (getState().session !== session) return; // another binary was opened meanwhile
   setState({ functions });
+  if (start === null && functions.length) navigate(big(functions[0].addr), false);
   setStatus(`${session.name}: ${functions.length} functions` +
             (session.notes?.length ? ` · ${session.notes.join(' · ')}` : ''));
   // A PE that names a PDB: ask once per project (Not now is kept).
@@ -313,16 +335,6 @@ export async function loadSession(session: SessionInfo | null) {
     if (saved && Array.isArray(saved.chat))
       setState({ chat: saved.chat, agentItems: saved.items ?? [] });
   } catch { /* ignore */ }
-  let start: bigint | null = null;
-  try {
-    const last = await api.getExtra('cursor');
-    if (typeof last === 'string') start = big(last);
-  } catch { /* ignore */ }
-  if (start === null) {
-    const entry = big(session.entry);
-    start = entry !== 0n ? entry : functions.length ? big(functions[0].addr) : null;
-  }
-  if (start !== null) navigate(start, false);
   pollLiftAll(); // a lift of all functions still running (page reloaded)
 }
 

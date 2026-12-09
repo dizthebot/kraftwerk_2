@@ -129,6 +129,17 @@ public:
   /// binary parses it in the background). nameAt labels their vftables and
   /// type descriptors once it is there.
   std::shared_ptr<const service::RttiInfo> rtti();
+  /// A virtual call on `this` in `method` through vtable offset `offset`:
+  /// the method sits in some RTTI vtables (as their slot functions); when
+  /// slot offset/ptr of every one of them holds the same function, that
+  /// function and "Class[slot]".
+  std::optional<std::pair<uint64_t, std::string>> virtualTarget(uint64_t method, int64_t offset);
+  /// The class `this` points to in `method`: the most derived class whose
+  /// vftable it stores into its object (`stored`: constructors and
+  /// destructors), else the most basic class whose vtables hold it (for a
+  /// secondary vtable: the base it is for). {name, polymorphic}.
+  std::optional<std::pair<std::string, bool>> thisClass(uint64_t method,
+                                                        const std::vector<uint64_t> &stored);
   std::string displayName(uint64_t addr) const; // name or sub_ADDR
   std::optional<uint64_t> addressOf(const std::string &nameOrHex) const;
   void setName(uint64_t addr, const std::string &name);

@@ -25,6 +25,9 @@ public:
   explicit Square(int s) : s(s) {}
   int area() const override { return s * s; }
   int sides() const override { return 4; }
+  // Virtual calls on this: sides() is the same in every class holding
+  // describe (resolved), area() is overridden in Box (not).
+  virtual int describe() const { return sides() * 100 + area(); }
 };
 } // namespace shapes
 
@@ -50,6 +53,7 @@ extern "C" void __cxa_pure_virtual() {}
 
 shapes::Shape *volatile g;
 alignas(Box<char>) static unsigned char storage[sizeof(Box<char>)];
+alignas(shapes::Square) static unsigned char storage2[sizeof(shapes::Square)];
 
 #ifdef _MSC_VER
 extern "C" int mainCRTStartup() {
@@ -58,5 +62,7 @@ extern "C" int _start() {
 #endif
   shapes::Shape *s = new (static_cast<void *>(storage)) Box<char>(3, 1);
   g = s;
-  return g->area() + g->sides();
+  int d = g->area() + g->sides();
+  g = new (static_cast<void *>(storage2)) shapes::Square(2);
+  return d + static_cast<shapes::Square *>(g)->describe();
 }

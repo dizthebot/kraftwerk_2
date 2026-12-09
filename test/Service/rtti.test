@@ -17,21 +17,23 @@
 
 # MSVC: 4 classes (4 match, 4 shown)
 # MSVC-NEXT: class Box<char> (type info {{0x[0-9a-f]+}}) : shapes::Square, shapes::Shape, Named@+{{8|16}}
-# MSVC-NEXT:   vtable {{0x[0-9a-f]+}}, 3 slots
-# MSVC-COUNT-3:     [{{[0-2]}}] {{0x[0-9a-f]+}} sub_
+# MSVC-NEXT:   vtable {{0x[0-9a-f]+}}, 4 slots
+# MSVC-COUNT-4:     [{{[0-3]}}] {{0x[0-9a-f]+}} sub_
 # MSVC-NEXT:   vtable {{0x[0-9a-f]+}} at +{{8|16}} for Named, 2 slots
 # MSVC:      struct Named
 # MSVC-NEXT: struct shapes::Shape
-# MSVC-NEXT: class shapes::Square
+# MSVC-NEXT: class shapes::Square (type info {{0x[0-9a-f]+}}) : shapes::Shape
+# MSVC-NEXT:   vtable {{0x[0-9a-f]+}}, 4 slots
 
 # LABEL: lea {{.*}}; Box<char>::vftable{{$}}
 # LABEL: lea {{.*}}; Box<char>::vftable_for_Named
 
 # ELF: 4 classes
 # ELF-NEXT: class Box<char> (type info {{0x[0-9a-f]+}}) : shapes::Square, Named@+16
-# ELF-NEXT:   vtable {{0x[0-9a-f]+}}, 5 slots
+# ELF-NEXT:   vtable {{0x[0-9a-f]+}}, 6 slots
 # ELF:          [2] {{0x[0-9a-f]+}} Box<char>::area() const
 # ELF-NEXT:     [3] {{0x[0-9a-f]+}} shapes::Square::sides() const
+# ELF-NEXT:     [4] {{0x[0-9a-f]+}} shapes::Square::describe() const
 # ELF:        vtable {{0x[0-9a-f]+}} at +16 for Named, 3 slots
 # ELF-NEXT:     [0] {{0x[0-9a-f]+}} non-virtual thunk to Box<char>::name() const
 # ELF:      class Named
@@ -41,3 +43,17 @@
 # SLOT: is virtual in:
 # SLOT-DAG: Box<char> slot 3 of vtable
 # SLOT-DAG: shapes::Square slot 3 of vtable
+
+# Virtual calls on this in a method RTTI places in vtables: sides() (slot 2)
+# is the same function in every class holding the method, area() (slot 1)
+# is overridden in Box<char> and stays a call through the pointer.
+# RUN: %python %S/../Inputs/rtti/lift-slot.py kraftwerk-server %t/x64.exe %t square 3 | FileCheck %s --check-prefix=VCALL
+# The method's `this` is typed by its class; fields by offset.
+# VCALL: sub_{{[0-9a-f]+}}(struct shapes_Square *this) {
+# VCALL-NEXT: = /* virtual shapes::Square[2] */ sub_{{[0-9a-f]+}}(this);
+# VCALL-NEXT: = (*(uint64_t (*)(uint64_t))this->vftable[1])(this);
+
+# A method reading a field: Square::area (slot 1 of Square's vtable).
+# RUN: %python %S/../Inputs/rtti/lift-slot.py kraftwerk-server %t/x64.exe %t square 1 | FileCheck %s --check-prefix=FIELD
+# FIELD: (struct shapes_Square *this) {
+# FIELD: this->field_8;

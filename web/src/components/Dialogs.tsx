@@ -29,7 +29,7 @@ function OpenDialog() {
   const done = async (p: Promise<any>) => {
     setBusy(true); setErr('');
     try { const s = await p; close(); clearLiftCache(); await loadSession(s); }
-    catch (e: any) { setErr(String(e.message ?? e)); }
+    catch (e: any) { setErr(String(e.message ?? e)); setState({ loading: null }); }
     finally { setBusy(false); }
   };
   return (

@@ -56,6 +56,17 @@ struct LiftRequest {
   SummaryLookup callees;
   /// Names for call targets in the C view (user names); empty: symbols.
   std::function<std::string(uint64_t)> nameOf;
+  /// C++ (RTTI): in the method at `method`, the function a virtual call on
+  /// `this` through vtable offset `offset` reaches, with a label
+  /// ("Foo[3]"); nullopt when unknown or ambiguous.
+  std::function<std::optional<std::pair<uint64_t, std::string>>(uint64_t method, int64_t offset)>
+      virtualTarget;
+  /// C++ (RTTI): the class of `this` in the method at `method` that stores
+  /// the vftables `stored` into its object (constructors, destructors):
+  /// {class name, whether objects start with a vftable}.
+  std::function<std::optional<std::pair<std::string, bool>>(uint64_t method,
+                                                            const std::vector<uint64_t> &stored)>
+      thisClass;
   /// Debug info: the variables a register holds from `addr` on (location
   /// ranges that start there). A pseudo C temporary set by the instruction
   /// just before gets the name.

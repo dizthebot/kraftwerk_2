@@ -422,6 +422,8 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
     return s->nameAt(t);
   };
   lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
+  lr.virtualTarget = [s](uint64_t m, int64_t o) { return s->virtualTarget(m, o); };
+  lr.thisClass = [s](uint64_t m, const std::vector<uint64_t> &v) { return s->thisClass(m, v); };
   bool calleeArityOpt = body->getBoolean("calleeArity").value_or(true);
   unsigned calleeDepthOpt =
       unsigned(body->getInteger("calleeDepth").value_or(2));
@@ -2198,6 +2200,8 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     lr.callees = [s, conv](uint64_t t) { return s->summary(conv, t); };
     lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
     lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
+    lr.virtualTarget = [s](uint64_t m, int64_t o) { return s->virtualTarget(m, o); };
+    lr.thisClass = [s](uint64_t m, const std::vector<uint64_t> &v) { return s->thisClass(m, v); };
     LiftResult r = runLift(*img, lr);
     std::string code, sigLine;
     // Variables are named in the pseudo C: the model sees that (its

@@ -56,6 +56,16 @@ function DataOperands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) =>
   return <>{parts}</>;
 }
 
+/** Whether the operands show insn.ref (as its name) themselves. */
+function refShown(insn: Insn): boolean {
+  if (!insn.ref) return false;
+  if (insn.kind === 'data') return true;
+  const r = big(insn.ref);
+  for (const m of insn.text.matchAll(/0x[0-9a-f]+/gi))
+    if (big(m[0]) === r) return true;
+  return false;
+}
+
 export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) => void }) {
   if (insn.kind === 'data') return <DataOperands insn={insn} onFollow={onFollow} />;
   const sp = insn.text.indexOf(' ');
@@ -408,7 +418,8 @@ export function DisasmPane() {
             const mn = x.text.split(' ')[0];
             const c = comments.get(big(x.addr)) ?? x.comment;
             let auto = '';
-            if (!c && x.ref && x.refName) auto = x.refName;
+            // the referenced name, unless an operand already shows it
+            if (!c && x.ref && x.refName && !refShown(x)) auto = x.refName;
             return (
               <div key={x.addr} style={style} className={'vrow' + (isCur ? ' cursor' : '')}
                    onMouseDown={() => navigate(big(x.addr), false)}

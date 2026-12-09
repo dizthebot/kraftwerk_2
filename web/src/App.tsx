@@ -243,6 +243,7 @@ export function App() {
     });
   };
 
+  const loading = useStore((s) => s.loading);
   return (
     <div className="app">
       <Toolbar />
@@ -266,6 +267,7 @@ export function App() {
         <span className="copyright">{COPYRIGHT}</span>
       </div>
       <Dialogs />
+      {loading && <div className="loading-box"><div className="spinner" />{loading}</div>}
       <TypeHover />
       <CveDiffPopup />
     </div>

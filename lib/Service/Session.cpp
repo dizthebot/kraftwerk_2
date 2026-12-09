@@ -217,6 +217,81 @@ std::string Session::nameAt(uint64_t addr) const {
 
 std::shared_ptr<const service::RttiInfo> Session::rtti() { return rttiFor(true); }
 
+std::optional<std::pair<std::string, bool>> Session::thisClass(uint64_t method,
+                                                               const std::vector<uint64_t> &stored) {
+  auto r = rtti();
+  if (r->classes.empty())
+    return std::nullopt;
+  // Constructors and destructors: the primary vftables they store.
+  const service::RttiClass *best = nullptr;
+  for (uint64_t v : stored)
+    for (const service::RttiClass &c : r->classes)
+      for (const service::RttiVtable &t : c.vtables)
+        if (t.addr == v && t.offset == 0 && (!best || c.bases.size() > best->bases.size()))
+          best = &c;
+  if (best)
+    return std::make_pair(best->name, true);
+  // Methods: the vtables holding them.
+  auto it = r->slotsOf.find(method);
+  if (it == r->slotsOf.end())
+    return std::nullopt;
+  std::optional<std::string> name;
+  size_t fewest = ~size_t(0);
+  for (const service::RttiInfo::Slot &sl : it->second) {
+    const service::RttiClass &c = r->classes[sl.cls];
+    const service::RttiVtable &t = c.vtables[sl.vtable];
+    std::string n = t.offset == 0 ? c.name : t.forBase;
+    if (n.empty())
+      return std::nullopt; // a subobject of an unknown base
+    size_t bases = c.bases.size();
+    if (t.offset)
+      for (const service::RttiClass &b : r->classes)
+        if (b.name == n)
+          bases = b.bases.size();
+    if (bases < fewest) {
+      fewest = bases;
+      name = n;
+    }
+  }
+  if (!name)
+    return std::nullopt;
+  return std::make_pair(*name, true);
+}
+
+std::optional<std::pair<uint64_t, std::string>> Session::virtualTarget(uint64_t method,
+                                                                         int64_t offset) {
+  auto r = rtti();
+  auto img = image();
+  const unsigned pb =
+      img->arch() == BinaryImage::Arch::X86_32 || img->arch() == BinaryImage::Arch::ARM ? 4 : 8;
+  auto it = r->slotsOf.find(method);
+  if (offset < 0 || offset % pb || it == r->slotsOf.end())
+    return std::nullopt;
+  size_t slot = size_t(offset) / pb;
+  std::optional<uint64_t> target;
+  std::string label;
+  size_t labelBases = ~size_t(0); // the label names the most basic class
+  std::set<uint64_t> seen; // vtables (a class may hold the method twice)
+  for (const service::RttiInfo::Slot &sl : it->second) {
+    const service::RttiClass &c = r->classes[sl.cls];
+    const service::RttiVtable &v = c.vtables[sl.vtable];
+    if (!seen.insert(v.addr).second)
+      continue;
+    if (slot >= v.slots.size())
+      return std::nullopt;
+    if (target && *target != v.slots[slot])
+      return std::nullopt; // the classes disagree: an override
+    target = v.slots[slot];
+    if (c.bases.size() < labelBases) {
+      labelBases = c.bases.size();
+      label = c.name + "[" + std::to_string(slot) + "]";
+    }
+  }
+  if (!target)
+    return std::nullopt;
+  return std::make_pair(*target, label);
+}
+
 std::shared_ptr<const service::RttiInfo> Session::rttiFor(bool wait) const {
   auto img = image();
   std::unique_lock<std::mutex> g(rttiMu, std::defer_lock);
@@ -807,7 +882,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 21; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits; 19: calls through a choice of two code addresses split into an if, field-named variables are identifiers; 20: lane-wise selects and int/float conversions of vectors; 21: typed indirect calls, half, literal structs, reductions, wider intrinsics, lane-truncated narrow arithmetic
+  constexpr int kLiftFormat = 23; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits; 19: calls through a choice of two code addresses split into an if, field-named variables are identifiers; 20: lane-wise selects and int/float conversions of vectors; 21: typed indirect calls, half, literal structs, reductions, wider intrinsics, lane-truncated narrow arithmetic; 22: named data (RTTI vftables) stored, returned or passed as values; 23: virtual calls RTTI resolves, `this` of C++ classes with fields
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -1019,31 +1094,23 @@ void Session::buildFunctions() {
     return;
   auto img = image();
   funcs.clear();
+  // Walks in parallel waves: the known starts, then the direct call
+  // targets the previous wave found (stripped binaries know only their
+  // entry point), closed over the call graph.
   std::set<uint64_t> known;
-  std::vector<uint64_t> callWork;
-  auto addFunc = [&](uint64_t a) {
-    if (!known.insert(a).second)
-      return;
-    FunctionExtent ext = disasm.walk(*img, a, 5000, /*detectTags=*/true);
-    FunctionInfo f;
-    f.addr = a;
-    f.size = ext.end - a;
-    f.instructions = unsigned(ext.instructions.size());
-    f.name = displayName(a);
-    f.tags = std::move(ext.tags);
-    funcs.push_back(std::move(f));
-    for (uint64_t c : ext.calls)
-      if (img->isExecutable(c) && !known.count(c))
-        callWork.push_back(c);
+  std::vector<uint64_t> wave;
+  auto want = [&](uint64_t a) {
+    if (known.insert(a).second)
+      wave.push_back(a);
   };
   for (uint64_t a : img->functions())
-    addFunc(a);
+    want(a);
   // Function starts from debug info (their extents are exact).
   auto layer = debugLayer();
   if (layer)
     for (const DebugImport::Symbol &sym : layer->imp->symbols)
       if (sym.isFunction && img->isExecutable(sym.addr))
-        addFunc(sym.addr);
+        want(sym.addr);
   // User-named addresses and functions the user defined (p) that are not
   // known starts count as functions.
   std::set<uint64_t> extra;
@@ -1055,7 +1122,7 @@ void Session::buildFunctions() {
   }
   for (uint64_t a : extra)
     if (img->isExecutable(a))
-      addFunc(a);
+      want(a);
   // Function discovery's starts (exact extents set below).
   std::map<uint64_t, DiscoveredFunction> disc;
   {
@@ -1064,13 +1131,35 @@ void Session::buildFunctions() {
   }
   for (auto &[a, f] : disc)
     if (img->isExecutable(a))
-      addFunc(a);
-  // Direct call targets are functions too (stripped binaries know only
-  // their entry point): closed over the call graph from the known starts.
-  while (!callWork.empty() && funcs.size() < 500000) {
-    uint64_t c = callWork.back();
-    callWork.pop_back();
-    addFunc(c);
+      want(a);
+  unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  while (!wave.empty() && funcs.size() < 500000) {
+    std::vector<FunctionInfo> got(wave.size());
+    std::vector<std::vector<uint64_t>> calls(wave.size());
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < std::min<size_t>(nt, wave.size()); ++t)
+      ts.emplace_back([&] {
+        for (size_t i; (i = next.fetch_add(1)) < wave.size();) {
+          FunctionExtent ext = disasm.walk(*img, wave[i], 5000, /*detectTags=*/true);
+          FunctionInfo &f = got[i];
+          f.addr = wave[i];
+          f.size = ext.end - wave[i];
+          f.instructions = unsigned(ext.instructions.size());
+          f.name = displayName(wave[i]);
+          f.tags = std::move(ext.tags);
+          calls[i].assign(ext.calls.begin(), ext.calls.end());
+        }
+      });
+    for (auto &t : ts)
+      t.join();
+    wave.clear();
+    for (size_t i = 0; i < got.size(); ++i) {
+      funcs.push_back(std::move(got[i]));
+      for (uint64_t c : calls[i])
+        if (img->isExecutable(c))
+          want(c);
+    }
   }
   llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
   // Discovery's extents know noreturn calls and jump tables.

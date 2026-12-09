@@ -73,8 +73,9 @@ export function Toolbar() {
               onChange={async (e) => {
                 const p = e.target.value;
                 if (!p) return;
+                setState({ loading: `Opening ${p.split(/[\\/]/).pop()}…` });
                 try { const s = await api.open(p); clearLiftCache(); await loadSession(s); }
-                catch (err: any) { setStatus(String(err.message ?? err)); }
+                catch (err: any) { setStatus(String(err.message ?? err)); setState({ loading: null }); }
               }}>
         <option value="">Recent…</option>
         {recent.map((r) => (

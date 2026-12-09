@@ -350,6 +350,8 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
       return sp->nameAt(t);
     };
     req.registerVarsFrom = [sp](uint64_t t) { return sp->registerVarNamesAt(t); };
+    req.virtualTarget = [sp](uint64_t m, int64_t o) { return sp->virtualTarget(m, o); };
+    req.thisClass = [sp](uint64_t m, const std::vector<uint64_t> &v) { return sp->thisClass(m, v); };
   }
   std::string view = argStr(a, "view", "llvm_o2");
   req.wantLLVM = wantText && view == "llvm";

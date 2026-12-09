@@ -752,3 +752,6 @@ textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertic
 .md-row { display: grid; grid-template-columns: 150px 80px 1fr; gap: 8px; padding: 1px 4px; }
 .md-row.current { background: var(--sel, rgba(120, 160, 255, 0.18)); }
 .sugg-head { margin: 10px 0 2px; color: var(--fg-dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+/* Opening a binary: a small box until the function list is in (does not
+   block the panes). */
+.loading-box { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--bg2); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); font-size: 13px; pointer-events: none; }

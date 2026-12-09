@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/Rtti.h"
 #include "kraftwerk/Service/LoopEvaluation.h"
 #include "kraftwerk/VM/Devirtualize.h"
 #include "kraftwerk/Support/Copyright.h"
@@ -3487,6 +3488,134 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
   return named;
 }
 
+/// C view: virtual calls on `this` (`load(load(this) + N)`) in a method
+/// that RTTI vtables hold, where every one of them has the same function in
+/// slot N: marked `kraftwerk.vcall` {label, name} (still called through the
+/// pointer; the printer names the function). Returns the number marked.
+unsigned resolveVirtualCalls(
+    llvm::Function &f, uint64_t entry, const BinaryImage &image,
+    const std::function<std::optional<std::pair<uint64_t, std::string>>(uint64_t, int64_t)> &vt,
+    const std::function<std::string(uint64_t)> &nameOf) {
+  if (!vt || f.arg_empty())
+    return 0;
+  // `this`: the first register parameter (ecx on i386: thiscall).
+  llvm::Value *self = f.getArg(0);
+  if (image.arch() == BinaryImage::Arch::X86_32) {
+    self = nullptr;
+    for (llvm::Argument &a : f.args())
+      if (a.getName() == "ecx" || a.getName() == "this")
+        self = &a;
+    if (!self)
+      return 0;
+  }
+  auto peel = [](llvm::Value *v) {
+    for (;;) {
+      if (auto *c = llvm::dyn_cast<llvm::CastInst>(v);
+          c && (llvm::isa<llvm::IntToPtrInst>(c) || llvm::isa<llvm::PtrToIntInst>(c) ||
+                llvm::isa<llvm::ZExtInst>(c) || llvm::isa<llvm::BitCastInst>(c))) {
+        v = c->getOperand(0);
+        continue;
+      }
+      if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v); ce && ce->isCast()) {
+        v = ce->getOperand(0);
+        continue;
+      }
+      return v;
+    }
+  };
+  // base + constant (an add, or a byte GEP)
+  auto split = [&](llvm::Value *v, int64_t &off) {
+    v = peel(v);
+    off = 0;
+    if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(v);
+        add && add->getOpcode() == llvm::Instruction::Add)
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+        off = k->getSExtValue();
+        return peel(add->getOperand(0));
+      }
+    if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(v);
+        g && g->getNumIndices() == 1 && g->getSourceElementType()->isIntegerTy(8))
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(g->getOperand(1))) {
+        off = k->getSExtValue();
+        return peel(g->getPointerOperand());
+      }
+    return v;
+  };
+  unsigned marked = 0;
+  llvm::LLVMContext &ctx = f.getContext();
+  for (llvm::Instruction &i : llvm::instructions(f)) {
+    auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
+    if (!c || c->getCalledFunction() || c->getMetadata("kraftwerk.vcall"))
+      continue;
+    auto *slotLoad = llvm::dyn_cast<llvm::LoadInst>(peel(c->getCalledOperand()));
+    if (!slotLoad)
+      continue;
+    int64_t off = 0;
+    auto *vptr = llvm::dyn_cast<llvm::LoadInst>(split(slotLoad->getPointerOperand(), off));
+    if (!vptr)
+      continue;
+    int64_t objOff = 0;
+    if (split(vptr->getPointerOperand(), objOff) != self || objOff != 0)
+      continue;
+    auto r = vt(entry, off);
+    if (!r)
+      continue;
+    std::string n = nameOf ? nameOf(r->first) : std::string();
+    if (n.empty())
+      n = image.symbolAt(r->first).value_or("");
+    for (char &ch : n)
+      if (!(std::isalnum((unsigned char)ch) || ch == '_'))
+        ch = '_';
+    if (n.empty() || std::isdigit((unsigned char)n[0]))
+      n = "sub_" + llvm::utohexstr(r->first, true);
+    c->setMetadata("kraftwerk.vcall",
+                   llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, r->second),
+                                           llvm::MDString::get(ctx, n)}));
+    ++marked;
+  }
+  return marked;
+}
+
+/// C view of a C++ method or constructor (RTTI gives the class of `this`):
+/// the first parameter is renamed `this` and marked with its class
+/// (`kraftwerk.this_class`, `kraftwerk.this_poly`) for the printer, which
+/// shows accesses through it as fields. Returns the C type for the
+/// parameter ("struct ns_Foo *"), empty if unknown.
+std::string markThisClass(
+    llvm::Function &f, uint64_t entry, const BinaryImage &image,
+    const std::function<std::optional<std::pair<std::string, bool>>(
+        uint64_t, const std::vector<uint64_t> &)> &thisClass) {
+  if (!thisClass || f.arg_empty())
+    return "";
+  llvm::Argument *self = f.getArg(0);
+  if (image.arch() == BinaryImage::Arch::X86_32) {
+    self = nullptr;
+    for (llvm::Argument &a : f.args())
+      if (a.getName() == "ecx")
+        self = &a;
+  }
+  if (!self || !self->getType()->isIntegerTy())
+    return "";
+  // vftable addresses stored at offset 0 of the object
+  std::vector<uint64_t> stored;
+  for (llvm::User *u : self->users())
+    if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(u))
+      for (llvm::User *w : ip->users())
+        if (auto *st = llvm::dyn_cast<llvm::StoreInst>(w);
+            st && st->getPointerOperand() == ip)
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand()))
+            stored.push_back(k->getZExtValue());
+  auto c = thisClass(entry, stored);
+  if (!c)
+    return "";
+  f.addFnAttr("kraftwerk.this_class", c->first);
+  if (c->second)
+    f.addFnAttr("kraftwerk.this_poly");
+  f.addFnAttr("kraftwerk.this_arg", std::to_string(self->getArgNo()));
+  self->setName("this");
+  return "struct " + rttiIdentifier(c->first) + " *";
+}
+
 /// Constant addresses of writable data in `f` (load and store addresses,
 /// call arguments) as named external globals, so the pseudo C reads
 /// `g_tm_api = x` and `copy(&buf_6430790, ...)` instead of raw addresses:
@@ -3514,6 +3643,10 @@ unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const Prot
     std::string n = nameOf ? nameOf(a) : std::string();
     if (n.empty())
       n = image.symbolAt(a).value_or("");
+    // C++ names ("ns::Foo<int>::vftable"): one '_' per run of other
+    // characters, as the class types print (rttiIdentifier).
+    if (n.find("::") != std::string::npos)
+      n = rttiIdentifier(n);
     for (char &c : n)
       if (!(std::isalnum((unsigned char)c) || c == '_'))
         c = '_';
@@ -3529,6 +3662,19 @@ unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const Prot
                                            llvm::Type::getInt64Ty(m.getContext()), a))}));
     }
     return g;
+  };
+  // A named address in data (read-only too: RTTI vftables and type
+  // descriptors, the user's names) used as a value: stored (an object's
+  // vftable pointer), returned or passed.
+  const unsigned pbits = image.arch() == BinaryImage::Arch::X86_64 ||
+                                 image.arch() == BinaryImage::Arch::AArch64
+                             ? 64u
+                             : 32u;
+  auto namedData = [&](uint64_t a) {
+    if (a < 0x1000 || typed.count(a) || image.importAt(a) || image.isExecutable(a) ||
+        image.bytesAt(a).empty())
+      return false;
+    return nameOf && !nameOf(a).empty();
   };
   unsigned named = 0;
   for (llvm::Instruction &i : llvm::instructions(f)) {
@@ -3561,11 +3707,29 @@ unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const Prot
               continue;
             }
         auto *k = llvm::dyn_cast<llvm::ConstantInt>(u.get());
-        if (!k || k->getBitWidth() != (image.arch() == BinaryImage::Arch::X86_64 || image.arch() == BinaryImage::Arch::AArch64 ? 64u : 32u) || !isData(k->getZExtValue()))
+        if (!k || k->getBitWidth() != pbits ||
+            !(isData(k->getZExtValue()) || namedData(k->getZExtValue())))
           continue;
         u.set(llvm::ConstantExpr::getPtrToInt(globalFor(k->getZExtValue(), i8), k->getType()));
         ++named;
       }
+  // (after the loads and stores: a global gets its type from its first
+  // access)
+  for (llvm::Instruction &i : llvm::instructions(f)) {
+    llvm::Use *val = nullptr;
+    if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+      val = &st->getOperandUse(0);
+    else if (auto *r = llvm::dyn_cast<llvm::ReturnInst>(&i); r && r->getNumOperands())
+      val = &r->getOperandUse(0);
+    if (!val)
+      continue;
+    auto *k = llvm::dyn_cast<llvm::ConstantInt>(val->get());
+    if (!k || k->getBitWidth() != pbits || !namedData(k->getZExtValue()))
+      continue;
+    val->set(llvm::ConstantExpr::getPtrToInt(
+        globalFor(k->getZExtValue(), llvm::Type::getInt8Ty(m.getContext())), k->getType()));
+    ++named;
+  }
   return named;
 }
 
@@ -5728,6 +5892,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   }
 
   std::unique_ptr<llvm::Module> optMod;
+  std::string thisType; // C view: the class `this` points to (RTTI)
   if (req.wantLLVMOpt || req.wantAsm) {
     optMod = llvm::CloneModule(*llmod);
     optimizeModule(*optMod, *tm, req.llvmOptLevel);
@@ -5864,6 +6029,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
           cf->addFnAttr("kraftwerk.variadic");
       }
       if (llvm::Function *cf = optMod->getFunction(name)) {
+        resolveVirtualCalls(*cf, req.addr, image, req.virtualTarget, req.nameOf);
+        thisType = markThisClass(*cf, req.addr, image, req.thisClass);
         nameDataGlobals(*cf, image, PrototypeDB::forImage(image), req.nameOf);
         nameCodeTargets(*cf, image, req.nameOf);
       }
@@ -5886,6 +6053,16 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                       PrototypeDB::forImage(image).recordForType(pt.spelling, true))
                 first = r->fieldAt(0);
             firsts.push_back(first);
+          }
+        // `this` of a C++ class (RTTI), unless a prototype typed it.
+        if (!thisType.empty())
+          if (auto a = cf->getFnAttribute("kraftwerk.this_arg"); a.isValid()) {
+            unsigned k = 0;
+            llvm::StringRef(a.getValueAsString()).getAsInteger(10, k);
+            ptypes.resize(std::max<size_t>(ptypes.size(), cf->arg_size()));
+            firsts.resize(ptypes.size());
+            if (k < ptypes.size() && ptypes[k].empty())
+              ptypes[k] = thisType;
           }
         auto printC = [&] {
           return printPseudoC(*cf, base, ptypes,
