@@ -17,6 +17,8 @@
 
 #include "kraftwerk/Service/LiftPipeline.h"
 
+#include "llvm/ADT/APInt.h"
+
 #include <atomic>
 #include <set>
 #include <cstdint>
@@ -54,6 +56,36 @@ struct HandlerExit {
   std::set<unsigned> targetInputs; ///< read by the dispatch target
 };
 
+/// One concrete run of a handler (see HandlerSummary::behaviour).
+struct HandlerRun {
+  bool returned = false;
+  uint64_t target = 0;
+  struct Store {
+    uint64_t addr;
+    llvm::APInt value;
+  };
+  std::vector<Store> stores;        ///< outside the machine stack, in order
+  std::vector<uint64_t> state;      ///< exit state (low 64 bits)
+};
+
+/// What all summarized handlers share: the VM's state registers, its key
+/// slot, and the operations (behaviour without the key schedule).
+struct VMOperation {
+  uint64_t hash = 0;
+  std::vector<size_t> members;      ///< indexes into the summaries
+  unsigned keySchedules = 0;        ///< distinct key updates among them
+  std::string name;                 ///< a representative, named
+};
+
+struct VMShape {
+  std::vector<std::string> stateRegs;
+  std::string vip, ctx;             ///< register names, empty if unknown
+  bool hasKey = false;
+  int64_t keyOffset = 0;            ///< ctx + keyOffset holds the key
+  unsigned keyStoredBy = 0;         ///< handlers that update it
+  std::vector<VMOperation> operations; ///< largest first
+};
+
 struct HandlerSummary {
   uint64_t addr = 0;
   std::string error;              ///< non-empty: lift or summary failed
@@ -68,6 +100,9 @@ struct HandlerSummary {
   uint64_t effectHash = 0;              ///< stores, exit, target per trial
   std::vector<uint64_t> regHash;        ///< per state value, over trials
   std::string behaviourNote;            ///< why there is no behaviour
+  std::vector<HandlerRun> runs;         ///< the runs behind `behaviour`
+  uint64_t operation = 0;               ///< behaviour without the key update
+  uint64_t keyUpdate = 0;               ///< the key update alone
   /// Registers outside the VM's state that its stores or target read
   /// (a handler bridging host and VM: entry, exit, native calls).
   std::vector<std::string> hostReads;
@@ -85,6 +120,13 @@ struct HandlerSummaryOptions {
   /// Random entry states for the behaviour hash; every other one over
   /// memory where about half the qwords are zero.
   unsigned trials = 8;
+  /// Name the operations: summarize one handler of each with MBA and the
+  /// VM's names (vip, ctx[K], key, ins[c], op(c)).
+  bool nameOperations = true;
+  /// Set by summarizeHandlers for its naming pass.
+  int vipIdx = -1, ctxIdx = -1;
+  bool namingKey = false;
+  int64_t namingKeyOffset = 0;
   unsigned threads = 0;    ///< 0: hardware concurrency
   /// The VM's handlers: a handler's lift ends where it jumps to one (its
   /// dispatch). Empty: the summarized handlers themselves.
@@ -98,7 +140,8 @@ struct HandlerSummaryOptions {
 std::vector<HandlerSummary>
 summarizeHandlers(const BinaryImage &image, const std::vector<uint64_t> &addrs,
                   const HandlerSummaryOptions &opts,
-                  std::vector<std::string> *live = nullptr);
+                  std::vector<std::string> *live = nullptr,
+                  VMShape *shape = nullptr);
 
 } // namespace service
 } // namespace kraftwerk

@@ -178,6 +178,8 @@ export interface NamingOptions {
   variables?: boolean;
   /** DEX and JavaScript: only names that look obfuscated; DEX: which kinds to name. */
   onlyObfuscated?: boolean; classes?: boolean; methods?: boolean;
+  /** Native: name only these functions (the current one). */
+  functions?: Hex[];
 }
 export interface PatchFunction { addr: Hex; name: string; status: string; patched: boolean; wiped: boolean; trampoline: string; verification: string; verified: boolean }
 export interface PatchResult { ok: boolean; error: string; output: string; section: string; sectionSize: number; functions: PatchFunction[]; notes: string[]; seconds: number }

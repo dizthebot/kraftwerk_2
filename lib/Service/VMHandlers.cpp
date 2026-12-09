@@ -29,6 +29,7 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/xxhash.h"
 
+#include <optional>
 #include <regex>
 #include <thread>
 
@@ -63,10 +64,75 @@ namespace {
 /// Prints IR values as expressions over the entry registers.
 class Printer {
 public:
-  Printer(const common::ArchInfo &arch, llvm::Function &f) : arch(arch) {
+  Printer(const common::ArchInfo &arch, llvm::Function &f,
+          const HandlerSummaryOptions *naming = nullptr)
+      : arch(arch) {
     unsigned i = 0;
-    for (llvm::Argument &a : f.args())
-      names[&a] = i < arch.numValues ? arch.valueName(i++) : a.getName().str();
+    for (llvm::Argument &a : f.args()) {
+      names[&a] = i < arch.numValues ? arch.valueName(i) : a.getName().str();
+      if (naming && int(i) == naming->vipIdx)
+        names[&a] = "vip";
+      if (naming && int(i) == naming->ctxIdx)
+        names[&a] = "ctx";
+      ++i;
+    }
+    if (naming && (naming->vipIdx >= 0 || naming->ctxIdx >= 0)) {
+      vip = naming->vipIdx;
+      ctxReg = naming->ctxIdx;
+      hasKey = naming->namingKey;
+      keyOff = naming->namingKeyOffset;
+    }
+  }
+
+  /// ptr = argument + constant.
+  static std::optional<std::pair<unsigned, int64_t>> argPlus(llvm::Value *v, unsigned depth = 0) {
+    if (depth > 6)
+      return std::nullopt;
+    if (auto *a = llvm::dyn_cast<llvm::Argument>(v))
+      return std::make_pair(a->getArgNo(), int64_t(0));
+    if (auto *c = llvm::dyn_cast<llvm::CastInst>(v))
+      return argPlus(c->getOperand(0), depth + 1);
+    if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(v))
+      if (g->getNumIndices() == 1 && g->getSourceElementType()->isIntegerTy(8))
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(g->getOperand(1)))
+          if (auto b = argPlus(g->getPointerOperand(), depth + 1))
+            return std::make_pair(b->first, b->second + k->getSExtValue());
+    if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(v))
+      if (b->getOpcode() == llvm::Instruction::Add || b->getOpcode() == llvm::Instruction::Sub)
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(b->getOperand(1)))
+          if (auto x = argPlus(b->getOperand(0), depth + 1))
+            return std::make_pair(x->first, b->getOpcode() == llvm::Instruction::Add
+                                                ? x->second + k->getSExtValue()
+                                                : x->second - k->getSExtValue());
+    return std::nullopt;
+  }
+
+  /// A memory place in the VM's names, or empty.
+  std::string place(llvm::Value *ptr, unsigned bits) {
+    auto ap = argPlus(ptr);
+    if (!ap)
+      return "";
+    std::string w = bits == 64 ? "" : ":" + std::to_string(bits);
+    auto hex = [](int64_t o) {
+      return o < 0 ? "-0x" + llvm::utohexstr(uint64_t(-o), true) : "0x" + llvm::utohexstr(uint64_t(o), true);
+    };
+    if (int(ap->first) == ctxReg) {
+      if (hasKey && ap->second == keyOff)
+        return "key" + w;
+      return "ctx[" + hex(ap->second) + "]" + w;
+    }
+    if (int(ap->first) == vip)
+      return "ins[" + hex(ap->second) + "]" + w;
+    return "";
+  }
+
+  /// The memory place a store writes, printed.
+  std::string storePlace(llvm::Value *ptr, unsigned bits) {
+    std::string n = place(ptr, bits);
+    if (!n.empty())
+      return n;
+    budget = 600;
+    return "[" + print(ptr, 0) + "]:" + std::to_string(bits);
   }
 
   std::string expr(llvm::Value *v) {
@@ -163,8 +229,12 @@ private:
       return "sx" + std::to_string(bits) + "(" + op(0) + ")";
     case llvm::Instruction::Trunc:
       return "(u" + std::to_string(bits) + ")" + op(0);
-    case llvm::Instruction::Load:
+    case llvm::Instruction::Load: {
+      std::string n = place(inst->getOperand(0), bits);
+      if (!n.empty())
+        return n;
       return "[" + op(0) + "]:" + std::to_string(bits);
+    }
     case llvm::Instruction::GetElementPtr: {
       auto *g = llvm::cast<llvm::GetElementPtrInst>(inst);
       if (g->getNumIndices() == 1 && g->getSourceElementType()->isIntegerTy(8))
@@ -202,6 +272,14 @@ private:
     default:
       break;
     }
+    // A decoded operand: an instruction field minus the key.
+    if (hasKey && inst->getOpcode() == llvm::Instruction::Sub)
+      if (auto *l = llvm::dyn_cast<llvm::LoadInst>(inst->getOperand(0)))
+        if (auto *r = llvm::dyn_cast<llvm::LoadInst>(inst->getOperand(1))) {
+          auto a = argPlus(l->getPointerOperand()), k = argPlus(r->getPointerOperand());
+          if (a && k && int(a->first) == vip && int(k->first) == ctxReg && k->second == keyOff)
+            return "op(0x" + llvm::utohexstr(uint64_t(a->second), true) + ")";
+        }
     if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
       static const std::map<unsigned, const char *> ops = {
           {llvm::Instruction::Add, "+"},   {llvm::Instruction::Sub, "-"},
@@ -246,6 +324,9 @@ private:
   }
 
   const common::ArchInfo &arch;
+  int vip = -1, ctxReg = -1;
+  bool hasKey = false;
+  int64_t keyOff = 0;
   std::map<llvm::Value *, std::string> names;
   std::map<llvm::Instruction *, unsigned> phis;
   int budget = 0;
@@ -284,6 +365,17 @@ std::string pathCondition(llvm::BasicBlock *bb, Printer &p) {
   for (auto it = parts.rbegin(); it != parts.rend(); ++it)
     s += (s.empty() ? "" : " && ") + *it;
   return s;
+}
+
+/// The value of argument (state value) k in run t: the same for every
+/// handler.
+llvm::APInt entryValue(unsigned t, unsigned k, unsigned w) {
+  llvm::APInt v(w, 0);
+  for (unsigned b = 0; b < w; b += 64) {
+    uint64_t r = mix64(mix64(t + 1) ^ (uint64_t(k) << 8 | b));
+    v.insertBits(llvm::APInt(64, r).trunc(std::min(64u, w - b)), b);
+  }
+  return v;
 }
 
 void rehash(HandlerSummary &s) {
@@ -341,7 +433,7 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
     s.error = "no function in the optimized IR";
     return s;
   }
-  Printer p(arch, *f);
+  Printer p(arch, *f, &opts);
   // Blocks that can reach each exit, for its stores.
   auto ancestors = [&](llvm::BasicBlock *exit) {
     llvm::SmallPtrSet<llvm::BasicBlock *, 32> seen{exit};
@@ -361,7 +453,10 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
     common::StateRole role = arch.role(idx);
     if (role == common::StateRole::Flag || role == common::StateRole::Vector)
       return;
-    e.regs.push_back(arch.valueName(idx) + " = " + p.expr(v));
+    std::string lhs = int(idx) == opts.vipIdx   ? "vip"
+                      : int(idx) == opts.ctxIdx ? "ctx"
+                                                : arch.valueName(idx);
+    e.regs.push_back(lhs + " = " + p.expr(v));
     e.regIndex.push_back(idx);
     p.inputs(v, e.regInputs.emplace_back());
   };
@@ -414,8 +509,7 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
           unsigned bits = t->isIntegerTy() ? t->getIntegerBitWidth() : 64;
           p.inputs(st->getPointerOperand(), e.baseInputs);
           p.inputs(st->getValueOperand(), e.baseInputs);
-          e.stores.push_back("[" + p.expr(st->getPointerOperand()) + "]:" +
-                             std::to_string(bits) + " = " +
+          e.stores.push_back(p.storePlace(st->getPointerOperand(), bits) + " = " +
                              p.expr(st->getValueOperand()));
         }
     }
@@ -433,13 +527,7 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
       unsigned k = 0;
       for (llvm::Argument &a : f->args()) {
         unsigned w = a.getType()->isIntegerTy() ? a.getType()->getIntegerBitWidth() : 64;
-        llvm::APInt v(w, 0);
-        for (unsigned b = 0; b < w; b += 64) {
-          uint64_t r = mix64(mix64(t + 1) ^ (uint64_t(k) << 8 | b));
-          v.insertBits(llvm::APInt(64, r).trunc(std::min(64u, w - b)), b);
-        }
-        args.push_back(v);
-        ++k;
+        args.push_back(entryValue(t, k++, w));
       }
       // Every other run over sparse memory: zero tests go both ways.
       IRRun run = runIR(*f, args, mix64(t + 1001), t % 2 == 1, [&](llvm::Value *ptr) {
@@ -449,6 +537,14 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
         s.behaviourNote = run.error;
         break;
       }
+      HandlerRun hr;
+      hr.returned = run.returned;
+      hr.target = run.target;
+      for (auto &st : run.stores)
+        hr.stores.push_back({st.addr, st.value});
+      for (auto &v : run.state)
+        hr.state.push_back(v.getBitWidth() <= 64 ? v.getZExtValue() : v.trunc(64).getZExtValue());
+      s.runs.push_back(std::move(hr));
       effects += run.returned ? "R" : "J" + llvm::utohexstr(run.target);
       for (auto &st : run.stores)
         effects += "|" + llvm::utohexstr(st.addr) + ":" + std::to_string(st.bits) + "=" +
@@ -457,6 +553,8 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
       for (unsigned i = 0; i < arch.memIdx && i < run.state.size(); ++i)
         regs[i] += llvm::toString(run.state[i], 16, false) + ",";
     }
+    if (!s.behaviourNote.empty())
+      s.runs.clear();
     if (s.behaviourNote.empty()) {
       s.effectHash = llvm::xxh3_64bits(effects) | 1;
       for (auto &x : regs)
@@ -503,7 +601,8 @@ std::vector<HandlerSummary>
 service::summarizeHandlers(const BinaryImage &image,
                            const std::vector<uint64_t> &addrs,
                            const HandlerSummaryOptions &opts,
-                           std::vector<std::string> *liveNames) {
+                           std::vector<std::string> *liveNames,
+                           VMShape *shape) {
   std::vector<HandlerSummary> out(addrs.size());
   common::Arch a;
   std::string abi;
@@ -590,5 +689,175 @@ service::summarizeHandlers(const BinaryImage &image,
   if (liveNames)
     for (unsigned i : live)
       liveNames->push_back(arch.valueName(i));
+  if (!shape)
+    return out;
+  for (unsigned i : live)
+    shape->stateRegs.push_back(arch.valueName(i));
+  // The instruction pointer: the state register most handlers change.
+  std::map<unsigned, unsigned> changedBy;
+  for (const HandlerSummary &s : out) {
+    std::set<unsigned> ch;
+    for (const HandlerExit &e : s.exits)
+      ch.insert(e.regIndex.begin(), e.regIndex.end());
+    for (unsigned i : ch)
+      if (live.count(i))
+        ++changedBy[i];
+  }
+  int vip = -1;
+  for (auto &[i, n] : changedBy)
+    if (vip < 0 || n > changedBy[unsigned(vip)])
+      vip = int(i);
+  // The key slot: a place at state register + offset that most handlers
+  // store to and read in their dispatch target.
+  std::map<std::pair<unsigned, int64_t>, unsigned> storedBy;
+  unsigned withRuns = 0;
+  for (const HandlerSummary &s : out) {
+    if (s.runs.empty())
+      continue;
+    ++withRuns;
+    std::set<std::pair<unsigned, int64_t>> here;
+    for (size_t t = 0; t < s.runs.size(); ++t)
+      for (const auto &st : s.runs[t].stores)
+        for (unsigned r : live) {
+          int64_t d = int64_t(st.addr - entryValue(unsigned(t), r, 64).getZExtValue());
+          if (d > -0x10000 && d < 0x10000)
+            here.insert({r, d});
+        }
+    for (auto &x : here)
+      ++storedBy[x];
+  }
+  std::vector<std::pair<unsigned, std::pair<unsigned, int64_t>>> cand;
+  for (auto &[k, n] : storedBy)
+    if (2 * n > withRuns && int(k.first) != vip)
+      cand.push_back({n, k});
+  std::sort(cand.rbegin(), cand.rend());
+  int ctx = -1;
+  bool hasKey = false;
+  int64_t keyOff = 0;
+  for (auto &[n, k] : cand) {
+    // Read by the dispatch target: printed as [(reg + 0xK)] there.
+    std::string pat = "[(" + arch.valueName(k.first) + " + 0x" + llvm::utohexstr(uint64_t(k.second), true) + ")]";
+    unsigned inTarget = 0, dispatching = 0;
+    for (const HandlerSummary &s : out)
+      for (const HandlerExit &e : s.exits)
+        if (e.kind == "dispatch") {
+          ++dispatching;
+          if (e.next.find(pat) != std::string::npos)
+            ++inTarget;
+          break;
+        }
+    if (2 * inTarget > dispatching) {
+      ctx = int(k.first);
+      hasKey = true;
+      keyOff = k.second;
+      shape->keyStoredBy = n;
+      break;
+    }
+  }
+  if (ctx < 0)
+    for (unsigned i : live)
+      if (int(i) != vip) {
+        ctx = int(i);
+        break;
+      }
+  shape->vip = vip >= 0 ? arch.valueName(unsigned(vip)) : "";
+  shape->ctx = ctx >= 0 ? arch.valueName(unsigned(ctx)) : "";
+  shape->hasKey = hasKey;
+  shape->keyOffset = keyOff;
+  // Operation: the runs without the key update and the target it decodes;
+  // key update: what the key slot holds after the run.
+  std::map<uint64_t, std::vector<size_t>> byOp;
+  for (size_t h = 0; h < out.size(); ++h) {
+    HandlerSummary &s = out[h];
+    if (s.runs.empty())
+      continue;
+    std::string op, key;
+    for (size_t t = 0; t < s.runs.size(); ++t) {
+      const HandlerRun &r = s.runs[t];
+      uint64_t keyAddr = hasKey ? entryValue(unsigned(t), unsigned(ctx), 64).getZExtValue() + uint64_t(keyOff) : 0;
+      op += r.returned ? "R" : "J";
+      std::string k = "-";
+      for (const auto &st : r.stores) {
+        if (hasKey && st.addr == keyAddr) {
+          k = llvm::toString(st.value, 16, false);
+          continue;
+        }
+        op += "|" + llvm::utohexstr(st.addr) + "=" + llvm::toString(st.value, 16, false);
+      }
+      for (unsigned i : live)
+        if (i < r.state.size())
+          op += "," + llvm::utohexstr(r.state[i]);
+      op += "\n";
+      key += k + ",";
+    }
+    s.operation = llvm::xxh3_64bits(op) | 1;
+    s.keyUpdate = llvm::xxh3_64bits(key) | 1;
+    byOp[s.operation].push_back(h);
+  }
+  for (auto &[hsh, idx] : byOp) {
+    VMOperation o;
+    o.hash = hsh;
+    o.members = idx;
+    std::set<uint64_t> keys;
+    for (size_t i : idx)
+      keys.insert(out[i].keyUpdate);
+    o.keySchedules = unsigned(keys.size());
+    shape->operations.push_back(std::move(o));
+  }
+  std::stable_sort(shape->operations.begin(), shape->operations.end(),
+                   [](const VMOperation &x, const VMOperation &y) { return x.members.size() > y.members.size(); });
+  if (!opts.nameOperations)
+    return out;
+  // Names: the smallest handler of each operation, with MBA and the VM's
+  // names, its exits in one line (key update and decoded target left out).
+  HandlerSummaryOptions no = opts;
+  no.mba = true;
+  no.vipIdx = vip;
+  no.ctxIdx = ctx;
+  no.namingKey = hasKey;
+  no.namingKeyOffset = keyOff;
+  no.trials = 0;
+  std::vector<size_t> reps;
+  for (VMOperation &o : shape->operations) {
+    size_t best = o.members[0];
+    for (size_t i : o.members)
+      if (out[i].instructions < out[best].instructions)
+        best = i;
+    reps.push_back(best);
+  }
+  std::atomic<size_t> nextRep{0};
+  auto nameWork = [&] {
+    for (size_t k; (k = nextRep++) < reps.size();) {
+      if (opts.cancel && opts.cancel->load())
+        return;
+      HandlerSummary r = summarizeOne(image, addrs[reps[k]], arch, no, abi, stops);
+      std::string name;
+      for (const HandlerExit &e : r.exits) {
+        std::string part;
+        if (!e.cond.empty() && r.exits.size() > 1)
+          part += "if " + e.cond + ": ";
+        if (e.kind == "return")
+          part += "exit the VM; ";
+        for (size_t i = 0; i < e.regs.size(); ++i)
+          if (live.count(e.regIndex[i]))
+            part += e.regs[i] + "; ";
+        for (auto &st : e.stores)
+          if (!llvm::StringRef(st).starts_with("key"))
+            part += st + "; ";
+        if (!name.empty())
+          name += " | ";
+        name += part.empty() ? "(nothing)" : part.substr(0, part.size() - 2);
+      }
+      shape->operations[k].name = r.error.empty() ? name : "(" + r.error + ")";
+    }
+  };
+  {
+    std::vector<std::thread> pool2;
+    for (unsigned t = 1; t < n; ++t)
+      pool2.emplace_back(nameWork);
+    nameWork();
+    for (auto &t : pool2)
+      t.join();
+  }
   return out;
 }

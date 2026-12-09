@@ -1247,6 +1247,8 @@ std::vector<Tool> makeTools() {
                        {"snapshot", prop("boolean", "treat the binary as a memory snapshot (minidumps)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions (slower)")},
                        {"keep_stack", prop("boolean", "also list stores to the machine stack")},
+                       {"name_operations", prop("boolean", "group handlers into operations (behaviour without the key update) and name each after one handler lifted with MBA (default true)")},
+                       {"operations", prop("integer", "operations to list (default 60)")},
                        {"live_only", prop("boolean", "only registers carried between handlers (read by stores, dispatch targets, conditions, or by such registers in a handler); default true")},
                        {"summaries", prop("boolean", "print each handler's summary (default true; false: only the table and the groups)")}},
                       {"table"}),
@@ -1277,7 +1279,9 @@ std::vector<Tool> makeTools() {
                  o.cancel = ctx.cancel;
                  auto t0 = std::chrono::steady_clock::now();
                  std::vector<std::string> live;
-                 std::vector<HandlerSummary> sums = summarizeHandlers(*img, pick, o, &live);
+                 o.nameOperations = argBool(a, "name_operations", true);
+                 VMShape shape;
+                 std::vector<HandlerSummary> sums = summarizeHandlers(*img, pick, o, &live, &shape);
                  if (o.liveOnly) {
                    out += "registers carried between handlers:";
                    for (auto &r : live)
@@ -1344,6 +1348,32 @@ std::vector<Tool> makeTools() {
                      out += idx.size() > 12 ? " ...)\n" : ")\n";
                    }
                  }
+                 // The VM's layout and its operations (behaviour without the key
+                 // schedule), each named after one of its handlers.
+                 out += "VM: instruction pointer " + (shape.vip.empty() ? std::string("?") : shape.vip) +
+                        ", context " + (shape.ctx.empty() ? std::string("?") : shape.ctx);
+                 if (shape.hasKey)
+                   out += ", key at ctx[0x" + llvm::utohexstr(uint64_t(shape.keyOffset), true) + "] (updated by " +
+                          std::to_string(shape.keyStoredBy) + " handlers)";
+                 out += "\n" + std::to_string(shape.operations.size()) + " operations";
+                 if (shape.hasKey)
+                   out += " (behaviour without the key update)";
+                 out += "\n";
+                 size_t maxOps = size_t(std::max<int64_t>(0, argInt(a, "operations", 60)));
+                 for (size_t k = 0; k < shape.operations.size() && k < maxOps; ++k) {
+                   const VMOperation &op = shape.operations[k];
+                   out += "op " + std::to_string(k) + ": " + std::to_string(op.members.size()) + " handler" +
+                          (op.members.size() == 1 ? "" : "s");
+                   if (shape.hasKey)
+                     out += ", " + std::to_string(op.keySchedules) + " key update" + (op.keySchedules == 1 ? "" : "s");
+                   out += " (entries";
+                   for (size_t m = 0; m < op.members.size() && m < 8; ++m)
+                     out += " " + std::to_string(off + op.members[m]);
+                   out += op.members.size() > 8 ? " ...)" : ")";
+                   if (!op.name.empty())
+                     out += ": " + op.name;
+                   out += "\n";
+                 }
                  std::vector<std::pair<uint64_t, std::vector<size_t>>> groups(byShape.begin(), byShape.end());
                  std::stable_sort(groups.begin(), groups.end(),
                                   [](auto &x, auto &y) { return x.second.size() > y.second.size(); });
@@ -1359,15 +1389,17 @@ std::vector<Tool> makeTools() {
                }});
   t.push_back({"lift",
                "Lift a function with Kraftwerk and return it in one view: "
-               "llvm_o2 (LLVM IR after -O2, default and usually the most "
-               "readable), llvm (unoptimized LLVM IR), mach (Kraftwerk's MLIR "
-               "dialect), asm (the lifted code recompiled to x86-64). "
+               "c (pseudo C, what the user's Pseudo C window shows: the "
+               "most readable, use it to understand a function), llvm_o2 "
+               "(LLVM IR after -O2, the default), llvm (unoptimized LLVM "
+               "IR), mach (Kraftwerk's MLIR dialect), asm (the lifted code "
+               "recompiled to x86-64). "
                "Resolution of indirect jumps is on by default; abi defaults "
                "to the binary's convention (\"none\" disables it; aapcs64 for AArch64).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"view", json::Object{{"type", "string"},
                                              {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm", "c"}},
-                                             {"description", "c: pseudo C of the C view (needs an abi)"}}},
+                                             {"description", "c: pseudo C, as in the user's Pseudo C window (needs an abi; the binary's convention by default)"}}},
                        {"abi", json::Object{{"type", "string"},
                                             {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
@@ -1913,7 +1945,8 @@ You work on one loaded binary through tools. Prefer facts from tools over guesse
 
 How to work:
 - Start from the user's current function (given in the context) unless asked otherwise.
-- `disassemble` for a quick look, `lift` (view llvm_o2) to understand what code computes: the lifter turns obfuscated instruction sequences into simplified IR. Use `mba: true` when the IR shows long chains mixing arithmetic and bitwise operations.
+- To understand a function, read its pseudo C: `lift` with view "c" (the same text as the user's Pseudo C window; the context says which view the user has open and with which lift options: pass the same options, e.g. mba and snapshot, so you see what they see). The lifter turns obfuscated instruction sequences into simplified code; `mba: true` simplifies long chains mixing arithmetic and bitwise operations. Use view llvm_o2 when you need exact types or the C view is unclear.
+- `disassemble` only for what lifted code does not show: exact instructions and bytes, data, or code that does not lift.
 - `lift_diagnostics` shows where lifting is incomplete (unresolved indirect jumps, stubs).
 - `emulate` runs a function on concrete inputs; use it to confirm what a function returns or which path it takes (trace).
 - `rename` and `comment` record what you found; do it for functions you have understood. `rename_variables` names a function's parameters and locals in its pseudo C (lift view c): once you know what a parameter or variable holds, give it a meaningful name (buf, len, key, count), several at once.

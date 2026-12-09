@@ -1759,6 +1759,23 @@ void runAgent(json::Object body, httplib::DataSink &sink) {
       c += ", cursor at " + a->str();
     if (auto abi = ctx->getString("abi"))
       c += ", lift ABI " + (abi->empty() ? std::string("none") : abi->str());
+    if (auto v = ctx->getString("view")) {
+      static const std::map<std::string, std::string> views = {
+          {"c", "Pseudo C (lift view c)"}, {"llvmOpt", "LLVM IR -O2 (lift view llvm_o2)"},
+          {"llvm", "LLVM IR (lift view llvm)"}, {"mach", "mach (lift view mach)"},
+          {"asm", "recompiled assembly (lift view asm)"}, {"diag", "lift diagnostics"},
+          {"lean", "Lean proofs"}};
+      auto it = views.find(v->str());
+      c += ", the user's output window shows " + (it != views.end() ? it->second : v->str());
+    }
+    if (const json::Object *lo = ctx->getObject("lift")) {
+      std::string opts;
+      for (const char *k : {"resolve", "mba", "snapshot", "devirtualize", "eval_loops"})
+        if (auto b = lo->getBoolean(k))
+          opts += std::string(opts.empty() ? "" : ", ") + k + ": " + (*b ? "true" : "false");
+      if (!opts.empty())
+        c += "\nThe user's lift options (pass the same to `lift` to see the same code): " + opts;
+    }
     if (auto sel = ctx->getString("selection"); sel && !sel->empty())
       c += "\nSelected text:\n" + sel->substr(0, 4000).str();
     messages.push_back(json::Object{{"role", "system"}, {"content", c}});
@@ -1867,6 +1884,9 @@ struct NamingOptions {
   unsigned maxCodeChars = 7000;
   double minConfidence = 0.0;
   bool onlyObfuscated = true; // DEX: only names that look obfuscated
+  /// Native: name only these functions (Studio: the one in the pseudo C
+  /// view); no whole-binary signature analysis first.
+  std::vector<uint64_t> only;
 };
 
 std::string sanitizeName(llvm::StringRef in) {
@@ -2009,7 +2029,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
   // Functions that keep their name (a symbol or a user name) are still
   // visited when variables are named: they get variable names only.
   auto keepsName = [&](uint64_t a) { return no.onlyUnnamed && !s->nameAt(a).empty(); };
-  if (!no.variables) {
+  if (!no.variables && no.only.empty()) {
     bool any = false;
     for (const FunctionInfo &f : s->functions())
       any |= !keepsName(f.addr);
@@ -2022,8 +2042,9 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       return;
     }
   }
-  // Signatures first: they make the code the model sees much clearer.
-  if (s->summaries(conv).empty()) {
+  // Signatures first: they make the code the model sees much clearer
+  // (not for a single function: that would analyze the whole binary).
+  if (no.only.empty() && s->summaries(conv).empty()) {
     setPhase("analyzing signatures");
     AnalysisOptions ao;
     ao.convention = conv;
@@ -2041,7 +2062,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     watch.join();
   }
   setPhase("ordering");
-  std::vector<uint64_t> order = bottomUpOrder(*s);
+  std::vector<uint64_t> order = no.only.empty() ? bottomUpOrder(*s) : no.only;
   auto img = s->image();
   std::vector<uint64_t> todo;
   for (uint64_t a : order) {
@@ -4993,6 +5014,11 @@ void addRoutes(httplib::Server &svr) {
     no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
     no.parallel = unsigned(std::clamp<int64_t>(body->getInteger("parallel").value_or(1), 1, 16));
     no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
+    if (const json::Array *fs = body->getArray("functions"))
+      for (const json::Value &v : *fs)
+        if (auto str = v.getAsString())
+          if (auto fa = parseAddr(*str))
+            no.only.push_back(*fa);
     auto job = std::make_shared<NamingJob>();
     state.naming = job;
     std::thread([s, job, no] { runNaming(s, job, no); }).detach();

@@ -116,6 +116,13 @@ export async function askAgent(question: string, selection = '') {
     function: s.func?.addr,
     cursor: s.cursor !== null ? hex(s.cursor) : undefined,
     abi: s.liftOptions.abi,
+    // Which output view is open and with which options, so the agent reads
+    // the same code (usually the pseudo C).
+    view: s.outputTab,
+    lift: {
+      resolve: s.liftOptions.resolve, mba: s.liftOptions.mba, snapshot: !!s.liftOptions.snapshot,
+      devirtualize: !!s.liftOptions.devirtualize, eval_loops: s.liftOptions.evalLoops !== false,
+    },
     selection,
   };
   abort = new AbortController();

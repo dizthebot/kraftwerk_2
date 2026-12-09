@@ -23,4 +23,23 @@
 # CHECK: 4 summarized (0 failed) {{.*}}: 3 distinct summaries, 3 shapes
 # CHECK-NEXT: 2 distinct behaviours
 # CHECK-NEXT: behaviour [[B]]: 3 handlers (entries 0 2 3)
+# Operations, named after one handler each in the VM's terms.
+# CHECK-NEXT: VM: instruction pointer r10, context rsi
+# CHECK-NEXT: 2 operations
+# CHECK-NEXT: op 0: 3 handlers (entries 0 2 3): vip = (vip + 0x9); ctx[0x8] = (ctx[0x8] + ins[0x1])
+# CHECK-NEXT: op 1: 1 handler (entries 1): vip = (vip + 0x9); ctx[0x10] = (ctx[0x10] ^ ins[0x1])
 # CHECK-NEXT: shape {{[0-9a-f]+}}: 2 handlers (entries 0 2)
+
+# A VM with a rolling key (Inputs/keyed-vm.s): the key slot is found (stored
+# by most handlers, read by their dispatch), two adds that differ only in
+# their key update are one operation, and operands decoded with the key
+# print as op(offset).
+# RUN: clang -c %S/../Inputs/keyed-vm.s -o %t.k.o
+# RUN: ld.lld -static -e 0 %t.k.o -o %t.k
+# RUN: rm -f %t.k.kraftwerk.db
+# RUN: kraftwerk-server %t.k --tool=vm_handlers --tool-args='{"table":"kvm_table","count":8,"summaries":false}' | FileCheck %s --check-prefix=KEY
+# KEY: 3 distinct behaviours
+# KEY: VM: instruction pointer r10, context rsi, key at ctx[0x40] (updated by 3 handlers)
+# KEY-NEXT: 2 operations (behaviour without the key update)
+# KEY-NEXT: op 0: 2 handlers, 2 key updates (entries 0 1): vip = (vip + 0x10); ctx[0x8] = (op(0x0) + ctx[0x8])
+# KEY-NEXT: op 1: 1 handler, 1 key update (entries 2): vip = (vip + 0x10); ctx[0x10] = (ctx[0x10] ^ op(0x0))
