@@ -188,25 +188,29 @@ function nameDecorations(
         while (i < n && isIdChar(t[i])) ++i;
         const id = t.slice(start, i);
         const dem = demangled?.get(id);
-        // Data (C++ RTTI): this->vftable[i] -> slot i of the class's
-        // vtable, named vftables and type descriptors.
-        if (dataLinks && !comment) {
+        // Data: this->vftable[i] -> slot i of the class's vtable (C++
+        // RTTI), named data (vftables, type descriptors, renamed globals),
+        // g_<address>.
+        if (!comment && !localVars?.has(id) && (dataLinks || funcLinks)) {
           let data: bigint | undefined;
           let end = i;
-          if (id === 'vftable' && dataLinks.vftable && t.slice(Math.max(0, start - 6), start) === 'this->') {
+          const g = funcLinks ? /^g_([0-9a-fA-F]+)$/.exec(id) : null;
+          if (g) {
+            data = BigInt('0x' + g[1]);
+          } else if (id === 'vftable' && dataLinks?.vftable && t.slice(Math.max(0, start - 6), start) === 'this->') {
             data = dataLinks.vftable.addr;
             const m = /^\[(\d+)\]/.exec(t.slice(i));
             if (m) {
               data += BigInt(m[1]) * BigInt(dataLinks.vftable.ptr);
               end = i + m[0].length;
             }
-          } else {
+          } else if (dataLinks && t.slice(Math.max(0, start - 2), start) !== '->' && t[start - 1] !== '.') {
             data = dataLinks.names.get(id);
           }
           if (data !== undefined) {
             const h = '0x' + data.toString(16);
             b.add(line.from + start, line.from + end, Decoration.mark({
-              class: 'cm-func-link',
+              class: 'cm-func-link cm-data-link',
               attributes: { 'data-data-addr': h, title: `${t.slice(start, end)} (${h}) — click to show in the disassembly` },
             }));
             i = end;
@@ -229,7 +233,8 @@ function nameDecorations(
             while (j < n && (t[j] === ' ' || t[j] === '\t')) ++j;
             const isCall = t[j] === '(';
             const isExplicitFunc = /^sub_[0-9a-fA-F]+$/.test(id) || id.startsWith('__imp_');
-            if (isCall || isExplicitFunc) hexAddr = '0x' + addr.toString(16);
+            const isAddressOf = t[start - 1] === '&'; // a function pointer: &name
+            if (isCall || isExplicitFunc || isAddressOf) hexAddr = '0x' + addr.toString(16);
           }
         }
         if (dem) {

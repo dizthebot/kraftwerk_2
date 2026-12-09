@@ -3485,6 +3485,31 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
         }
       }
     }
+  // A code address used as a value: stored (a callback in a structure or
+  // on the stack), passed or returned: the function there, `&sub_X`.
+  const unsigned pbits = image.arch() == BinaryImage::Arch::X86_64 ||
+                                 image.arch() == BinaryImage::Arch::AArch64
+                             ? 64u
+                             : 32u;
+  auto asFunction = [&](llvm::Use &u) {
+    auto *k = llvm::dyn_cast<llvm::ConstantInt>(u.get());
+    if (!k || k->getBitWidth() != pbits || !isCode(k->getZExtValue()))
+      return;
+    u.set(llvm::ConstantExpr::getPtrToInt(functionAt(k->getZExtValue(), plain), k->getType()));
+    ++named;
+  };
+  for (llvm::Instruction &i : llvm::instructions(f)) {
+    if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+      asFunction(st->getOperandUse(0));
+    else if (auto *r = llvm::dyn_cast<llvm::ReturnInst>(&i); r && r->getNumOperands())
+      asFunction(r->getOperandUse(0));
+    else if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i)) {
+      if (c->getCalledFunction() && c->getCalledFunction()->isIntrinsic())
+        continue;
+      for (llvm::Use &u : c->args())
+        asFunction(u);
+    }
+  }
   return named;
 }
 

@@ -4771,8 +4771,9 @@ void addRoutes(httplib::Server &svr) {
       json::Object d = demangledNames(o);
       if (!d.empty())
         o["demangled"] = std::move(d);
-      // C++ (RTTI): links from the pseudo C to data: named vftables and
-      // type descriptors ("dataLinks": identifier -> address) and the
+      // Links from the pseudo C to data: named vftables and type
+      // descriptors (C++ RTTI), the user's names of data ("dataLinks":
+      // identifier -> address) and the
       // vtable of the class `this` points to ("thisVftable": its address
       // and pointer size, for this->vftable[i]).
       if (std::shared_ptr<Session> cs = state.current())
@@ -4782,6 +4783,20 @@ void addRoutes(httplib::Server &svr) {
             std::map<std::string, uint64_t> byIdent;
             for (auto &[a, label] : r->labels)
               byIdent.emplace(service::rttiIdentifier(label), a);
+            // the user's names of data (as the lift spells globals)
+            {
+              auto img = cs->image();
+              for (auto &[a, n] : cs->names()) {
+                if (img->isExecutable(a) || img->bytesAt(a).empty())
+                  continue;
+                std::string id = n.find("::") != std::string::npos ? service::rttiIdentifier(n) : n;
+                for (char &ch : id)
+                  if (!(std::isalnum((unsigned char)ch) || ch == '_'))
+                    ch = '_';
+                if (!id.empty())
+                  byIdent[id] = a;
+              }
+            }
             json::Object links;
             llvm::StringRef t = *text;
             for (size_t i = 0; i < t.size();) {

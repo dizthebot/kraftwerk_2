@@ -331,6 +331,10 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .d-link:hover { text-decoration: underline; }
 .cm-func-link, .cm-func-link span { cursor: pointer; }
 .cm-func-link:hover, .cm-func-link:hover span { text-decoration: underline; }
+/* Links in code: functions (calls, function pointers) in the function
+   color, data (globals, vftables, this->vftable[i]) in the label color. */
+.cm-func-link, .cm-func-link span { color: var(--func); }
+.cm-data-link, .cm-data-link span { color: var(--label); }
 .d-cmt { color: var(--comment); }
 .d-arg { color: var(--type); opacity: 0.9; }
 .d-label { color: var(--label); font-weight: 600; }
