@@ -1818,6 +1818,13 @@ void runAgent(json::Object body, httplib::DataSink &sink) {
                      ev.send(type, std::move(data));
                    },
                    defaultAbi};
+  // The user's lift options (Studio): the agent's lifts and renames default
+  // to them, so names refer to the pseudo C the user sees.
+  if (const json::Object *ctx = body.getObject("context"))
+    if (const json::Object *lo = ctx->getObject("lift"))
+      for (const char *k : {"resolve", "mba", "snapshot", "devirtualize", "eval_loops"})
+        if (auto b = lo->getBoolean(k))
+          tctx.defaultLift[k] = *b;
 
   for (unsigned step = 0; step < cfg.maxSteps; ++step) {
     std::string error;

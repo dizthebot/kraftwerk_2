@@ -36,6 +36,12 @@ struct ToolContext {
   std::function<void(const std::string &type, llvm::json::Value data)> emit;
   /// Lift defaults from the UI (abi).
   std::string defaultAbi;
+  /// The UI's lift options (resolve, mba, snapshot, devirtualize,
+  /// eval_loops): used by `lift` and `rename_variables` when not given.
+  llvm::json::Object defaultLift;
+  /// Per function, the options of the last pseudo C (`lift` view c) read
+  /// in this run: `rename_variables` resolves names in that same text.
+  std::map<uint64_t, llvm::json::Object> cLifts;
 };
 
 struct Tool {

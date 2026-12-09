@@ -1,0 +1,13 @@
+# rename_variables resolves the names in the pseudo C of the same lift
+# options as the one they were read from: with mba the printer's t1/t2 are
+# other variables than without it (the MBA temporary folds away).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O1 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld %S/../Inputs/mba-temps.c -o %t/m.so
+# RUN: kraftwerk-server %t/m.so --tool=lift --tool-args='{"addr":"shift2","view":"c","mba":true}' | FileCheck %s --check-prefix=RAW
+# RAW: t1 = *(uint64_t *)rdx;
+# RAW: t2 = rsi * rdi - t1
+# RUN: kraftwerk-server %t/m.so --tool=rename_variables --tool-args='{"addr":"shift2","names":{"t1":"first","t2":"sum"},"mba":true}' | FileCheck %s --check-prefix=REN
+# REN: t1 -> first
+# RUN: kraftwerk-server %t/m.so --tool=lift --tool-args='{"addr":"shift2","view":"c","mba":true}' | FileCheck %s --check-prefix=MBA
+# MBA: first = *(uint64_t *)rdx;
+# MBA: sum = rsi * rdi - first

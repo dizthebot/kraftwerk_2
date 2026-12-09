@@ -252,7 +252,37 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
 
 /// The `lift` tool's text, before variable names are applied (stored lifts
 /// keep the printer's names; see VarNames.h).
-std::string liftToolText(ToolContext &ctx, const json::Object &a) {
+/// The lift options a pseudo C depends on (besides abi).
+const char *const kLiftOptionKeys[] = {"resolve", "mba", "devirtualize", "snapshot",
+                                       "callee_arity", "returns", "eval_loops"};
+
+/// `a` with the UI's lift options where it gives none.
+json::Object withLiftDefaults(const ToolContext &ctx, const json::Object &a) {
+  json::Object o = a;
+  for (const auto &[k, v] : ctx.defaultLift)
+    if (!o.get(k))
+      o[k] = v;
+  return o;
+}
+
+std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a);
+
+std::string liftToolText(ToolContext &ctx, const json::Object &given) {
+  json::Object a = withLiftDefaults(ctx, given);
+  if (argStr(a, "view", "llvm_o2") == "c") {
+    // Remember what this pseudo C was lifted with (rename_variables).
+    json::Object opts;
+    for (const char *k : kLiftOptionKeys)
+      if (const json::Value *v = a.get(k))
+        opts[k] = *v;
+    if (const json::Value *v = a.get("abi"))
+      opts["abi"] = *v;
+    ctx.cLifts[argAddr(ctx, a, "addr")] = std::move(opts);
+  }
+  return liftToolTextImpl(ctx, a);
+}
+
+std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
                  // Stored lifts (the project database): the same request
                  // on the same image state is not lifted again; renames
                  // update the stored text.
@@ -1767,6 +1797,11 @@ std::vector<Tool> makeTools() {
                                               {"description", "current name -> new name"},
                                               {"additionalProperties", json::Object{{"type", "string"}}}}},
                        {"abi", prop("string", "calling convention of the lift (default: the binary's)")},
+                       {"mba", prop("boolean", "lift option of the pseudo C the names come from (default: as in your last lift view c of this function, else the user's)")},
+                       {"resolve", prop("boolean", "lift option, as mba")},
+                       {"snapshot", prop("boolean", "lift option, as mba")},
+                       {"devirtualize", prop("boolean", "lift option, as mba")},
+                       {"eval_loops", prop("boolean", "lift option, as mba")},
                        {"pseudo", prop("string", "the pseudo C as shown (Studio); default: lifted here")},
                        {"addrs", json::Object{{"type", "array"}, {"items", json::Object{{"type", "string"}}},
                                               {"description", "with pseudo: its line addresses (one per line, \"\" for none), so names survive other lift options"}}}},
@@ -1778,10 +1813,22 @@ std::vector<Tool> makeTools() {
                    throw ToolError{"names: give at least one current name -> new name"};
                  // The variables of the pseudo C as the printer names them.
                  // (the lift's options as the caller lifted it)
+                 // Given options first, else those of the pseudo C read last
+                 // for this function in this run (the names the caller
+                 // saw), else the UI's.
                  json::Object la{{"addr", hex(addr)}, {"view", "c"}};
-                 for (const char *k : {"abi", "resolve", "mba", "devirtualize", "snapshot", "callee_arity", "returns", "eval_loops"})
+                 auto seen = ctx.cLifts.find(addr);
+                 for (const char *k : kLiftOptionKeys)
                    if (const json::Value *v = a.get(k))
                      la[k] = *v;
+                   else if (seen != ctx.cLifts.end())
+                     if (const json::Value *sv = seen->second.get(k))
+                       la[k] = *sv;
+                 if (const json::Value *v = a.get("abi"))
+                   la["abi"] = *v;
+                 else if (seen != ctx.cLifts.end())
+                   if (const json::Value *sv = seen->second.get("abi"))
+                     la["abi"] = *sv;
                  std::map<std::string, std::string> stored = ctx.session.varNames(addr), cur;
                  std::map<std::string, std::string> keys;
                  std::string raw;
