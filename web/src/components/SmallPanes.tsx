@@ -37,7 +37,7 @@ export function StringsPane() {
         }} />
       </div>
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
-        {rows.length}{rows.length >= 5000 ? '+' : ''} strings
+        {rows.length}{rows.length >= 200000 ? '+' : ''} strings
       </div>
     </div>
   );

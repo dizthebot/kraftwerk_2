@@ -1641,7 +1641,7 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
         }
       }
     if (shown++ < 6) {
-      os << "  " << hex(si.addr) << "  \"" << StringRef(si.text).take_front(100) << "\""
+      os << "  " << hex(si.addr) << "  \"" << utf8Prefix(si.text, 100) << "\""
          << (verdict.empty() ? "" : "  -> " + verdict) << "\n";
       evidenceVersions.push_back(json::Object{{"addr", hex(si.addr)}, {"text", si.text},
                                               {"verdict", verdict}});

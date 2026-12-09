@@ -1,0 +1,16 @@
+# Strings beyond ASCII: UTF-8 and UTF-16 in Latin, Cyrillic, CJK and Hangul;
+# tables, repeated patterns and noise are not strings.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O1 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/strings/unicode.c -o %t/lib.so
+# RUN: kraftwerk-server %t/lib.so --project-dir=%t --tool=search_strings --tool-args='{"pattern":".","limit":1000}' | FileCheck %s
+# CHECK-DAG: "plain ascii text"
+# CHECK-DAG: "Grüße aus München"
+# CHECK-DAG: "Сервер временно недоступен"
+# CHECK-DAG: "请稍后重试。"
+# CHECK-DAG: "계정의 캐시 항목이 만료되었습니다."
+# CHECK-DAG: W "wide ascii text"
+# CHECK-DAG: W "Größenänderung läuft"
+# CHECK-DAG: W "这个网吧无法使用该游戏"
+# CHECK-NOT: 가
+# CHECK-NOT: 시
+# CHECK-NOT: Ȭ

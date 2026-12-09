@@ -2246,7 +2246,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       Insn in = dis.decode(*img, ia);
       if (in.memRef) {
         if (auto str = s->stringAt(*in.memRef); str && strs.size() < 25)
-          strs.insert(str->text.substr(0, 120));
+          strs.insert(utf8Prefix(str->text, 120));
         if (auto imp = img->importAt(*in.memRef))
           imps.insert(*imp);
       }
@@ -3714,7 +3714,7 @@ void addRoutes(httplib::Server &svr) {
       arr.push_back(json::Object{
           {"from", hex(x.from)},
           {"function", hex(x.function)},
-          {"functionName", s->displayName(x.function)},
+          {"functionName", s->xrefPlace(x)},
           {"kind", x.kind == XrefKind::Call   ? "call"
                    : x.kind == XrefKind::Jump ? "jump"
                                               : "data"}});
@@ -4244,13 +4244,18 @@ void addRoutes(httplib::Server &svr) {
     NEED_SESSION(s);
     std::string filter = llvm::StringRef(req.get_param_value("filter")).lower();
     json::Array arr;
+    auto img = s->image();
     for (const StringRefInfo &str : s->strings()) {
+      // Not in code: there they are mostly instruction bytes that happen
+      // to be printable (the listing still shows referenced ones).
+      if (img->isExecutable(str.addr))
+        continue;
       if (!filter.empty() &&
           llvm::StringRef(str.text).lower().find(filter) == std::string::npos)
         continue;
-      if (arr.size() >= 5000)
+      if (arr.size() >= 200000)
         break;
-      arr.push_back(json::Array{hex(str.addr), str.text.substr(0, 300), str.wide});
+      arr.push_back(json::Array{hex(str.addr), utf8Prefix(str.text, 300), str.wide});
     }
     sendJson(res, std::move(arr));
   });

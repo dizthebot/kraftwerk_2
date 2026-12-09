@@ -45,9 +45,20 @@ struct FunctionInfo {
 
 struct StringRefInfo {
   uint64_t addr = 0;
-  std::string text;
-  bool wide = false;
+  std::string text; // UTF-8 (wide strings converted)
+  bool wide = false; // UTF-16LE
+  uint32_t bytes = 0; // its size in the image without the terminator (0: text's)
+  uint64_t size() const { return bytes ? bytes : (wide ? 2 : 1) * text.size(); }
 };
+
+/// At most `n` bytes of UTF-8 text, not cutting a character.
+inline std::string utf8Prefix(const std::string &s, size_t n) {
+  if (s.size() <= n)
+    return s;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xc0) == 0x80)
+    --n;
+  return s.substr(0, n);
+}
 
 enum class XrefKind { Call, Jump, Data };
 struct Xref {
@@ -135,6 +146,9 @@ public:
   std::string liftNameAt(uint64_t addr) const;
   /// The lifted function's name: liftNameAt, else sub_ADDR.
   std::string liftName(uint64_t addr) const;
+  /// Where a reference is: its function's name, or for a reference from
+  /// data (function 0) the data's label or its section ("data in .rdata").
+  std::string xrefPlace(const Xref &x) const;
   /// C++ classes from the image's RTTI (parsed on first use; opening a
   /// binary parses it in the background). nameAt labels their vftables and
   /// type descriptors once it is there.
@@ -458,7 +472,11 @@ private:
   void addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
                   std::map<uint64_t, std::vector<Xref>> *into = nullptr);
   /// The cross references of `fs`, computed in parallel without locks.
-  std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs);
+  /// Also pointers in data to `strings` (sorted string starts) and to the
+  /// functions' starts: kind Data, `function` 0 (string tables, vtables,
+  /// callback tables).
+  std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs,
+                                                     const std::vector<uint64_t> &strings);
 
 public:
   /// Builds the cross-reference index; the function walks run without the

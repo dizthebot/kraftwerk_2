@@ -325,6 +325,18 @@ std::string Session::liftNameAt(uint64_t addr) const {
   return n;
 }
 
+std::string Session::xrefPlace(const Xref &x) const {
+  if (x.function)
+    return displayName(x.function);
+  if (std::string n = shownNameAt(x.from); !n.empty())
+    return n;
+  auto img = image();
+  for (const BinaryImage::Segment &sg : img->segments())
+    if (x.from >= sg.addr && x.from < sg.addr + sg.bytes.size())
+      return "data in " + (sg.name.empty() ? std::string("data") : sg.name);
+  return "data";
+}
+
 std::string Session::liftName(uint64_t addr) const {
   std::string n = liftNameAt(addr);
   return n.empty() ? "sub_" + llvm::utohexstr(addr, /*LowerCase=*/true) : n;
@@ -1468,11 +1480,17 @@ void Session::buildXrefs() {
   if (xrefsBuilt)
     return;
   buildFunctions();
-  xrefs = computeXrefs(funcs);
+  buildStrings();
+  std::vector<uint64_t> sa;
+  sa.reserve(strs.size());
+  for (const StringRefInfo &s : strs)
+    sa.push_back(s.addr);
+  xrefs = computeXrefs(funcs, sa);
   xrefsBuilt = true;
 }
 
-std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs) {
+std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs,
+                                                            const std::vector<uint64_t> &strings) {
   unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
   std::vector<std::map<uint64_t, std::vector<Xref>>> parts(n);
   std::atomic<size_t> next{0};
@@ -1485,6 +1503,44 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
     });
   for (auto &t : ts)
     t.join();
+  // Pointers in data (aligned, pointer-sized) to a string or a function
+  // start, in chunks of 1 MiB per thread.
+  {
+    auto img = image();
+    const unsigned pb =
+        img->arch() == BinaryImage::Arch::X86_32 || img->arch() == BinaryImage::Arch::ARM ? 4 : 8;
+    std::vector<uint64_t> targets = strings;
+    for (const FunctionInfo &f : fs)
+      targets.push_back(f.addr);
+    llvm::sort(targets);
+    struct Chunk { const BinaryImage::Segment *sg; size_t from, to; };
+    std::vector<Chunk> chunks;
+    for (const BinaryImage::Segment &sg : img->segments())
+      if (!sg.executable)
+        for (size_t o = 0; o < sg.bytes.size(); o += 1 << 20)
+          chunks.push_back({&sg, o, std::min(sg.bytes.size(), o + (1 << 20))});
+    std::atomic<size_t> nc{0};
+    std::vector<std::thread> ds;
+    for (unsigned t = 0; t < n; ++t)
+      ds.emplace_back([&, t] {
+        for (size_t c; (c = nc.fetch_add(1)) < chunks.size();) {
+          const Chunk &k = chunks[c];
+          const uint8_t *b = k.sg->bytes.data();
+          uint64_t a0 = k.sg->addr;
+          size_t start = (k.from + (pb - (a0 + k.from) % pb) % pb);
+          for (size_t o = start; o + pb <= k.to; o += pb) {
+            uint64_t v = 0;
+            for (unsigned i = 0; i < pb; ++i)
+              v |= uint64_t(b[o + i]) << (8 * i);
+            if (v < 0x1000 || !std::binary_search(targets.begin(), targets.end(), v))
+              continue;
+            parts[t][v].push_back({a0 + o, 0, XrefKind::Data});
+          }
+        }
+      });
+    for (auto &t : ds)
+      t.join();
+  }
   std::map<uint64_t, std::vector<Xref>> out = std::move(parts[0]);
   for (unsigned t = 1; t < n; ++t)
     for (auto &[to, v] : parts[t]) {
@@ -1497,15 +1553,21 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
 }
 
 void Session::prepareXrefs() {
+  prepareStrings();
   std::vector<FunctionInfo> fs;
+  std::vector<uint64_t> sa;
   {
     std::lock_guard<std::mutex> g(indexMu);
     if (xrefsBuilt)
       return;
     buildFunctions();
+    buildStrings();
     fs = funcs;
+    sa.reserve(strs.size());
+    for (const StringRefInfo &s : strs)
+      sa.push_back(s.addr);
   }
-  auto found = computeXrefs(fs);
+  auto found = computeXrefs(fs, sa);
   std::lock_guard<std::mutex> g(indexMu);
   if (xrefsBuilt || !functionsBuilt)
     return; // built meanwhile, or the functions changed: the next use builds
@@ -1558,35 +1620,188 @@ void Session::buildStrings() {
 std::vector<StringRefInfo> Session::scanStrings() {
   std::vector<StringRefInfo> strs;
   auto img = image();
-  auto printable = [](uint8_t c) {
+  auto printable = [](uint32_t c) {
     return (c >= 0x20 && c < 0x7f) || c == '\t' || c == '\n' || c == '\r';
+  };
+  // Letters of other scripts a UTF-16 string may hold: Latin-1 and Latin
+  // Extended, Greek and Cyrillic, general punctuation and the euro sign,
+  // CJK punctuation and kana, CJK ideographs, Hangul.
+  // Its script (1 Latin, 2 Greek/Cyrillic, 3 CJK and kana, 4 Hangul, 5
+  // punctuation that goes with any), 0 if none of these. A string mixes
+  // ASCII with at most one script (random bytes mix them).
+  auto script = [](uint32_t c) -> unsigned {
+    if (c >= 0xa0 && c <= 0xbf) // Latin-1 signs (« ° ´): with any script
+      return 5;
+    if (c >= 0xc0 && c <= 0x17f) // Latin-1 letters, Latin Extended-A
+      return 1;
+    if (c >= 0x370 && c <= 0x52f)
+      return 2;
+    if ((c >= 0x3000 && c <= 0x30ff) || (c >= 0x4e00 && c <= 0x9fff))
+      return 3;
+    if (c >= 0xac00 && c <= 0xd7a3)
+      return 4;
+    if ((c >= 0x2010 && c <= 0x2027) || c == 0x20ac)
+      return 5;
+    return 0;
+  };
+  auto oneScript = [&](unsigned &seen, uint32_t c) {
+    unsigned sc = script(c);
+    if (!sc)
+      return false;
+    if (sc == 5)
+      return true;
+    if (seen && seen != sc)
+      return false;
+    seen = sc;
+    return true;
+  };
+  auto utf8 = [](std::string &out, uint32_t c) {
+    if (c < 0x80) {
+      out += char(c);
+    } else if (c < 0x800) {
+      out += char(0xc0 | c >> 6);
+      out += char(0x80 | (c & 0x3f));
+    } else {
+      out += char(0xe0 | c >> 12);
+      out += char(0x80 | (c >> 6 & 0x3f));
+      out += char(0x80 | (c & 0x3f));
+    }
+  };
+  // A valid UTF-8 sequence of 2 or 3 bytes at b[i] (not overlong, no
+  // surrogates): its length and code point, else 0.
+  auto seq8 = [](const std::vector<uint8_t> &b, size_t i, uint32_t &cp) -> unsigned {
+    uint8_t c = b[i];
+    unsigned n = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : 0;
+    if (!n || i + n > b.size())
+      return 0;
+    for (unsigned k = 1; k < n; ++k)
+      if ((b[i + k] & 0xc0) != 0x80)
+        return 0;
+    if ((c == 0xe0 && b[i + 1] < 0xa0) || (c == 0xed && b[i + 1] >= 0xa0))
+      return 0;
+    cp = n == 2 ? (c & 0x1f) << 6 | (b[i + 1] & 0x3f)
+                : (c & 0x0f) << 12 | (b[i + 1] & 0x3f) << 6 | (b[i + 2] & 0x3f);
+    return n;
+  };
+  // A string with characters beyond ASCII reads as text: Latin accents
+  // among mostly ASCII letters; other scripts with at least `minOther`
+  // characters of theirs; not a table (rising code points) or a pattern
+  // repeated over and over.
+  auto plausible = [&](const std::vector<uint32_t> &cps, unsigned minOther) {
+    unsigned ascii = 0, other = 0, sc = 0, rising = 0, up = 0;
+    std::map<uint32_t, unsigned> counts;
+    for (size_t k = 0; k < cps.size(); ++k) {
+      uint32_t c = cps[k];
+      ++counts[c];
+      if (c < 0x80) {
+        ascii += std::isalpha(int(c)) != 0;
+        continue;
+      }
+      unsigned s1 = script(c);
+      if (s1 == 5)
+        continue;
+      ++other;
+      sc = s1;
+      if (k && cps[k - 1] >= 0x80 && c > cps[k - 1]) {
+        ++up;
+        // the same step as before: a table's stride
+        rising += k >= 2 && cps[k - 2] >= 0x80 && c - cps[k - 1] == cps[k - 1] - cps[k - 2];
+      }
+    }
+    if (!other)
+      return true;
+    if (sc == 1 ? ascii < 3 || ascii < other * 2 : other < minOther)
+      return false;
+    // a table: code points rising by one stride, or nearly always rising
+    if (rising * 2 >= other || (other >= 6 && up * 10 >= other * 9))
+      return false;
+    // a pattern repeated: one character a third of it (spaces aside)
+    for (auto &[c, n] : counts)
+      if (c != ' ' && n * 3 > cps.size() && cps.size() >= 6)
+        return false;
+    return true;
   };
   for (const auto &seg : img->segments()) {
     const auto &b = seg.bytes;
-    // ASCII
+    // Tables of the format: relocations (0xA000 | offset reads as Hangul)
+    // and unwind entries hold no strings.
+    if (seg.name == ".reloc" || seg.name == ".pdata")
+      continue;
+    // In code only ASCII (other scripts there are instruction bytes).
+    const bool unicode = !seg.executable;
+    // ASCII and UTF-8 (one with other characters must end in a NUL)
     for (size_t i = 0; i < b.size();) {
       size_t j = i;
-      while (j < b.size() && printable(b[j]))
-        ++j;
-      if (j - i >= 5 && (j == b.size() || b[j] == 0))
-        strs.push_back(
-            {seg.addr + i, std::string(b.begin() + i, b.begin() + j), false});
+      unsigned chars = 0, other = 0, seen = 0, letters = 0;
+      std::vector<uint32_t> cps;
+      while (j < b.size()) {
+        uint32_t cp = 0;
+        if (printable(b[j])) {
+          letters += std::isalpha(b[j]) != 0;
+          if (unicode)
+            cps.push_back(b[j]);
+          ++j;
+        } else if (unsigned n = unicode ? seq8(b, j, cp) : 0; n && oneScript(seen, cp)) {
+          j += n;
+          ++other;
+          letters += script(cp) != 5;
+          cps.push_back(cp);
+        } else {
+          break;
+        }
+        ++chars;
+      }
+      bool nul = j < b.size() && b[j] == 0;
+      // with other scripts: mostly letters (not bytes that decode)
+      if (chars >= 5 && (nul || (!other && j == b.size())) &&
+          (!other || (letters * 10 >= chars * 6 && plausible(cps, 3))))
+        strs.push_back({seg.addr + i, std::string(b.begin() + i, b.begin() + j), false});
       i = j + 1;
     }
-    // UTF-16LE (ASCII range)
+    // UTF-16LE (one with characters beyond ASCII must end in a NUL)
     for (size_t i = 0; i + 1 < b.size();) {
       size_t j = i;
-      while (j + 1 < b.size() && printable(b[j]) && b[j + 1] == 0)
+      unsigned other = 0, seen = 0, letters = 0, asciiPairs = 0;
+      std::string t;
+      std::vector<uint32_t> cps;
+      while (j + 1 < b.size()) {
+        uint32_t c = b[j] | uint32_t(b[j + 1]) << 8;
+        if (unicode)
+          cps.push_back(c);
+        if (printable(c)) {
+          t += char(c);
+          letters += std::isalpha(int(c)) != 0;
+        } else if (unicode && oneScript(seen, c)) {
+          utf8(t, c);
+          ++other;
+          letters += script(c) != 5;
+          asciiPairs += printable(b[j]) && printable(b[j + 1]);
+        } else {
+          break;
+        }
         j += 2;
-      if ((j - i) / 2 >= 5) {
-        std::string t;
-        for (size_t k = i; k < j; k += 2)
-          t += char(b[k]);
-        strs.push_back({seg.addr + i, std::move(t), true});
-        i = j;
-      } else {
-        i += 2;
       }
+      size_t n = (j - i) / 2;
+      bool nul = j + 1 < b.size() && b[j] == 0 && b[j + 1] == 0;
+      // ASCII text read as UTF-16 ("Unit" as two CJK characters): units of
+      // two printable bytes (half or more); real CJK has about one in five.
+      // Other scripts: mostly letters.
+      if (!cps.empty() && !(printable(cps.back()) || oneScript(seen, cps.back())))
+        cps.pop_back(); // the unit that ended the run
+      if (other && (asciiPairs * 2 >= other || letters * 10 < n * 6 || !plausible(cps, 6))) {
+        i = j > i ? j : i + 2;
+        continue;
+      }
+      // mostly letters of other scripts: at least 4 and a terminator;
+      // with ASCII among them: 5 characters
+      if (n >= 5 || (other && n >= 4)) {
+        if (!other || nul) {
+          strs.push_back({seg.addr + i, std::move(t), true, uint32_t(j - i)});
+          i = j;
+          continue;
+        }
+      }
+      i = j > i ? j : i + 2;
     }
   }
   llvm::sort(strs, [](auto &x, auto &y) { return x.addr < y.addr; });
@@ -1840,13 +2055,12 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
     // A detected string (in code only where referenced or asked for).
     if (auto str = stringAt(a, false);
         str && (!seg->executable || a == addr || hasDataRef(a)) &&
-        (str->wide ? 2 : 1) * str->text.size() <= avail &&
-        !userItemIn(a, a + (str->wide ? 2 : 1) * (str->text.size() + 1))) {
+        str->size() <= avail &&
+        !userItemIn(a, a + str->size() + (str->wide ? 2 : 1))) {
       Insn d;
       d.addr = a;
       d.kind = Insn::Kind::Data;
-      uint64_t n = str->text.size();
-      uint64_t len = str->wide ? 2 * n : n;
+      uint64_t len = str->size();
       bool term = len + (str->wide ? 2 : 1) <= avail &&
                   p[len] == 0 && (!str->wide || p[len + 1] == 0);
       if (term)

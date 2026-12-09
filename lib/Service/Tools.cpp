@@ -571,7 +571,8 @@ std::vector<Tool> makeTools() {
 
   t.push_back({"xrefs_to",
                "Instructions that call, jump to or reference (RIP-relative) "
-               "an address.",
+               "an address, and pointers to it in data (for strings and function "
+               "starts: string tables, vtables, callback tables).",
                schema({{"addr", prop("string", kAddrDesc)}}, {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
@@ -585,8 +586,7 @@ std::vector<Tool> makeTools() {
                    const char *k = x.kind == XrefKind::Call   ? "call"
                                    : x.kind == XrefKind::Jump ? "jump"
                                                               : "data";
-                   os << hex(x.from) << "  " << k << "  in "
-                      << ctx.session.displayName(x.function) << "\n";
+                   os << hex(x.from) << "  " << k << "  in " << ctx.session.xrefPlace(x) << "\n";
                  }
                  os << "; " << xs.size() << " references\n";
                  return out;
@@ -613,7 +613,7 @@ std::vector<Tool> makeTools() {
                    ++total;
                    if (n++ >= lim)
                      continue;
-                   std::string text = s.text.substr(0, 200);
+                   std::string text = utf8Prefix(s.text, 200);
                    os << hex(s.addr) << (s.wide ? "  W " : "    ") << '"'
                       << escapeText(text) << '"' << "\n";
                  }
