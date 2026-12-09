@@ -749,3 +749,4 @@ textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertic
 .md-modules { max-height: 220px; overflow: auto; margin-top: 6px; font-size: 12px; }
 .md-row { display: grid; grid-template-columns: 150px 80px 1fr; gap: 8px; padding: 1px 4px; }
 .md-row.current { background: var(--sel, rgba(120, 160, 255, 0.18)); }
+.sugg-head { margin: 10px 0 2px; color: var(--fg-dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }

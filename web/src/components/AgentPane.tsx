@@ -258,10 +258,28 @@ export function AgentPane() {
     'Who calls this method, and with what?',
   ] : [
     'What does this function do?',
-    'Lift this function and explain the result; rename it if you understand it.',
-    'Are there unresolved jumps here? Why?',
+    'Lift this function and explain the result; rename it and its variables if you understand it.',
+    'Are there unresolved jumps here? Why? Try resolving them.',
     'Emulate this function with a few inputs and describe what it returns.',
+    // Obfuscation
+    'Is this function obfuscated? Name the techniques (MBA, opaque predicates, junk code, flattening, VM) with addresses.',
+    'Simplify the mixed boolean-arithmetic expressions here and show what they compute.',
+    'Is this a VM dispatcher? Summarize its handlers and explain the most common operations.',
+    'Which branches here are opaque predicates? Prove it with the lifted code.',
+    // Context
+    'Who calls this function, with which arguments, and what do they do with the result?',
+    'Does this function use cryptography or hashing? Name the algorithm and its constants.',
+    'Which strings and imports does this function use, and what does that say about it?',
+    'Does this function look like known vulnerable library code? Check for CVEs.',
+    // Whole binary
+    'Give an overview of the binary: what is it, what does it import, which functions matter most?',
+    'Find the functions that decrypt strings and show some decrypted strings.',
+    'Where does the binary check licenses, debuggers or tampering?',
   ];
+
+  // Group headings of the native suggestions (by index).
+  const heads: Record<number, string> = isModel || isWasm || isJs || isDex ? {}
+    : { 4: 'Obfuscation', 8: 'Context', 12: 'Whole binary' };
 
   return (
     <div className="pane">
@@ -294,8 +312,11 @@ export function AgentPane() {
                 <code>llama-server -m model.gguf --jinja -c 32768 --port 8080</code>
               </p>
             )}
-            {session && suggestions.map((s) => (
-              <div key={s}><a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={() => askAgent(s)}>{s}</a></div>
+            {session && suggestions.map((s, i) => (
+              <Fragment key={s}>
+                {heads[i] && <p className="sugg-head">{heads[i]}</p>}
+                <div><a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={() => askAgent(s)}>{s}</a></div>
+              </Fragment>
             ))}
           </div>
         )}
