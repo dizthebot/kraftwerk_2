@@ -40,6 +40,22 @@ vm_add2:                                # vm_add again, other registers
         add rcx, rdx
         jmp rcx
 
+        .globl vm_add3
+vm_add3:                                # vm_add through x + y = (x ^ y) + 2 * (x & y)
+        mov rax, qword ptr [r10 + 1]
+        mov rcx, qword ptr [rsi + 8]
+        mov rdx, rax
+        xor rdx, rcx
+        and rax, rcx
+        lea rax, [rdx + rax * 2]
+        mov qword ptr [rsi + 8], rax
+        add r10, 9
+        movzx ecx, byte ptr [r10]
+        lea rdx, [rip + vm_table]
+        movsxd rcx, dword ptr [rdx + rcx * 4]
+        add rcx, rdx
+        jmp rcx
+
         .section .rodata
         .p2align 2
         .globl vm_table
@@ -47,4 +63,5 @@ vm_table:
         .long vm_add - vm_table
         .long vm_xor - vm_table
         .long vm_add2 - vm_table
+        .long vm_add3 - vm_table
         .long 0x7ffffff0                # not code: the table ends

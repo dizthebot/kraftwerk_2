@@ -1303,6 +1303,47 @@ std::vector<Tool> makeTools() {
                         std::to_string(failed) + " failed) in " +
                         llvm::formatv("{0:f1}", sec).str() + " s: " + std::to_string(exact.size()) +
                         " distinct summaries, " + std::to_string(byShape.size()) + " shapes\n";
+                 // Behaviour: equal effects on random states, however the code reads.
+                 std::map<uint64_t, std::vector<size_t>> byBehaviour;
+                 std::map<std::string, unsigned> notRun;
+                 for (size_t i = 0; i < sums.size(); ++i) {
+                   if (!sums[i].error.empty())
+                     continue;
+                   if (sums[i].behaviour)
+                     byBehaviour[sums[i].behaviour].push_back(i);
+                   else
+                     ++notRun[sums[i].behaviourNote];
+                 }
+                 out += std::to_string(byBehaviour.size()) + " distinct behaviours";
+                 if (!notRun.empty()) {
+                   unsigned n = 0;
+                   for (auto &[why, k] : notRun)
+                     n += k;
+                   out += " (" + std::to_string(n) + " handlers not run:";
+                   std::vector<std::pair<unsigned, std::string>> why;
+                   for (auto &[w, k] : notRun)
+                     why.push_back({k, w});
+                   std::sort(why.rbegin(), why.rend());
+                   for (size_t k = 0; k < why.size() && k < 4; ++k)
+                     out += (k ? "," : "") + std::string(" ") + std::to_string(why[k].first) + " " + why[k].second;
+                   out += ")";
+                 }
+                 out += "\n";
+                 {
+                   std::vector<std::pair<uint64_t, std::vector<size_t>>> bg(byBehaviour.begin(), byBehaviour.end());
+                   std::stable_sort(bg.begin(), bg.end(),
+                                    [](auto &x, auto &y) { return x.second.size() > y.second.size(); });
+                   for (size_t g = 0; g < bg.size() && g < 40; ++g) {
+                     auto &idx = bg[g].second;
+                     if (idx.size() < 2)
+                       break;
+                     out += "behaviour " + llvm::utohexstr(bg[g].first, true) + ": " +
+                            std::to_string(idx.size()) + " handlers (entries";
+                     for (size_t k = 0; k < idx.size() && k < 12; ++k)
+                       out += " " + std::to_string(off + idx[k]);
+                     out += idx.size() > 12 ? " ...)\n" : ")\n";
+                   }
+                 }
                  std::vector<std::pair<uint64_t, std::vector<size_t>>> groups(byShape.begin(), byShape.end());
                  std::stable_sort(groups.begin(), groups.end(),
                                   [](auto &x, auto &y) { return x.second.size() > y.second.size(); });

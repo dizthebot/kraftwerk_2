@@ -2,20 +2,25 @@
 # int32 offsets ends at the first entry that is not code; each handler is
 # lifted up to its dispatch (jumps into the table are not followed) and
 # summarized over its entry registers; scratch registers are dropped (only
-# rsi and r10 carry state between handlers), and two copies of one handler
-# written with other registers get the same summary.
+# rsi and r10, read by most handlers, are the VM's state), two copies of one
+# handler written with other registers get the same summary, and a third
+# copy computing its add through an MBA identity has another summary but the
+# same behaviour (equal effects on random states).
 # RUN: clang -c %S/../Inputs/threaded-vm.s -o %t.o
 # RUN: ld.lld -static -e 0 %t.o -o %t
 # RUN: rm -f %t.kraftwerk.db
 # RUN: kraftwerk-server %t --tool=vm_handlers --tool-args='{"table":"vm_table","count":8}' | FileCheck %s
-# CHECK: handler table 0x{{[0-9a-f]+}}: 3 entries (3 distinct handlers)
+# CHECK: handler table 0x{{[0-9a-f]+}}: 4 entries (4 distinct handlers)
 # CHECK: registers carried between handlers: rsi r10
-# CHECK: entry 0: handler {{.*}} summary [[ADD:[0-9a-f]+]],
+# CHECK: entry 0: handler {{.*}} summary [[ADD:[0-9a-f]+]], {{.*}} behaviour [[B:[0-9a-f]+]])
 # CHECK-NEXT: exit dispatch -> (sx64([((zx64([(r10 + 0x9)]:8) << 0x2) + [[T:0x[0-9a-f]+]])]:32) + [[T]])
 # CHECK-NEXT: r10 = (r10 + 0x9)
 # CHECK-NEXT: [(rsi + 0x8)]:64 = ([(rsi + 0x8)]:64 + [(r10 + 0x1)]:64)
 # CHECK: entry 1:
 # CHECK: [(rsi + 0x10)]:64 = ([(rsi + 0x10)]:64 ^ [(r10 + 0x1)]:64)
 # CHECK: entry 2: handler {{.*}} summary [[ADD]],
-# CHECK: 3 summarized (0 failed) {{.*}}: 2 distinct summaries, 2 shapes
-# CHECK: shape {{[0-9a-f]+}}: 2 handlers (entries 0 2)
+# CHECK: entry 3: handler {{.*}} behaviour [[B]])
+# CHECK: 4 summarized (0 failed) {{.*}}: 3 distinct summaries, 3 shapes
+# CHECK-NEXT: 2 distinct behaviours
+# CHECK-NEXT: behaviour [[B]]: 3 handlers (entries 0 2 3)
+# CHECK-NEXT: shape {{[0-9a-f]+}}: 2 handlers (entries 0 2)

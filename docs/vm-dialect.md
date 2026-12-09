@@ -85,7 +85,17 @@ agent and one-shot tool `vm_handlers`) works per handler:
   store, a dispatch target or a condition reads it, or a kept register's new
   value does (fixed point over the summarized handlers).
 - `hash` of the summary text groups identical handlers, `shapeHash` (hex
-  constants masked) groups mutated copies.
+  constants masked) groups textually equal copies.
+- Behaviour (`HandlerSummary::behaviour`): the optimized handler runs in an
+  IR interpreter (`lib/Service/IREvaluator.cpp`) on 8 random entry states
+  over a memory that is a pseudo-random function of the address (every
+  other run sparse: half the qwords read 0, so zero tests go both ways); the
+  same states for every handler. Equal stores (outside the stack), exits,
+  targets and VM-state registers in every run = one behaviour. Not run:
+  vector values, loops over the step budget, calls (cpuid).
+- VM-state registers: those that most dispatching handlers read in their
+  stores, targets or conditions. Other registers a handler reads are listed
+  as `reads host registers`.
 
 Test `test/Service/vm-handlers.test` (`Inputs/threaded-vm.s`: three
 handlers, two of them the same handler written with other registers).
@@ -99,10 +109,17 @@ r10+0x10 xor a key, r10 += 0x14), the rolling key at ctx+0xa8 updated per
 handler, and a register file reached through ctx+0xc0. Open: without MBA
 almost every handler has its own shape (the mutations differ in their MBA
 noise) and the liveness keeps every register; with MBA the summaries are
-much smaller, so grouping and liveness should be run with MBA (about 18
-minutes for the table); then a semantic hash (the summary evaluated on
-random contexts) instead of text, and the trace (pipeline step 4) from a
-VM state taken from a dump thread or a found entry.
+smaller but the grouping barely improves (5054 shapes, 452 s). With
+behaviours (no MBA, 329 s): VM state = rsi and r10, 4405 distinct
+behaviours among 4778 handlers run (392 not run: 295 vector values, 84
+step budget, 13 cpuid); the largest group (133) are conditional VM jumps
+(`ctx[0xb0] == 0`: next instruction, else the operand's target) whose key
+updates are the same MBA written differently. Most handlers still differ
+because the key schedule (rotate/xor/bswap constants per handler) is part
+of each handler's behaviour. Next: compare effects with the key slot
+ctx+0xa8 masked and classify the key update on its own; host-register
+reads beyond rsp/gsbase to find the bridge handlers; the trace (pipeline
+step 4) from a VM state taken from a dump thread or a found entry.
 
 ## Pipeline
 

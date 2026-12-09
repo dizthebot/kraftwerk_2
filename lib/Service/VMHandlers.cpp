@@ -12,6 +12,8 @@
 
 #include "kraftwerk/Service/VMHandlers.h"
 
+#include "IREvaluator.h"
+
 #include "kraftwerk/Support/BinaryImage.h"
 #include "kraftwerk/Target/Common/ArchState.h"
 
@@ -376,6 +378,7 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
       e.kind = "dispatch";
       e.next = p.expr(jump->getArgOperand(0));
       p.inputs(jump->getArgOperand(0), e.baseInputs);
+      p.inputs(jump->getArgOperand(0), e.targetInputs);
       for (unsigned i = 1; i < jump->arg_size(); ++i)
         addRegs(e, i - 1, jump->getArgOperand(i));
     } else if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(term)) {
@@ -421,6 +424,45 @@ HandlerSummary summarizeOne(const BinaryImage &image, uint64_t addr,
   if (s.exits.empty())
     s.error = "no exit found";
   rehash(s);
+  // Behaviour: the same random entry states and memory for every handler.
+  if (s.error.empty()) {
+    std::string effects;
+    std::vector<std::string> regs(arch.memIdx);
+    for (unsigned t = 0; t < opts.trials; ++t) {
+      std::vector<llvm::APInt> args;
+      unsigned k = 0;
+      for (llvm::Argument &a : f->args()) {
+        unsigned w = a.getType()->isIntegerTy() ? a.getType()->getIntegerBitWidth() : 64;
+        llvm::APInt v(w, 0);
+        for (unsigned b = 0; b < w; b += 64) {
+          uint64_t r = mix64(mix64(t + 1) ^ (uint64_t(k) << 8 | b));
+          v.insertBits(llvm::APInt(64, r).trunc(std::min(64u, w - b)), b);
+        }
+        args.push_back(v);
+        ++k;
+      }
+      // Every other run over sparse memory: zero tests go both ways.
+      IRRun run = runIR(*f, args, mix64(t + 1001), t % 2 == 1, [&](llvm::Value *ptr) {
+        return opts.keepStack || !p.onStack(ptr);
+      });
+      if (!run.ok) {
+        s.behaviourNote = run.error;
+        break;
+      }
+      effects += run.returned ? "R" : "J" + llvm::utohexstr(run.target);
+      for (auto &st : run.stores)
+        effects += "|" + llvm::utohexstr(st.addr) + ":" + std::to_string(st.bits) + "=" +
+                   llvm::toString(st.value, 16, false);
+      effects += "\n";
+      for (unsigned i = 0; i < arch.memIdx && i < run.state.size(); ++i)
+        regs[i] += llvm::toString(run.state[i], 16, false) + ",";
+    }
+    if (s.behaviourNote.empty()) {
+      s.effectHash = llvm::xxh3_64bits(effects) | 1;
+      for (auto &x : regs)
+        s.regHash.push_back(llvm::xxh3_64bits(x));
+    }
+  }
   return s;
 }
 
@@ -430,7 +472,16 @@ std::string HandlerSummary::text() const {
   std::string out = "handler 0x" + llvm::utohexstr(addr, true) + " (" +
                     std::to_string(instructions) + " instructions, summary " +
                     llvm::utohexstr(hash, true) + ", shape " +
-                    llvm::utohexstr(shapeHash, true) + ")\n";
+                    llvm::utohexstr(shapeHash, true) +
+                    (behaviour ? ", behaviour " + llvm::utohexstr(behaviour, true)
+                               : ", no behaviour: " + (behaviourNote.empty() ? std::string("not run") : behaviourNote)) +
+                    ")\n";
+  if (!hostReads.empty()) {
+    out += "  reads host registers:";
+    for (auto &r : hostReads)
+      out += " " + r;
+    out += "\n";
+  }
   if (!error.empty())
     return out + "  error: " + error + "\n";
   for (const HandlerExit &e : exits) {
@@ -483,25 +534,36 @@ service::summarizeHandlers(const BinaryImage &image,
   work();
   for (auto &t : pool)
     t.join();
-  if (!opts.liveOnly)
-    return out;
-  // Registers the VM carries: read by what a handler does (stores, its
-  // dispatch target, conditions), then by what such a register is set to.
-  std::set<unsigned> live;
-  for (const HandlerSummary &s : out)
-    for (const HandlerExit &e : s.exits)
-      live.insert(e.baseInputs.begin(), e.baseInputs.end());
-  for (bool grew = true; grew;) {
-    grew = false;
-    for (const HandlerSummary &s : out)
-      for (const HandlerExit &e : s.exits)
-        for (size_t k = 0; k < e.regIndex.size(); ++k)
-          if (live.count(e.regIndex[k]))
-            for (unsigned in : e.regInputs[k])
-              grew |= live.insert(in).second;
+  // The VM's state: registers that most dispatching handlers read in what
+  // they do (stores, dispatch target, conditions): its instruction
+  // pointer, its context.
+  std::map<unsigned, unsigned> readBy;
+  unsigned dispatching = 0;
+  for (const HandlerSummary &s : out) {
+    std::set<unsigned> in;
+    bool dispatches = false;
+    for (const HandlerExit &e : s.exits) {
+      in.insert(e.baseInputs.begin(), e.baseInputs.end());
+      dispatches |= !e.targetInputs.empty();
+    }
+    if (!dispatches)
+      continue;
+    ++dispatching;
+    for (unsigned i : in)
+      ++readBy[i];
   }
+  std::set<unsigned> live;
+  for (auto &[i, n] : readBy)
+    if (2 * n > dispatching && i < arch.memIdx)
+      live.insert(i);
   for (HandlerSummary &s : out) {
+    std::set<unsigned> host;
     for (HandlerExit &e : s.exits) {
+      for (unsigned i : e.baseInputs)
+        if (!live.count(i) && i < arch.memIdx)
+          host.insert(i);
+      if (!opts.liveOnly)
+        continue;
       HandlerExit kept = e;
       kept.regs.clear();
       kept.regIndex.clear();
@@ -514,11 +576,19 @@ service::summarizeHandlers(const BinaryImage &image,
         }
       e = std::move(kept);
     }
+    for (unsigned i : host)
+      s.hostReads.push_back(arch.valueName(i));
     rehash(s);
+    if (s.effectHash) {
+      std::string b = llvm::utohexstr(s.effectHash);
+      for (unsigned i : live)
+        if (i < s.regHash.size())
+          b += "," + llvm::utohexstr(s.regHash[i]);
+      s.behaviour = llvm::xxh3_64bits(b) | 1;
+    }
   }
   if (liveNames)
     for (unsigned i : live)
-      if (i < arch.memIdx)
-        liveNames->push_back(arch.valueName(i));
+      liveNames->push_back(arch.valueName(i));
   return out;
 }

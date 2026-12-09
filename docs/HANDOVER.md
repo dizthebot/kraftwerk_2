@@ -729,6 +729,7 @@ unpacking, Studio view.
 
 ## VM handler summaries, TLS through the dump's TEB (2026-12-08)
 
+- Handler behaviours (2026-12-09): an IR interpreter (`Service/IREvaluator`) runs each summarized handler on random states; equal effects = one behaviour, grouped in the tool output; VM-state registers by majority (rsi, r10 on the game dump; 4405 behaviours among 4778 handlers run). See docs/vm-dialect.md.
 - Handler summaries for VMs without a fixed program: tool `vm_handlers`, `Service/VMHandlers.{h,cpp}`, design and results in docs/vm-dialect.md "Handler summaries". `LiftRequest::stopTargets` / `ResolveOptions::stopTargets`: jumps to these stay exits. Test `test/Service/vm-handlers.test`.
 - Snapshot of a minidump: while resolving, gs is the TEB of the dump's thread with the lowest TEB (0x275000 on the game dump, the reference lifter's choice too; `KRAFTWERK_TEB=ADDR` picks another, `0` turns it off). Thread-local reads (TEB, TLS slots) then read the dump; targets found that way are known targets and the final lift keeps the unresolved default, so other threads stay exact and the C still prints `NtCurrentTeb()->...`. 0x1402C30A0 with MBA+snapshot: 3266 instead of 2081 instructions; its path now ends at a jump through an unknown pointer. The reference lifter's result for the function differs (it takes an unresolved ret as the function's return and inlines callees), so no direct comparison.
 - Bug found by the bulk run: `FoldCancellingSum` built an APInt without truncation (assertion at narrow widths with large coefficients).

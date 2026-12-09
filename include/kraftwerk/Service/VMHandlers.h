@@ -51,6 +51,7 @@ struct HandlerExit {
   std::vector<std::set<unsigned>> regInputs;
   std::vector<unsigned> regIndex;
   std::set<unsigned> baseInputs;
+  std::set<unsigned> targetInputs; ///< read by the dispatch target
 };
 
 struct HandlerSummary {
@@ -60,6 +61,16 @@ struct HandlerSummary {
   unsigned instructions = 0;      ///< lifted machine instructions
   uint64_t hash = 0;              ///< of the summary text
   uint64_t shapeHash = 0;         ///< with constants masked
+  /// Behaviour: the handler run on random entry states over a shared
+  /// pseudo-random memory (same states for every handler). 0: not run (an
+  /// operation the evaluator does not know, a loop over its budget).
+  uint64_t behaviour = 0;
+  uint64_t effectHash = 0;              ///< stores, exit, target per trial
+  std::vector<uint64_t> regHash;        ///< per state value, over trials
+  std::string behaviourNote;            ///< why there is no behaviour
+  /// Registers outside the VM's state that its stores or target read
+  /// (a handler bridging host and VM: entry, exit, native calls).
+  std::vector<std::string> hostReads;
   std::string text() const;       ///< the summary, one fact per line
 };
 
@@ -67,10 +78,13 @@ struct HandlerSummaryOptions {
   bool snapshot = false;
   bool mba = false;
   bool keepStack = false;  ///< also list stores to the machine stack
-  /// Show only registers the VM carries from handler to handler: read by a
-  /// store, a dispatch target or a condition, or by such a register at the
-  /// next handler (a fixed point over all summarized handlers).
+  /// Show only the VM's state registers: those most dispatching handlers
+  /// read in their stores, targets or conditions (instruction pointer,
+  /// context).
   bool liveOnly = true;
+  /// Random entry states for the behaviour hash; every other one over
+  /// memory where about half the qwords are zero.
+  unsigned trials = 8;
   unsigned threads = 0;    ///< 0: hardware concurrency
   /// The VM's handlers: a handler's lift ends where it jumps to one (its
   /// dispatch). Empty: the summarized handlers themselves.
@@ -79,7 +93,8 @@ struct HandlerSummaryOptions {
 };
 
 /// Summaries of the handlers at `addrs`, in order (lifted in parallel).
-/// With liveOnly, `live` receives the registers kept (names).
+/// `live` receives the VM's state registers (names); behaviours compare
+/// the effects and these registers.
 std::vector<HandlerSummary>
 summarizeHandlers(const BinaryImage &image, const std::vector<uint64_t> &addrs,
                   const HandlerSummaryOptions &opts,
