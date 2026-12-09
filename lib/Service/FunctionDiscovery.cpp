@@ -28,6 +28,7 @@ const char *service::functionSourceName(FunctionSource s) {
   switch (s) {
   case FunctionSource::Seed: return "seed";
   case FunctionSource::EhFrame: return "eh_frame";
+  case FunctionSource::Guard: return "guard";
   case FunctionSource::Call: return "call";
   case FunctionSource::Pointer: return "pointer";
   case FunctionSource::Prologue: return "prologue";
@@ -261,6 +262,7 @@ struct Walk {
   unsigned instructions = 0;
   std::vector<std::pair<uint64_t, uint64_t>> ranges; // covered [start, end), merged
   std::vector<uint64_t> insns;      // instruction addresses, sorted
+  std::vector<uint64_t> condTargets; // targets of conditional branches it followed
   std::vector<uint64_t> calls;      // direct call targets in code
   std::vector<uint64_t> tailCalls;  // jumps to other starts
   std::vector<uint64_t> refs;       // code addresses taken (lea, immediates)
@@ -447,6 +449,7 @@ public:
             work.push_back(t);
         } else if (in.kind == Insn::Kind::CondJump && in.target) {
           uint64_t t = *in.target;
+          w.condTargets.push_back(t);
           if (t != entry && k.starts.count(t))
             w.tailCalls.push_back(t);
           else if (!img.isExecutable(t))
@@ -547,7 +550,14 @@ public:
     // a jump to an aligned prologue right after padding: the next function
     // (thunks like "xor r9d, r9d; jmp impl")
     // (a thunk's jump over nothing but padding needs no prologue there)
-    if (!(t > entry && afterPadding(t)))
+    // (after aligned padding, or after int3 filler at any alignment: a
+    // compiler puts int3 only between functions; a ret right before is
+    // not enough, shrink-wrapped bodies follow early returns)
+    auto int3Before = [&] {
+      llvm::ArrayRef<uint8_t> b = img.bytesAt(t - 1);
+      return !a64 && !b.empty() && b[0] == 0xcc;
+    };
+    if (!(t > entry && (afterPadding(t) || int3Before())))
       return false;
     uint64_t p = jumpEnd;
     for (unsigned pad; p < t && (pad = paddingAt(p));)
@@ -555,11 +565,18 @@ public:
     return p == t || prologueScore(t) >= 3;
   }
 
+  bool isA64() const { return a64; }
+
   /// Whether the instruction before `a` ends the flow (ret, jmp, int3,
   /// padding): nothing falls into `a`.
   bool afterFlowEnd(uint64_t a) const {
     if (afterPadding(a))
       return true;
+    if (!a64) { // int3 filler (MSVC aligns to 4 or 8 too)
+      llvm::ArrayRef<uint8_t> b = img.bytesAt(a - 1);
+      if (!b.empty() && b[0] == 0xcc)
+        return true;
+    }
     if (a64) {
       if (img.bytesAt(a - 4).size() < 4)
         return false;
@@ -599,6 +616,20 @@ public:
     return false;
   }
 
+  /// "mov qword ptr [rsp+0x08], rbx": a store of a register to the caller's
+  /// home area (rsp+8..0x20) or just below (shadow saves into the frame).
+  static bool homeSpill(StringRef t) {
+    size_t lb = t.find("[rsp+0x"), comma = t.find(',');
+    if (lb == StringRef::npos || comma == StringRef::npos || lb > comma)
+      return false;
+    size_t rb = t.find(']', lb);
+    uint64_t off = 0;
+    if (rb == StringRef::npos || t.slice(lb + 7, rb).getAsInteger(16, off))
+      return false;
+    StringRef src = t.substr(comma + 1).trim();
+    return off >= 8 && off <= 0x20 && off % 8 == 0 && !src.starts_with("0x") && !src.contains('[');
+  }
+
   /// Prologue evidence at `a` (x86: endbr64, frame setup, callee-saved
   /// pushes, stack allocation, Win64 home spills; AArch64: pac/bti, frame
   /// record, stack allocation).
@@ -611,7 +642,14 @@ public:
       Insn in = dis.decode(img, a);
       if (in.kind == Insn::Kind::Invalid || in.length == 0)
         return score - 4;
+      // an import thunk: jmp [IAT slot] (x86) at the start
+      if (i == 0 && in.kind == Insn::Kind::IndirectJump) {
+        uint64_t slot = in.memRef ? *in.memRef : in.absRef ? *in.absRef : 0;
+        if (slot && img.importAt(slot))
+          return 4;
+      }
       StringRef m = in.mnemonic, t = in.text;
+      const int before = score;
       if (a64) {
         if (m == "paciasp" || m == "pacibsp" || (m == "hint" && (t.contains("#25") || t.contains("#27"))))
           score += 3;
@@ -637,16 +675,22 @@ public:
           score += 1, ++pushes;
         else if (m == "sub" && (t.starts_with("sub rsp, ") || t.starts_with("sub esp, ")))
           score += 2;
-        else if (m == "mov" && t.contains("ptr [rsp+0x") &&
-                 (t.contains("[rsp+0x8]") || t.contains("[rsp+0x10]") || t.contains("[rsp+0x18]") ||
-                  t.contains("[rsp+0x20]")) && t.find(']') + 2 < t.size() && t.find("ptr [rsp") < t.find(','))
-          score += 2; // Win64: arguments spilled to their home slots
+        else if ((m == "mov" || m == "movaps" || m == "movups" || m == "movdqa") && homeSpill(t))
+          score += 2; // Win64: arguments / callee-saved registers spilled to the home slots
         else if (m == "mov" && t.starts_with("mov r11, rsp"))
           score += 1;
         else if (m == "lea" && t.starts_with("lea rsp, "))
           score += 1;
+        else if (m == "lea" && (t.starts_with("lea rbp, qword ptr [rsp") || t.starts_with("lea ebp, dword ptr [esp")))
+          score += 2; // MSVC frame pointer into the frame
       }
       prev = t.str();
+      // evidence is a run from the first instruction: register moves may
+      // sit in it (arguments kept), anything else ends it (bytes before a
+      // function, such as an XFG hash, decode to a few junk instructions
+      // that run into its prologue)
+      if (score == before && !((m == "mov" || m == "movaps") && !t.contains('[')))
+        break;
       if (in.endsFlow() || in.kind == Insn::Kind::Call)
         break;
       a += in.length;
@@ -991,7 +1035,8 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
       it->second = s;
     if (fresh)
       known.starts.insert(a);
-    if (s == FunctionSource::Seed || s == FunctionSource::EhFrame || s == FunctionSource::Call)
+    if (s == FunctionSource::Seed || s == FunctionSource::EhFrame || s == FunctionSource::Guard ||
+        s == FunctionSource::Call)
       known.trusted.insert(a);
     return fresh;
   };
@@ -1000,6 +1045,8 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
   for (auto &[a, s] : seeds)
     if (img.isExecutable(a))
       addStart(a, s);
+  for (uint64_t a : img.guardFunctions())
+    addStart(a, FunctionSource::Guard);
   if (opts.ehFrame)
     for (auto &[a, e] : ehFrameRanges(img)) {
       addStart(a, FunctionSource::EhFrame);
@@ -1174,15 +1221,20 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
     {
       std::vector<uint64_t> probe;
       for (auto &c : cands)
-        if (codeRefs.count(c.first) && covered(cov, c.first))
+        if (covered(cov, c.first))
           probe.push_back(c.first);
       std::sort(probe.begin(), probe.end());
       std::lock_guard<std::mutex> g(mu);
       if (!probe.empty())
-        for (auto &[a, w] : walks)
-          for (auto it = std::lower_bound(probe.begin(), probe.end(), a); it != probe.end() && *it < w.end; ++it)
+        for (auto &[a, w] : walks) {
+          if (w.insns.empty())
+            continue;
+          // from its lowest instruction: walks also jump backwards
+          for (auto it = std::lower_bound(probe.begin(), probe.end(), w.insns.front());
+               it != probe.end() && *it < w.end; ++it)
             if (std::binary_search(w.insns.begin(), w.insns.end(), *it))
               insnStarts.insert(*it);
+        }
     }
     std::atomic<size_t> next{0};
     std::vector<std::thread> ts;
@@ -1197,16 +1249,23 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
           // A function taken by address in code (lea) that starts after a
           // ret/jmp: a neighbour's walk may have reached it by a shared
           // tail; only its own walk must be clean.
-          const bool strong = codeRefs.count(a) && walker.afterFlowEnd(a);
-          if (covered(cov, a) && !(strong && insnStarts.count(a)))
+          // (also a real prologue right after a ret/jmp/padding that some
+          // walk reached by a jump it did not know to be a tail call)
+          const bool strong = (codeRefs.count(a) || walker.prologueScore(a) >= 3) && walker.afterFlowEnd(a);
+          const bool inside = covered(cov, a);
+          if (inside && !(strong && insnStarts.count(a)))
             continue;
-          if (strong) {
+          // inside known code, or taken by lea: accepted on a clean walk of
+          // its own (no overlap or score test); others validate as usual
+          if (inside || (strong && codeRefs.count(a))) {
             Walk w = walker.walk(a, snap);
             if (!w.bad && !w.truncated && w.instructions && (w.returns || !w.tailCalls.empty())) {
               out[i] = std::move(w);
               forced[i] = 1;
+              continue;
             }
-            continue;
+            if (inside)
+              continue;
           }
           Walk w = walker.walk(a, snap, &cov);
           if (w.bad || w.truncated || w.instructions == 0)
@@ -1224,8 +1283,8 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
             continue;
           // evidence: prologue, alignment, references
           int s = w.score;
-          if (img.arch() != BinaryImage::Arch::AArch64 ? a % 16 == 0 : walker.afterFlowEnd(a))
-            s += 1; // x86 functions are aligned, labels mostly not; AArch64 ones follow a ret
+          if ((img.arch() != BinaryImage::Arch::AArch64 && a % 16 == 0) || walker.afterFlowEnd(a))
+            s += 1; // functions are aligned or follow a ret/jmp/padding (MSVC packs them)
           auto rc = refCount.find(a);
           if (rc != refCount.end())
             s += std::min(3u, rc->second);
@@ -1347,12 +1406,18 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
           uint64_t p = a;
           for (unsigned pad; p < gapEnd && (pad = walker.paddingAt(p));)
             p += pad;
+          // padding up to covered code: its first byte may be a function
+          // a walk ran into
+          if (p == gapEnd && p > a && nx != cov.end() && p == nx->first)
+            gapCands.push_back({p, FunctionSource::Prologue});
+          // after padding also the next 16-aligned address (an XFG type
+          // hash sits in the 8 bytes before a function)
+          if (!walker.isA64() && p % 16 && ((p + 15) & ~uint64_t(15)) < gapEnd)
+            gapCands.push_back({(p + 15) & ~uint64_t(15), FunctionSource::Prologue});
           // the first non-padding byte, then (linear sweep) each address
           // after a flow-ending instruction and its padding
-          unsigned tries = 0;
-          for (uint64_t c = p; c < gapEnd && tries < 64;) {
+          for (uint64_t c = p; c < gapEnd;) {
             gapCands.push_back({c, FunctionSource::Prologue});
-            ++tries;
             uint64_t q = c;
             bool found = false;
             for (unsigned n = 0; q < gapEnd && n < 4096; ++n) {
@@ -1370,8 +1435,8 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
                 break;
               }
             }
-            if (!found)
-              break;
+            if (!found) // a long run without a flow end: go on from where it got
+              q = (q + 15) & ~uint64_t(15);
             c = q;
           }
           if (nx == cov.end())
@@ -1460,10 +1525,15 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
         if (re[i].bad || re[i].truncated)
           continue;
         bool took = false;
+        // A start the host reaches by a conditional branch or by falling
+        // into it is the host's own code (a shrink-wrapped body, a label).
+        // One it reaches only by jmp, right after a ret/jmp/padding, is a
+        // function it tail-calls.
+        std::unordered_set<uint64_t> cond(re[i].condTargets.begin(), re[i].condTargets.end());
         for (auto &r : re[i].ranges)
           for (auto it = std::lower_bound(weakStarts.begin(), weakStarts.end(), r.first);
                it != weakStarts.end() && *it < r.second; ++it)
-            if (*it != hosts[i]) {
+            if (*it != hosts[i] && (cond.count(*it) || !walker.afterFlowEnd(*it))) {
               drop.insert(*it);
               took = true;
             }

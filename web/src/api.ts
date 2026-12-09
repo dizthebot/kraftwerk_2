@@ -208,6 +208,16 @@ export interface CveResult {
   }[];
 }
 export interface RecentFile { path: string; name: string; format: string; opened: number; exists: boolean }
+/** A C++ class from RTTI (/api/rtti). */
+export interface RttiClass {
+  name: string;
+  decorated: string;
+  struct: boolean;
+  typeInfo?: Hex;
+  bases: { name: string; offset: number; virtual: boolean }[];
+  vtables: { addr: Hex; offset: number; locator?: Hex; forBase?: string; slots: [Hex, string][] }[];
+}
+
 export interface Xref { from: Hex; function: Hex; functionName: string; kind: string }
 export interface FunctionExtent { addr: Hex; end: Hex; name: string; instructions: Hex[] }
 
@@ -359,6 +369,7 @@ export const api = {
       .then((g) => { (g?.blocks ?? []).forEach((b: any) => noteInsns(b?.insns ?? [])); return g; }),
   functionAt: (addr: bigint) => req<FunctionExtent | null>('GET', `/api/function?addr=${hex(addr)}`),
   xrefs: (addr: bigint) => req<Xref[]>('GET', `/api/xrefs?addr=${hex(addr)}`),
+  rtti: () => req<RttiClass[]>('GET', '/api/rtti'),
   strings: (filter: string) =>
     req<[Hex, string, boolean][]>('GET', `/api/strings?filter=${encodeURIComponent(filter)}`),
   annotations: () => req<{ names: Record<Hex, string>; comments: Record<Hex, string> }>('GET', '/api/annotations'),

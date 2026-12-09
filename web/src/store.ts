@@ -326,7 +326,9 @@ export async function loadSession(session: SessionInfo | null) {
   pollLiftAll(); // a lift of all functions still running (page reloaded)
 }
 
-export async function refreshAnnotations() {
+/** Names and comments from the server; true if a name changed (the shown
+ *  lift was then reloaded). */
+export async function refreshAnnotations(): Promise<boolean> {
   const a = await api.annotations();
   const names = new Map(Object.entries(a.names).map(([k, v]) => [big(k), v]));
   const old = state.names;
@@ -342,6 +344,7 @@ export async function refreshAnnotations() {
     clearLiftCache();
     if (state.lift?.result) void liftCurrent(false);
   }
+  return renamed;
 }
 
 export async function refreshFunctions() {
@@ -800,26 +803,64 @@ export function argText(s: Summary | undefined): string {
 
 let namingTimer: number | undefined;
 let lastRenamed = -1;
+let lastNamingDone = -1;
+let namingListRefreshed = 0;
+const namingSeen = new Set<string>();
 
 /** Polls the agent's naming job; refreshes names as they arrive. */
 export function pollNaming() {
   window.clearTimeout(namingTimer);
   api.naming().then(async (n) => {
     setState({ naming: n });
-    if ((n.renamed ?? 0) + (n.variables ?? 0) !== lastRenamed) {
+    const native = !getState().session?.kind;
+    // Each result as it comes: its name goes into the function list and the
+    // names at once (from the job's log), then the shown lift is reloaded.
+    if (native && n.log) {
+      const fresh = new Map<string, string>();
+      for (const e of n.log) {
+        if (!e.addr || !e.name || e.skipped || e.kept || e.error) continue;
+        const key = `${e.addr}=${e.name}`;
+        if (namingSeen.has(key)) continue;
+        namingSeen.add(key);
+        fresh.set(big(e.addr).toString(), e.name);
+      }
+      if (fresh.size) {
+        setState((st) => {
+          const names = new Map(st.names);
+          for (const [k, v] of fresh) names.set(BigInt(k), v);
+          return {
+            names,
+            functions: st.functions.map((f) => {
+              const v = fresh.get(big(f.addr).toString());
+              return v ? { ...f, name: v, demangled: undefined } : f;
+            }),
+            annotationsVersion: st.annotationsVersion + 1,
+          };
+        });
+      }
+    }
+    const changed = (n.renamed ?? 0) + (n.variables ?? 0) !== lastRenamed || (n.done ?? 0) !== lastNamingDone;
+    if (changed) {
+      const varsChanged = (n.variables ?? 0) + (n.renamed ?? 0) !== lastRenamed;
       lastRenamed = (n.renamed ?? 0) + (n.variables ?? 0);
+      lastNamingDone = n.done ?? 0;
       if (getState().session?.kind === 'js') {
         await refreshJsView();
       } else if (getState().session?.kind === 'dex') {
         await refreshDexAnnotations();
       } else {
-        await refreshAnnotations();
-        await refreshFunctions();
-        await refreshSummaries();
-        reloadLift(); // new names (functions, variables) in the shown lift
+        // comments and the server's view of the names; the lift right away
+        const reloaded = await refreshAnnotations();
+        if (!reloaded && varsChanged) reloadLift(); // variables named in the shown lift
+        // the whole list (tags, sizes) and signatures less often
+        if (!n.running || Date.now() - namingListRefreshed > 3000) {
+          namingListRefreshed = Date.now();
+          void refreshFunctions();
+          void refreshSummaries();
+        }
       }
     }
-    if (n.running) namingTimer = window.setTimeout(pollNaming, 1000);
+    if (n.running) namingTimer = window.setTimeout(pollNaming, 400);
     else if (n.phase) setStatus(`naming ${n.phase}: ${n.renamed} renamed${n.variables ? `, ${n.variables} variables named` : ''}, ${n.failed} failed, ${n.skipped} skipped of ${n.total}${n.error ? ' — ' + n.error : ''}`);
   }).catch(() => {});
 }

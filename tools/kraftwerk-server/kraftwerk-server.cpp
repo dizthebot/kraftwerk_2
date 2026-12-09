@@ -899,10 +899,13 @@ bool openSession(const std::string &path, std::string &err) {
       state.liftAll->cancel = true;
   }
   // Build the indexes in the background so the first requests are fast.
+  // (each on its own: the listing waits for neither)
   std::thread([sp] {
     sp->functions();
-    sp->stringAt(0); // the string index the listing reads (a dump: seconds)
+    sp->prepareXrefs(); // string and data references (a dump: seconds)
   }).detach();
+  std::thread([sp] { sp->prepareStrings(); }).detach(); // a dump: seconds
+  std::thread([sp] { sp->rtti(); }).detach();           // C++ classes
   return true;
 }
 
@@ -4202,6 +4205,35 @@ void addRoutes(httplib::Server &svr) {
       arr.push_back(std::move(o));
     }
     sendJson(res, json::Object{{"exports", std::move(arr)}});
+  });
+
+  // C++ classes from RTTI: bases and vtables with their functions.
+  svr.Get("/api/rtti", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto r = s->rtti();
+    json::Array arr;
+    for (const service::RttiClass &c : r->classes) {
+      json::Array bases, tables;
+      for (const service::RttiBase &b : c.bases)
+        bases.push_back(json::Object{{"name", b.name}, {"offset", b.mdisp}, {"virtual", b.isVirtual()}});
+      for (const service::RttiVtable &v : c.vtables) {
+        json::Array slots;
+        for (uint64_t f : v.slots)
+          slots.push_back(json::Array{hex(f), s->displayName(f)});
+        json::Object t{{"addr", hex(v.addr)}, {"offset", int64_t(v.offset)}, {"slots", std::move(slots)}};
+        if (v.locator)
+          t["locator"] = hex(v.locator);
+        if (!v.forBase.empty())
+          t["forBase"] = v.forBase;
+        tables.push_back(std::move(t));
+      }
+      json::Object o{{"name", c.name}, {"decorated", c.decorated}, {"struct", c.isStruct},
+                     {"bases", std::move(bases)}, {"vtables", std::move(tables)}};
+      if (c.typeInfo)
+        o["typeInfo"] = hex(c.typeInfo);
+      arr.push_back(std::move(o));
+    }
+    sendJson(res, std::move(arr));
   });
 
   svr.Get("/api/strings", [](const httplib::Request &req, httplib::Response &res) {

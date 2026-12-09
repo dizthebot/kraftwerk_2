@@ -12,6 +12,7 @@ import { HexPane } from './components/HexPane';
 import { OutputPane } from './components/OutputPane';
 import { AgentPane } from './components/AgentPane';
 import { StringsPane, XrefsPane } from './components/SmallPanes';
+import { ClassesPane } from './components/ClassesPane';
 import { Dialogs } from './components/Dialogs';
 import { PatchPane } from './components/PatchPane';
 import { GraphPane } from './components/GraphPane';
@@ -29,6 +30,7 @@ import { CveDiffPopup } from './components/CveBubble';
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
   strings: () => <StringsPane />,
+  classes: () => <ClassesPane />,
   disasm: () => <DisasmPane />,
   hex: () => <HexPane />,
   xrefs: () => <XrefsPane />,
@@ -51,6 +53,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'graph', title: 'Graph', place: () => ({ referencePanel: 'disasm', direction: 'within' }) },
   { id: 'functions', title: 'Functions', place: () => ({ referencePanel: 'disasm', direction: 'left' }) },
   { id: 'strings', title: 'Strings', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
+  { id: 'classes', title: 'Classes', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'imports', title: 'Imports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'exports', title: 'Exports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'sections', title: 'Sections', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
@@ -92,6 +95,7 @@ function defaultLayout(a: DockviewApi) {
   a.addPanel({ id: 'types', component: 'types', title: 'Types', position: { referencePanel: 'disasm', direction: 'within' } });
   a.addPanel({ id: 'functions', component: 'functions', title: 'Functions', position: { referencePanel: 'disasm', direction: 'left' }, initialWidth: 280 });
   a.addPanel({ id: 'strings', component: 'strings', title: 'Strings', position: { referencePanel: 'functions', direction: 'within' } });
+  a.addPanel({ id: 'classes', component: 'classes', title: 'Classes', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'imports', component: 'imports', title: 'Imports', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'exports', component: 'exports', title: 'Exports', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'sections', component: 'sections', title: 'Sections', position: { referencePanel: 'functions', direction: 'within' } });

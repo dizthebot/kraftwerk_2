@@ -1018,3 +1018,24 @@ stay unfound; Mach-O `__unwind_info` and PE32 have no seeds of their own beyond 
 - ~~Reuse SiMBA or reimplement?~~ Settled: SiMBA is the user's project; it is reused as a library (`SiMBACore`), with the MLIR-specific slicing in Kraftwerk.
 - ~~Public or private repo?~~ Private for now; the blog calls it "opening soon". Ask the user when to open it.
 - Is equality saturation fast enough on 300+-node trees?
+
+## C++ RTTI, responsive dumps (2026-12-09)
+
+- `lib/Service/Rtti.cpp` (`parseRtti`, `buildRttiInfo`): MSVC RTTI without
+  symbols (complete object locators found by their self RVA on x64, by a
+  decorated type descriptor on x86; class hierarchy descriptors give bases
+  with offsets; secondary vftables matched to their base by offset; type
+  descriptors without vftables from the ".?A" names) and Itanium from
+  `_ZTI`/`_ZTV` symbols (`__si`/`__vmi_class_type_info` bases, vtable groups).
+  `Session::rtti()` caches it per image; `nameAt` labels vftables,
+  locators and type descriptors (`Foo::vftable`, `Foo::vftable_for_Base`).
+  Agent tool `cpp_classes` (filter, slots, `function` = which vtable slots
+  hold it), `/api/rtti`, Studio "Classes" pane (in the pane menu; saved
+  layouts don't get it automatically). Test: `test/Service/rtti.test`
+  (PE x64, PE x86, ELF). A 120 MB game dump: 3,590 classes in 0.15 s.
+- Opening a large dump no longer blocks the listing: the string, xref and
+  RTTI indexes build in background threads without holding `indexMu`
+  while they scan (xrefs in parallel); the listing only try-locks them.
+  `listingBefore` falls back to the best decode and `db` bytes when no
+  decode ends exactly at the address (filler before a function decoding
+  across its start made scrolling up return nothing after seconds).

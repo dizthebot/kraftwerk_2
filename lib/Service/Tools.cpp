@@ -22,6 +22,7 @@
 #include "simba/Core.h"
 #endif
 
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -1417,6 +1418,70 @@ std::vector<Tool> makeTools() {
                  }
                  return out;
                }});
+  t.push_back({"cpp_classes",
+               "C++ classes from the binary's RTTI (MSVC complete object locators and type descriptors, "
+               "found without symbols; Itanium typeinfo and vtable symbols): their bases with offsets and "
+               "their vtables with the virtual function in each slot. With `function`: the classes and "
+               "slots whose vtables hold that function (what a virtual function overrides).",
+               schema({{"filter", prop("string", "only classes whose name contains this (case ignored)")},
+                       {"function", prop("string", "address or name of a function: the vtable slots holding it")},
+                       {"slots", prop("boolean", "list each vtable's functions (default true with a filter)")},
+                       {"limit", prop("integer", "classes at most (default 100)")}},
+                      {}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 auto r = ctx.session.rtti();
+                 if (r->classes.empty())
+                   return std::string("No RTTI in this binary.");
+                 std::string out;
+                 if (auto fn = a.getString("function")) {
+                   auto addr = ctx.session.addressOf(fn->str());
+                   if (!addr)
+                     return "Unknown function: " + fn->str();
+                   auto it = r->slotsOf.find(*addr);
+                   if (it == r->slotsOf.end())
+                     return ctx.session.displayName(*addr) + " is in no vtable.";
+                   out = ctx.session.displayName(*addr) + " is virtual in:\n";
+                   for (const service::RttiInfo::Slot &sl : it->second) {
+                     const service::RttiClass &c = r->classes[sl.cls];
+                     const service::RttiVtable &v = c.vtables[sl.vtable];
+                     out += "  " + c.name + " slot " + std::to_string(sl.slot) + " of vtable " + hex(v.addr) +
+                            (v.offset ? " at +" + std::to_string(v.offset) : "") +
+                            (v.forBase.empty() ? "" : " for " + v.forBase) + "\n";
+                   }
+                   return out;
+                 }
+                 std::string filter = llvm::StringRef(argStr(a, "filter", "")).lower();
+                 bool slots = argBool(a, "slots", !filter.empty());
+                 int64_t limit = a.getInteger("limit").value_or(100);
+                 size_t shown = 0, matched = 0;
+                 for (const service::RttiClass &c : r->classes) {
+                   if (!filter.empty() && llvm::StringRef(c.name).lower().find(filter) == std::string::npos)
+                     continue;
+                   if (int64_t(matched++) >= limit)
+                     continue;
+                   ++shown;
+                   out += (c.isStruct ? "struct " : "class ") + c.name;
+                   if (c.typeInfo)
+                     out += " (type info " + hex(c.typeInfo) + ")";
+                   if (!c.bases.empty()) {
+                     out += " : ";
+                     for (size_t i = 0; i < c.bases.size(); ++i)
+                       out += (i ? ", " : "") + std::string(c.bases[i].isVirtual() ? "virtual " : "") +
+                              c.bases[i].name + (c.bases[i].mdisp ? "@+" + std::to_string(c.bases[i].mdisp) : "");
+                   }
+                   out += "\n";
+                   for (const service::RttiVtable &v : c.vtables) {
+                     out += "  vtable " + hex(v.addr) + (v.offset ? " at +" + std::to_string(v.offset) : "") +
+                            (v.forBase.empty() ? "" : " for " + v.forBase) + ", " +
+                            std::to_string(v.slots.size()) + " slots\n";
+                     if (slots)
+                       for (size_t i = 0; i < v.slots.size(); ++i)
+                         out += "    [" + std::to_string(i) + "] " + hex(v.slots[i]) + " " +
+                                llvm::demangle(ctx.session.displayName(v.slots[i])) + "\n";
+                   }
+                 }
+                 return llvm::formatv("{0} classes ({1} match, {2} shown)\n", r->classes.size(), matched, shown).str() + out;
+               }});
   t.push_back({"discover_functions",
                "Find the binary's functions and their extents (also in stripped code): seeds from "
                "symbols, .pdata and .eh_frame, the call graph closed in parallel (jump tables followed, "
@@ -1426,13 +1491,16 @@ std::vector<Tool> makeTools() {
                        {"gaps", prop("boolean", "candidates at the starts of gaps between known code (default true)")},
                        {"eh_frame", prop("boolean", "seed from .eh_frame (default true)")},
                        {"threads", prop("integer", "worker threads (default: all cores)")},
-                       {"list", prop("boolean", "list every function found (default: a summary)")}},
+                       {"list", prop("boolean", "list every function found (default: a summary)")},
+                       {"entry_only", prop("boolean", "seed only from the entry point and exports, not stored "
+                                                      "(to measure the analysis; default false)")}},
                       {}),
                [](ToolContext &ctx, const json::Object &a) {
                  DiscoveryOptions o;
                  o.pointers = argBool(a, "pointers", true);
                  o.gaps = argBool(a, "gaps", true);
                  o.ehFrame = argBool(a, "eh_frame", true);
+                 o.entryOnly = argBool(a, "entry_only", false);
                  if (auto n = a.getInteger("threads"))
                    o.threads = unsigned(std::max<int64_t>(0, *n));
                  auto t0 = std::chrono::steady_clock::now();

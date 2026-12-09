@@ -17,6 +17,7 @@
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/FunctionDiscovery.h"
+#include "kraftwerk/Service/Rtti.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/Support/Error.h"
@@ -124,6 +125,10 @@ public:
 
   //===--- Names and comments -----------------------------------------===//
   std::string nameAt(uint64_t addr) const; // empty if none
+  /// C++ classes from the image's RTTI (parsed on first use; opening a
+  /// binary parses it in the background). nameAt labels their vftables and
+  /// type descriptors once it is there.
+  std::shared_ptr<const service::RttiInfo> rtti();
   std::string displayName(uint64_t addr) const; // name or sub_ADDR
   std::optional<uint64_t> addressOf(const std::string &nameOrHex) const;
   void setName(uint64_t addr, const std::string &name);
@@ -353,7 +358,18 @@ public:
   std::vector<Xref> xrefsTo(uint64_t addr);
   std::vector<StringRefInfo> strings(); // printable runs of >= 5 chars
   /// The string starting at `addr`, if one was detected there.
-  std::optional<StringRefInfo> stringAt(uint64_t addr);
+  /// The detected string at `addr`. With `wait` false it does not build
+  /// the index (seconds on a dump): nullopt until prepareStrings is done
+  /// (for the listing; lifts wait).
+  std::optional<StringRefInfo> stringAt(uint64_t addr, bool wait = true);
+  /// Builds the string index without holding the index lock while it
+  /// scans (opening a binary runs it in the background).
+  void prepareStrings();
+
+private:
+  std::vector<StringRefInfo> scanStrings();
+
+public:
   /// True if some instruction references `addr` RIP-relatively.
   bool hasDataRef(uint64_t addr);
 
@@ -410,9 +426,25 @@ private:
 
   std::mutex indexMu;
   bool functionsBuilt = false, xrefsBuilt = false, stringsBuilt = false;
+  bool stringsScanning = false; // prepareStrings is scanning (the listing does not wait)
+  mutable std::mutex rttiMu;
+  mutable std::shared_ptr<const service::RttiInfo> rttiCache;
+  mutable std::shared_ptr<const BinaryImage> rttiImage; // the image rttiCache is of
+  /// The parse; with `wait` false nullopt while another thread builds it.
+  std::shared_ptr<const service::RttiInfo> rttiFor(bool wait) const;
   std::vector<FunctionInfo> funcs;
   std::map<uint64_t, std::vector<Xref>> xrefs;
-  void addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched);
+  void addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
+                  std::map<uint64_t, std::vector<Xref>> *into = nullptr);
+  /// The cross references of `fs`, computed in parallel without locks.
+  std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs);
+
+public:
+  /// Builds the cross-reference index; the function walks run without the
+  /// index lock (opening a binary runs it in the background).
+  void prepareXrefs();
+
+private:
   static void sortXrefs(std::vector<Xref> &v);
   std::vector<StringRefInfo> strs;
   std::map<uint64_t, size_t> strIndex; // addr -> index in strs

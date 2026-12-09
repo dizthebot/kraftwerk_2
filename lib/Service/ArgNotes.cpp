@@ -308,7 +308,7 @@ std::string note(Session &s, const PrototypeDB &db, const CallInfo &ci, size_t i
     if (unsigned unit = t.pointer ? argnotes::charPointer(db.library(), t.spelling) : 0)
       if (auto str = argnotes::cString(*s.image(), *addr, unit))
         return name + " = " + (unit == 2 ? "L" : "") + quoted(*str);
-    if (auto str = s.stringAt(*addr))
+    if (auto str = s.stringAt(*addr, false)) // the listing does not wait for the index
       return name + " = " + (str->wide ? "L" : "") + quoted(str->text);
     std::string n = s.nameAt(*addr);
     if (!n.empty())

@@ -256,6 +256,8 @@ public:
 
   std::optional<uint64_t> symbolAddress(llvm::StringRef name) const;
   std::optional<std::string> symbolAt(uint64_t addr) const;
+  /// Every symbol (address, name), sorted by address.
+  const std::vector<std::pair<uint64_t, std::string>> &symbolList() const { return byAddr; }
   uint64_t entryPoint() const { return entry; }
   /// Known function starts in executable sections, sorted and unique: ELF
   /// static and dynamic function symbols; PE exports, non-chained .pdata
@@ -270,6 +272,9 @@ public:
   /// PE x64: the address of the UNWIND_INFO of the .pdata entry that
   /// starts at `func`, if there is one.
   std::optional<uint64_t> unwindInfoFor(uint64_t func) const;
+  /// PE: the Control Flow Guard function table of the load configuration
+  /// (every function whose address the program takes, /guard:cf).
+  std::vector<uint64_t> guardFunctions() const;
 
 private:
   static llvm::Expected<BinaryImage> loadBuffer(std::unique_ptr<llvm::MemoryBuffer> data,
@@ -289,6 +294,8 @@ private:
   std::vector<uint8_t> peHeaders;
   uint32_t peExceptionRVA = 0;
   uint32_t peExceptionSize = 0;
+  uint64_t peGuardTable = 0, peGuardCount = 0; // load config: GuardCFFunctionTable (VA), count
+  unsigned peGuardStride = 4;                  // RVA + the metadata bytes GuardFlags names
   struct VtableCache {
     std::once_flag once;
     std::vector<std::vector<uint64_t>> slots;

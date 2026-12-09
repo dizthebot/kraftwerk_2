@@ -42,6 +42,7 @@ namespace kraftwerk::service {
 enum class FunctionSource {
   Seed,      // symbol, export, entry point, .pdata, debug info, user
   EhFrame,   // an .eh_frame FDE
+  Guard,     // the PE Control Flow Guard function table
   Call,      // a direct call target
   Pointer,   // a code address in data or taken with lea
   Prologue,  // the start of a gap between known code
@@ -63,6 +64,9 @@ struct DiscoveryOptions {
   bool pointers = true;       // code addresses in data and lea operands
   bool gaps = true;           // validated gap starts
   unsigned maxInstructions = 50000; // per function walk
+  /// Seeds only from the entry point and exports (no symbols, .pdata,
+  /// debug info, unwind info): measures the analysis against them.
+  bool entryOnly = false;
 };
 
 struct DiscoveryProgress {

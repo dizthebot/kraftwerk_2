@@ -5,6 +5,7 @@
 #include "kraftwerk/Support/MiniDump.h"
 #include "kraftwerk/Support/Copyright.h"
 #include <atomic>
+#include <thread>
 #include "llvm/Support/FileSystem.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Target/BPF/BTF.h"
@@ -162,7 +163,7 @@ llvm::Error Session::attachMemoryDump(const std::string &path) {
   }
   setExtra("memoryDump", llvm::formatv("{0}", llvm::json::Value(path)).str());
   std::lock_guard<std::mutex> g(indexMu);
-  functionsBuilt = xrefsBuilt = stringsBuilt = false;
+  functionsBuilt = xrefsBuilt = stringsBuilt = stringsScanning = false;
   return llvm::Error::success();
 }
 
@@ -182,7 +183,7 @@ llvm::Expected<LoaderRun> Session::runLoader(const EmulateOptions &opts,
     imageState = 1; // summaries of the emulated state are kept apart
   }
   std::lock_guard<std::mutex> g(indexMu);
-  functionsBuilt = xrefsBuilt = stringsBuilt = false;
+  functionsBuilt = xrefsBuilt = stringsBuilt = stringsScanning = false;
   return run;
 }
 
@@ -207,7 +208,27 @@ std::string Session::nameAt(uint64_t addr) const {
     return *s;
   if (auto imp = img->importAt(addr))
     return "__imp_" + *imp;
+  // (not while another thread parses it: no label then)
+  if (auto r = rttiFor(false))
+    if (auto it = r->labels.find(addr); it != r->labels.end())
+      return it->second;
   return "";
+}
+
+std::shared_ptr<const service::RttiInfo> Session::rtti() { return rttiFor(true); }
+
+std::shared_ptr<const service::RttiInfo> Session::rttiFor(bool wait) const {
+  auto img = image();
+  std::unique_lock<std::mutex> g(rttiMu, std::defer_lock);
+  if (wait)
+    g.lock();
+  else if (!g.try_lock())
+    return nullptr;
+  if (!rttiCache || rttiImage != img) {
+    rttiCache = std::make_shared<const service::RttiInfo>(service::buildRttiInfo(*img));
+    rttiImage = img;
+  }
+  return rttiCache;
 }
 
 std::string Session::displayName(uint64_t addr) const {
@@ -837,7 +858,7 @@ void Session::openDatabase() {
     f.end = uint64_t(sqlite3_column_int64(st, 1));
     f.instructions = unsigned(sqlite3_column_int64(st, 2));
     std::string src = text(st, 3);
-    for (FunctionSource k : {FunctionSource::Seed, FunctionSource::EhFrame, FunctionSource::Call,
+    for (FunctionSource k : {FunctionSource::Seed, FunctionSource::EhFrame, FunctionSource::Guard, FunctionSource::Call,
                              FunctionSource::Pointer, FunctionSource::Prologue})
       if (src == functionSourceName(k))
         f.source = k;
@@ -1072,6 +1093,16 @@ std::vector<DiscoveredFunction> Session::discoverFunctions(const DiscoveryOption
                                                            DiscoveryProgress *progress) {
   auto img = image();
   std::vector<std::pair<uint64_t, FunctionSource>> seeds;
+  if (opts.entryOnly) {
+    if (img->entryPoint())
+      seeds.push_back({img->entryPoint(), FunctionSource::Seed});
+    for (const BinaryImage::Export &e : img->exports())
+      if (e.addr)
+        seeds.push_back({e.addr, FunctionSource::Seed});
+    DiscoveryOptions o = opts;
+    o.ehFrame = false;
+    return kraftwerk::service::discoverFunctions(*img, disasm, seeds, o, progress); // not stored
+  }
   for (uint64_t a : img->functions())
     seeds.push_back({a, FunctionSource::Seed});
   if (auto layer = debugLayer())
@@ -1242,12 +1273,14 @@ std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
 
 /// The references from one function's code into `xrefs` (unsorted; the
 /// targets it touched in `touched`). Caller holds indexMu.
-void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched) {
+void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
+                         std::map<uint64_t, std::vector<Xref>> *into) {
   auto img = image();
   bool a64 = img->arch() == BinaryImage::Arch::AArch64;
   auto mapped = [&](uint64_t t) { return !img->bytesAt(t).empty(); };
+  std::map<uint64_t, std::vector<Xref>> &dst = into ? *into : xrefs;
   auto add = [&](uint64_t to, Xref x) {
-    xrefs[to].push_back(x);
+    dst[to].push_back(x);
     if (touched)
       touched->insert(to);
   };
@@ -1322,11 +1355,48 @@ void Session::buildXrefs() {
   if (xrefsBuilt)
     return;
   buildFunctions();
-  xrefs.clear();
-  for (const FunctionInfo &f : funcs)
-    addXrefsOf(f, nullptr);
-  for (auto &[t, v] : xrefs)
+  xrefs = computeXrefs(funcs);
+  xrefsBuilt = true;
+}
+
+std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs) {
+  unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  std::vector<std::map<uint64_t, std::vector<Xref>>> parts(n);
+  std::atomic<size_t> next{0};
+  std::vector<std::thread> ts;
+  for (unsigned t = 0; t < n; ++t)
+    ts.emplace_back([&, t] {
+      for (size_t i; (i = next.fetch_add(64)) < fs.size();)
+        for (size_t j = i; j < std::min(fs.size(), i + 64); ++j)
+          addXrefsOf(fs[j], nullptr, &parts[t]);
+    });
+  for (auto &t : ts)
+    t.join();
+  std::map<uint64_t, std::vector<Xref>> out = std::move(parts[0]);
+  for (unsigned t = 1; t < n; ++t)
+    for (auto &[to, v] : parts[t]) {
+      auto &d = out[to];
+      d.insert(d.end(), v.begin(), v.end());
+    }
+  for (auto &[t, v] : out)
     sortXrefs(v);
+  return out;
+}
+
+void Session::prepareXrefs() {
+  std::vector<FunctionInfo> fs;
+  {
+    std::lock_guard<std::mutex> g(indexMu);
+    if (xrefsBuilt)
+      return;
+    buildFunctions();
+    fs = funcs;
+  }
+  auto found = computeXrefs(fs);
+  std::lock_guard<std::mutex> g(indexMu);
+  if (xrefsBuilt || !functionsBuilt)
+    return; // built meanwhile, or the functions changed: the next use builds
+  xrefs = std::move(found);
   xrefsBuilt = true;
 }
 
@@ -1343,10 +1413,37 @@ std::vector<StringRefInfo> Session::strings() {
   return strs;
 }
 
+void Session::prepareStrings() {
+  {
+    std::lock_guard<std::mutex> g(indexMu);
+    if (stringsBuilt || stringsScanning)
+      return;
+    stringsScanning = true;
+  }
+  std::vector<StringRefInfo> found = scanStrings();
+  std::lock_guard<std::mutex> g(indexMu);
+  stringsScanning = false;
+  if (stringsBuilt)
+    return;
+  strs = std::move(found);
+  strIndex.clear();
+  for (size_t i = 0; i < strs.size(); ++i)
+    strIndex.emplace(strs[i].addr, i);
+  stringsBuilt = true;
+}
+
 void Session::buildStrings() {
   if (stringsBuilt)
     return;
-  strs.clear();
+  strs = scanStrings();
+  strIndex.clear();
+  for (size_t i = 0; i < strs.size(); ++i)
+    strIndex.emplace(strs[i].addr, i);
+  stringsBuilt = true;
+}
+
+std::vector<StringRefInfo> Session::scanStrings() {
+  std::vector<StringRefInfo> strs;
   auto img = image();
   auto printable = [](uint8_t c) {
     return (c >= 0x20 && c < 0x7f) || c == '\t' || c == '\n' || c == '\r';
@@ -1380,15 +1477,16 @@ void Session::buildStrings() {
     }
   }
   llvm::sort(strs, [](auto &x, auto &y) { return x.addr < y.addr; });
-  strIndex.clear();
-  for (size_t i = 0; i < strs.size(); ++i)
-    strIndex.emplace(strs[i].addr, i);
-  stringsBuilt = true;
+  return strs;
 }
 
-std::optional<StringRefInfo> Session::stringAt(uint64_t addr) {
+std::optional<StringRefInfo> Session::stringAt(uint64_t addr, bool wait) {
   // Not strings(): that copies every string (a dump has millions).
-  std::lock_guard<std::mutex> g(indexMu);
+  std::unique_lock<std::mutex> g(indexMu, std::defer_lock);
+  if (wait)
+    g.lock();
+  else if (!g.try_lock() || !stringsBuilt) // an index being built: not now
+    return std::nullopt;
   buildStrings();
   auto it = strIndex.find(addr);
   if (it == strIndex.end())
@@ -1447,37 +1545,73 @@ std::vector<Insn> Session::listingBefore(uint64_t addr, unsigned count) {
     addr = seg->addr + seg->bytes.size();
   }
   uint64_t span = std::max<uint64_t>(64, uint64_t(count) * (seg->executable ? 6 : 8));
+  // The first decode tried, for when none ends exactly at addr (bytes
+  // before a function that decode across its start: filler, an XFG hash).
+  std::vector<Insn> fallback;
+  bool exact = false; // fallback ends at addr
   for (unsigned grow = 0; grow < 4; ++grow, span *= 4) {
     uint64_t base = addr - std::min<uint64_t>(span, addr - seg->addr);
     // Variable-length code: some start lines up (x86 resynchronizes within
     // a few instructions); 4-byte code and data need one try.
     unsigned tries = base == seg->addr ? 1 : 16;
+    bool lined = false; // some decode ended at addr (but had too few items)
     for (unsigned t = 0; t < tries && base + t < addr; ++t) {
       auto items = listing(base + t, 1u << 20, addr);
       if (items.empty())
         continue;
       const Insn &last = items.back();
-      if (last.addr + last.length != addr)
+      if (last.addr + last.length != addr) {
+        if (!exact && (fallback.empty() || items.size() > fallback.size()))
+          fallback = std::move(items);
         continue;
+      }
       if (items.size() > count)
         items.erase(items.begin(), items.end() - count);
       if (items.size() >= count || base == seg->addr)
         return items;
+      lined = exact = true;
+      fallback = std::move(items); // the best so far if further back fails
       break; // too few items: look further back
     }
     if (base == seg->addr)
       break;
+    if (!lined && !fallback.empty())
+      break; // no alignment ends at addr: looking further back will not help
   }
-  return {};
+  // The fallback without the items that cross addr, the bytes up to addr
+  // as db items.
+  while (!fallback.empty() && fallback.back().addr + fallback.back().length > addr)
+    fallback.pop_back();
+  if (fallback.empty())
+    return {};
+  uint64_t end = fallback.back().addr + fallback.back().length;
+  for (uint64_t a = end; a < addr; ++a) {
+    llvm::ArrayRef<uint8_t> b = img->bytesAt(a);
+    if (b.empty())
+      break;
+    Insn d;
+    d.addr = a;
+    d.kind = Insn::Kind::Data;
+    d.length = 1;
+    d.mnemonic = "db";
+    d.text = llvm::formatv("db 0x{0:x-2}", b[0]).str();
+    d.bytes = {b[0]};
+    fallback.push_back(std::move(d));
+  }
+  if (fallback.size() > count)
+    fallback.erase(fallback.begin(), fallback.end() - count);
+  return fallback;
 }
 
 std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
                                    uint64_t stop) {
   auto img = image();
+  // The string index: not waited for while opening builds it in the
+  // background (or another index holds the lock), built here otherwise.
   {
-    // The string index, built before the lock below is taken.
-    std::lock_guard<std::mutex> g(indexMu);
-    buildStrings();
+    std::unique_lock<std::mutex> g(indexMu, std::try_to_lock);
+    if (g.owns_lock() && !stringsScanning)
+      buildStrings();
   }
   std::vector<Insn> out;
   const BinaryImage::Segment *seg = nullptr;
@@ -1492,10 +1626,14 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
   auto nextString = [&](uint64_t a) -> uint64_t {
     uint64_t next = ~0ull;
     {
-      std::lock_guard<std::mutex> g(indexMu);
-      auto it = strIndex.lower_bound(a);
-      if (it != strIndex.end())
-        next = it->first;
+      // not while an index is being built (the function index at open
+      // holds the lock for seconds): no strings then
+      std::unique_lock<std::mutex> g(indexMu, std::try_to_lock);
+      if (g.owns_lock()) {
+        auto it = strIndex.lower_bound(a);
+        if (it != strIndex.end())
+          next = it->first;
+      }
     }
     std::lock_guard<std::mutex> g(mu);
     auto it = userDataTypes.lower_bound(a);
@@ -1587,7 +1725,7 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
       continue;
     }
     // A detected string (in code only where referenced or asked for).
-    if (auto str = stringAt(a);
+    if (auto str = stringAt(a, false);
         str && (!seg->executable || a == addr || hasDataRef(a)) &&
         (str->wide ? 2 : 1) * str->text.size() <= avail &&
         !userItemIn(a, a + (str->wide ? 2 : 1) * (str->text.size() + 1))) {

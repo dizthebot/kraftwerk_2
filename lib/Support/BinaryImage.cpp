@@ -212,6 +212,20 @@ void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
       img.byAddr.push_back({base + rva, name.str()});
     img.funcs.push_back(base + rva);
   }
+  // The Control Flow Guard function table (read from memory later).
+  auto guard = [&](auto *lc) {
+    if (!lc || lc->Size < offsetof(std::remove_pointer_t<decltype(lc)>, GuardFlags) + 4)
+      return;
+    if (!lc->GuardCFFunctionTable || !lc->GuardCFFunctionCount || lc->GuardCFFunctionCount > 10000000)
+      return;
+    img.peGuardTable = lc->GuardCFFunctionTable;
+    img.peGuardCount = lc->GuardCFFunctionCount;
+    img.peGuardStride = 4 + ((uint32_t(lc->GuardFlags) >> 28) & 0xf);
+  };
+  if (coff.is64())
+    guard(coff.getLoadConfig64());
+  else
+    guard(coff.getLoadConfig32());
   const data_directory *dir = coff.getDataDirectory(COFF::EXCEPTION_TABLE);
   if (!dir || dir->Size == 0 || coff.getMachine() != COFF::IMAGE_FILE_MACHINE_AMD64)
     return;
@@ -246,6 +260,21 @@ void BinaryImage::addExceptionTableFunctions() {
     std::sort(funcs.begin(), funcs.end());
     funcs.erase(std::unique(funcs.begin(), funcs.end()), funcs.end());
   }
+}
+
+std::vector<uint64_t> BinaryImage::guardFunctions() const {
+  std::vector<uint64_t> out;
+  if (!peBase || !peGuardTable)
+    return out;
+  for (uint64_t i = 0; i < peGuardCount; ++i) {
+    ArrayRef<uint8_t> b = bytesAt(peGuardTable + i * peGuardStride);
+    if (b.size() < 4)
+      break;
+    uint64_t a = peBase + support::endian::read32le(b.data());
+    if (isExecutable(a))
+      out.push_back(a);
+  }
+  return out;
 }
 
 std::optional<uint64_t> BinaryImage::unwindInfoFor(uint64_t func) const {

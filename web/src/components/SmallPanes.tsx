@@ -48,17 +48,26 @@ export function XrefsPane() {
   const func = useStore((s) => s.func);
   useStore((s) => s.demangle); // names shown demangled
   const [rows, setRows] = useState<Xref[]>([]);
+  // the first request after opening waits for the cross-reference index
+  const [state, setLoad] = useState<'idle' | 'loading' | 'error'>('idle');
+  const [err, setErr] = useState('');
   const addr = target ?? (func ? big(func.addr) : null);
 
   useEffect(() => {
-    if (addr === null) { setRows([]); return; }
-    api.xrefs(addr).then(setRows).catch(() => setRows([]));
+    if (addr === null) { setRows([]); setLoad('idle'); return; }
+    let live = true;
+    setRows([]);
+    setLoad('loading');
+    api.xrefs(addr)
+      .then((r) => { if (live) { setRows(r); setLoad('idle'); } })
+      .catch((e: any) => { if (live) { setRows([]); setErr(String(e.message ?? e)); setLoad('error'); } });
+    return () => { live = false; };
   }, [addr]);
 
   return (
     <div className="pane">
       <div className="pane-header" style={{ color: 'var(--fg-dim)' }}>
-        {addr !== null ? <>References to <b style={{ color: 'var(--func)' }}>{shownName(displayName(addr))}</b> ({hex(addr)}) · {rows.length}</> : 'Press x in the disassembly'}
+        {addr !== null ? <>References to <b style={{ color: 'var(--func)' }}>{shownName(displayName(addr))}</b> ({hex(addr)}) · {state === 'loading' ? 'looking… (the first time indexes the binary)' : state === 'error' ? err : rows.length}</> : 'Press x in the disassembly'}
       </div>
       <div className="pane-body mono">
         <VirtualList count={rows.length} render={(i, style) => {
