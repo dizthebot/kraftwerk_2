@@ -982,6 +982,36 @@ unpacking, Studio view.
 4. **Signatures and types** (see docs/webui.md, "Prototypes from the platform headers"): 447 Qt5Core functions (was 498 before the vtable-slot unions of session 9) still look like they take all argument registers, internal functions whose code reaches indirect calls; devirtualizing vtable calls (object types from constructors, vtables from RTTI) would be the sound way. Virtual calls on `this` in methods of classes with an exported vftable are typed (slot prototype); other vtable calls need object types. Struct types: stack objects passed to known struct pointers and pointer parameters of a function's own prototype get field names; globals passed as struct pointers become named objects; C++ class layouts are in no header (they would have to come from analysis).
 5. **Housekeeping**: update the private design doc (still named Heber). Done: the remote (github.com/pgarba/kraftwerk, private); SiMBA `core-library` goes to the repo's `main` directly, no pull requests. `papers/` (a PDF the user put there) is untracked: ask before committing it.
 
+## Function discovery (2026-12-09)
+
+`lib/Service/FunctionDiscovery.cpp` (`Session::discoverFunctions`, tool `discover_functions`, `POST/GET/DELETE
+/api/discover`, Studio dialog on first open and under Analyze all ▾ → Find functions; the answer is kept in extra
+`discovery`, the result in table `discovered_functions`, which `buildFunctions` joins with its extents).
+Algorithm:
+- seeds: symbols, exports, .pdata, debug info, user functions and names, plus `.eh_frame` FDEs (their ranges bound
+  jumps and jump tables exactly);
+- the call graph is closed in parallel rounds. Each round walks against a snapshot of the known starts, with no locks.
+  Its call targets, tail-jump targets and padding-separated prologues are the next round. Walks whose span holds a
+  newer start are walked again;
+- the walk follows x86 jump tables (absolute, relative, MSVC image-relative) and AArch64 tables (absolute, and
+  ldrb/ldrh + adr base). Bounds come from cmp/ja (cmp/b.hi), deferred until the bounds check is decoded. A jump
+  across a trusted start, outside the FDE, or over padding to a prologue (thunks) is a tail call. A call of a
+  noreturn function ends the path: by name (`isNoReturnName`, imports and PLT), or by the fixpoint over walks with
+  no ret, which re-walks their callers;
+- candidates, in rounds until nothing is new:
+  - gap starts by linear sweep, after each flow end and its padding; validated by prologue score, alignment
+    (x86) or a preceding ret (AArch64), and references; candidate walks stop at known code;
+  - then code addresses in data and lea operands. A lea-taken address right after a ret/jmp may sit inside a
+    neighbour's walk (shared tails);
+- a prune pass drops weak starts (gap prologues, jump targets, table-like data pointers) that a trusted function's
+  walk takes in when it does not stop at them (shrink-wrapped prologues).
+Scores (stripped sqlite3, `test/Service/function-discovery.test` checks a small case of each):
+- clang and gcc with .eh_frame: recall 100%, about 5 extra starts, mostly crt code missing from the symbol truth;
+- no unwind tables: 99.1% recall, 7 extra;
+- libLLVM (120k functions): 3.6 s with unwind info; without it, 97.9% recall of the .eh_frame run in 9.7 s.
+Open: tiny leaf functions referenced from nowhere (`xor eax,eax; ret` that only a relocation-less table names)
+stay unfound; Mach-O `__unwind_info` and PE32 have no seeds of their own beyond symbols/.pdata.
+
 ## Open questions to settle with the user
 
 - Translate the Sail models automatically into TableGen specs, or use them only as a reference?

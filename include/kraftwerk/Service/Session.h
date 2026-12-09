@@ -16,6 +16,7 @@
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Service/Disassembler.h"
+#include "kraftwerk/Service/FunctionDiscovery.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/Support/Error.h"
@@ -149,6 +150,15 @@ public:
   /// database; its extent comes from walking its code (the end analysis).
   /// Nullopt if `addr` is not code.
   std::optional<FunctionInfo> createFunction(uint64_t addr);
+
+  /// Function discovery (FunctionDiscovery.h) over the image: seeded with
+  /// the known starts (symbols, .pdata, debug info, user functions). The
+  /// result replaces the previous one, is saved in the project database
+  /// and joins the function list with its extents.
+  std::vector<DiscoveredFunction> discoverFunctions(const DiscoveryOptions &opts,
+                                                    DiscoveryProgress *progress = nullptr);
+  /// The stored discovery result (empty if none ran).
+  std::vector<DiscoveredFunction> discoveredFunctions();
 
   /// Lift results kept in the project database (table lifts), keyed by the
   /// address and the lift's options. `deps` are the addresses whose names
@@ -384,6 +394,7 @@ private:
   void buildStrings(); // with indexMu held
   std::map<uint64_t, unsigned> userDataTypes;
   std::set<uint64_t> userFunctions;
+  std::map<uint64_t, DiscoveredFunction> discovered; // function discovery
   std::map<std::string, std::string> extras;
   /// Summaries by (convention, image state: 0 as loaded, 1 after the loader
   /// emulation) -> address.

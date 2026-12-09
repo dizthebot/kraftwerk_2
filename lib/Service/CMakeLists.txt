@@ -50,6 +50,7 @@ add_mlir_library(KraftwerkService
   ModelSession.cpp
   ModelTools.cpp
   Disassembler.cpp
+  FunctionDiscovery.cpp
   ${KRAFTWERK_FUNCTION_EMULATOR}
   LiftPipeline.cpp
   VMHandlers.cpp

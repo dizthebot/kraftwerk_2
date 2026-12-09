@@ -733,6 +733,8 @@ void Session::openDatabase() {
          " PRIMARY KEY(func, var));"
          "CREATE TABLE IF NOT EXISTS data_types(addr INTEGER PRIMARY KEY, size INTEGER);"
          "CREATE TABLE IF NOT EXISTS user_functions(addr INTEGER PRIMARY KEY);"
+         "CREATE TABLE IF NOT EXISTS discovered_functions(addr INTEGER PRIMARY KEY,"
+         " end INTEGER, insns INTEGER, source TEXT, noreturn INTEGER);"
          "CREATE TABLE IF NOT EXISTS lifts(key TEXT PRIMARY KEY, addr INTEGER,"
          " deps TEXT, json TEXT);"
          "CREATE TABLE IF NOT EXISTS extra(key TEXT PRIMARY KEY, json TEXT);"
@@ -826,6 +828,22 @@ void Session::openDatabase() {
   sqlite3_prepare_v2(db, "SELECT addr FROM user_functions", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
     userFunctions.insert(uint64_t(sqlite3_column_int64(st, 0)));
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db, "SELECT addr, end, insns, source, noreturn FROM discovered_functions", -1, &st,
+                     nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    DiscoveredFunction f;
+    f.addr = uint64_t(sqlite3_column_int64(st, 0));
+    f.end = uint64_t(sqlite3_column_int64(st, 1));
+    f.instructions = unsigned(sqlite3_column_int64(st, 2));
+    std::string src = text(st, 3);
+    for (FunctionSource k : {FunctionSource::Seed, FunctionSource::EhFrame, FunctionSource::Call,
+                             FunctionSource::Pointer, FunctionSource::Prologue})
+      if (src == functionSourceName(k))
+        f.source = k;
+    f.noReturn = sqlite3_column_int64(st, 4) != 0;
+    discovered[f.addr] = f;
+  }
   sqlite3_finalize(st);
   sqlite3_prepare_v2(db, "SELECT addr, size FROM data_types", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
@@ -1017,6 +1035,15 @@ void Session::buildFunctions() {
   for (uint64_t a : extra)
     if (img->isExecutable(a))
       addFunc(a);
+  // Function discovery's starts (exact extents set below).
+  std::map<uint64_t, DiscoveredFunction> disc;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    disc = discovered;
+  }
+  for (auto &[a, f] : disc)
+    if (img->isExecutable(a))
+      addFunc(a);
   // Direct call targets are functions too (stripped binaries know only
   // their entry point): closed over the call graph from the known starts.
   while (!callWork.empty() && funcs.size() < 500000) {
@@ -1025,6 +1052,12 @@ void Session::buildFunctions() {
     addFunc(c);
   }
   llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
+  // Discovery's extents know noreturn calls and jump tables.
+  for (FunctionInfo &f : funcs)
+    if (auto it = disc.find(f.addr); it != disc.end() && it->second.end > f.addr) {
+      f.size = it->second.end - f.addr;
+      f.instructions = it->second.instructions;
+    }
   if (layer)
     for (FunctionInfo &f : funcs)
       if (auto it = layer->byAddr.find(f.addr); it != layer->byAddr.end()) {
@@ -1033,6 +1066,65 @@ void Session::buildFunctions() {
           f.size = sym.size;
       }
   functionsBuilt = true;
+}
+
+std::vector<DiscoveredFunction> Session::discoverFunctions(const DiscoveryOptions &opts,
+                                                           DiscoveryProgress *progress) {
+  auto img = image();
+  std::vector<std::pair<uint64_t, FunctionSource>> seeds;
+  for (uint64_t a : img->functions())
+    seeds.push_back({a, FunctionSource::Seed});
+  if (auto layer = debugLayer())
+    for (const DebugImport::Symbol &sym : layer->imp->symbols)
+      if (sym.isFunction)
+        seeds.push_back({sym.addr, FunctionSource::Seed});
+  {
+    std::lock_guard<std::mutex> g(mu);
+    for (uint64_t a : userFunctions)
+      seeds.push_back({a, FunctionSource::Seed});
+  }
+  for (auto &[a, n] : names())
+    if (img->isExecutable(a))
+      seeds.push_back({a, FunctionSource::Seed});
+  std::vector<DiscoveredFunction> found = kraftwerk::service::discoverFunctions(*img, disasm, seeds, opts, progress);
+  if (progress && progress->cancel)
+    return found;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    discovered.clear();
+    for (const DiscoveredFunction &f : found)
+      discovered[f.addr] = f;
+  }
+  {
+    std::lock_guard<std::mutex> g(dbMu);
+    if (db) {
+      dbExec("BEGIN; DELETE FROM discovered_functions;");
+      sqlite3_stmt *st = nullptr;
+      sqlite3_prepare_v2(db, "INSERT INTO discovered_functions VALUES(?,?,?,?,?)", -1, &st, nullptr);
+      for (const DiscoveredFunction &f : found) {
+        sqlite3_bind_int64(st, 1, int64_t(f.addr));
+        sqlite3_bind_int64(st, 2, int64_t(f.end));
+        sqlite3_bind_int64(st, 3, int64_t(f.instructions));
+        sqlite3_bind_text(st, 4, functionSourceName(f.source), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 5, f.noReturn ? 1 : 0);
+        sqlite3_step(st);
+        sqlite3_reset(st);
+      }
+      sqlite3_finalize(st);
+      dbExec("COMMIT;");
+    }
+  }
+  std::lock_guard<std::mutex> g(indexMu);
+  functionsBuilt = xrefsBuilt = false;
+  return found;
+}
+
+std::vector<DiscoveredFunction> Session::discoveredFunctions() {
+  std::lock_guard<std::mutex> g(mu);
+  std::vector<DiscoveredFunction> out;
+  for (auto &[a, f] : discovered)
+    out.push_back(f);
+  return out;
 }
 
 std::optional<FunctionInfo> Session::createFunction(uint64_t addr) {

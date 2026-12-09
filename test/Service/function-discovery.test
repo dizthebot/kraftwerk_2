@@ -1,0 +1,21 @@
+# Function discovery (lib/Service/FunctionDiscovery.cpp) on stripped code:
+# every function of the unstripped build is found at its start, nothing
+# else is. With unwind tables the FDEs seed it; without them the call
+# graph, code pointers in data (the handler table) and prologues in the
+# gaps do. Jump table cases stay inside classify; fatal never returns.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/discovery/discovery.c -o %t/eh.so
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fno-asynchronous-unwind-tables -fno-unwind-tables -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/discovery/discovery.c -o %t/raw.so
+# RUN: llvm-nm --defined-only %t/eh.so > %t/eh.nm
+# RUN: llvm-nm --defined-only %t/raw.so > %t/raw.nm
+# RUN: llvm-strip %t/eh.so %t/raw.so
+# RUN: kraftwerk-server %t/eh.so --project-dir=%t --tool=discover_functions --tool-args='{"list":true}' > %t/eh.txt
+# RUN: kraftwerk-server %t/raw.so --project-dir=%t --tool=discover_functions --tool-args='{"list":true}' > %t/raw.txt
+# RUN: %python %S/../Inputs/discovery/compare.py %t/eh.nm %t/eh.txt | FileCheck %s --check-prefix=EH
+# RUN: %python %S/../Inputs/discovery/compare.py %t/raw.nm %t/raw.txt | FileCheck %s --check-prefix=RAW
+# RUN: FileCheck %s --check-prefix=NORET < %t/raw.txt
+# EH: missed 0 extra 0
+# EH: classify {{.*}} cases inside
+# RAW: missed 0 extra 0
+# RAW: classify {{.*}} cases inside
+# NORET: noreturn

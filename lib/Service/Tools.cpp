@@ -1417,6 +1417,47 @@ std::vector<Tool> makeTools() {
                  }
                  return out;
                }});
+  t.push_back({"discover_functions",
+               "Find the binary's functions and their extents (also in stripped code): seeds from "
+               "symbols, .pdata and .eh_frame, the call graph closed in parallel (jump tables followed, "
+               "calls of noreturn functions end a path), then code addresses in data and validated "
+               "prologues in the gaps between known code. The result is saved and joins the function list.",
+               schema({{"pointers", prop("boolean", "candidates from code addresses in data and lea (default true)")},
+                       {"gaps", prop("boolean", "candidates at the starts of gaps between known code (default true)")},
+                       {"eh_frame", prop("boolean", "seed from .eh_frame (default true)")},
+                       {"threads", prop("integer", "worker threads (default: all cores)")},
+                       {"list", prop("boolean", "list every function found (default: a summary)")}},
+                      {}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 DiscoveryOptions o;
+                 o.pointers = argBool(a, "pointers", true);
+                 o.gaps = argBool(a, "gaps", true);
+                 o.ehFrame = argBool(a, "eh_frame", true);
+                 if (auto n = a.getInteger("threads"))
+                   o.threads = unsigned(std::max<int64_t>(0, *n));
+                 auto t0 = std::chrono::steady_clock::now();
+                 std::vector<DiscoveredFunction> found = ctx.session.discoverFunctions(o);
+                 double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                 std::map<std::string, unsigned> bySource;
+                 unsigned noRet = 0;
+                 for (const DiscoveredFunction &f : found) {
+                   ++bySource[functionSourceName(f.source)];
+                   noRet += f.noReturn;
+                 }
+                 std::string out = llvm::formatv("{0} functions in {1:f2}s:", found.size(), secs).str();
+                 for (auto &[k, n] : bySource)
+                   out += " " + std::to_string(n) + " " + k + ",";
+                 out.pop_back();
+                 out += "; " + std::to_string(noRet) + " never return\n";
+                 if (argBool(a, "list", false))
+                   for (const DiscoveredFunction &f : found)
+                     out += hex(f.addr) + "-" + hex(f.end) + " " + functionSourceName(f.source) +
+                            (f.noReturn ? " noreturn" : "") + " " + ctx.session.displayName(f.addr) + "\n";
+                 if (ctx.emit)
+                   ctx.emit("reload", json::Object{});
+                 return out;
+               }});
+
   t.push_back({"lift",
                "Lift a function with Kraftwerk and return it in one view: "
                "c (pseudo C, what the user's Pseudo C window shows: the "

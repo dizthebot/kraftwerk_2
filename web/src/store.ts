@@ -5,8 +5,7 @@ import { useSyncExternalStore } from 'react';
 import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
-  type CveResult, type LiftAllStatus,
-} from './api';
+  type CveResult, type LiftAllStatus, type DiscoveryOptions, type DiscoveryStatus } from './api';
 import { demangledOf } from './demangle';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 import { loadJsSession, refreshJsView } from './components/JsPanes';
@@ -133,9 +132,10 @@ export interface State {
   importNames: Map<bigint, string>;
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
+  discovery: DiscoveryStatus | null;
   liftAll: LiftAllStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo'; addr?: bigint; word?: string };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string };
   /** Bumped when the user types change (the Types pane searches again). */
   typesVersion: number;
 }
@@ -194,6 +194,7 @@ let state: State = {
   importNames: new Map(),
   summaries: new Map(),
   analysis: null,
+  discovery: null,
   liftAll: null,
   naming: null,
   dialog: null,
@@ -297,6 +298,15 @@ export async function loadSession(session: SessionInfo | null) {
   const dbg = session.debugInfo;
   if (dbg?.kind === 'pdb' && (dbg.state === 'available' || dbg.state === 'missing'))
     setState({ dialog: { kind: 'debugInfo' } });
+  // The first open of a binary: offer function discovery (the answer is
+  // kept in the project, extra "discovery").
+  else {
+    try {
+      const d = await api.getExtra('discovery');
+      if (d === null && getState().dialog === null) setState({ dialog: { kind: 'discover' } });
+    } catch { /* ignore */ }
+  }
+  pollDiscovery(); // still running (page reloaded)
   // Restore the agent conversation for this binary.
   try {
     const saved = await api.getExtra('agent');
@@ -666,6 +676,39 @@ export function pollAnalysis() {
 }
 
 export function cancelAnalysis() { api.cancelAnalysis().catch(() => {}); }
+
+let discoveryTimer: number | undefined;
+
+/** Function discovery (lib/Service/FunctionDiscovery.cpp): every function's
+ *  start and extent, in the background; the function list and the
+ *  disassembly's function headers follow as it finishes. */
+export async function startDiscovery(o: DiscoveryOptions) {
+  try {
+    await api.discover(o);
+  } catch (e: any) {
+    setStatus(String(e.message ?? e));
+  }
+  pollDiscovery();
+}
+
+export function pollDiscovery() {
+  window.clearTimeout(discoveryTimer);
+  api.discovery().then(async (d) => {
+    const was = getState().discovery;
+    setState({ discovery: d.phase ? d : null });
+    if (d.running) {
+      discoveryTimer = window.setTimeout(pollDiscovery, 300);
+    } else if (was?.running) {
+      await refreshFunctions();
+      if (d.cancelled) { setStatus('Function discovery cancelled'); return; }
+      const by = Object.entries(d.bySource ?? {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join(', ');
+      setStatus(`Function discovery: ${d.found} functions in ${(d.seconds ?? 0).toFixed(2)}s (${by})` +
+                (d.noReturn ? `, ${d.noReturn} never return` : ''));
+    }
+  }).catch(() => {});
+}
+
+export function cancelDiscovery() { api.cancelDiscovery().catch(() => {}); }
 
 let liftAllTimer: number | undefined;
 let liftAllRefreshed = 0;

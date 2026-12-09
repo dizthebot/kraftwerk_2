@@ -178,6 +178,11 @@ export function Toolbar() {
             {analyzeOpen && (
               <div className="menu-panel" role="menu">
                 <div className="menu-title">Analyze all</div>
+                <div className="menu-item" role="menuitem" onClick={() => { setAnalyzeOpen(false); setState({ dialog: { kind: 'discover' } }); }}
+                     title="Find function starts and extents in the code: calls, tail calls, jump tables, unwind info, code pointers and prologues, in parallel">
+                  Find functions <span className="menu-hint">starts and extents</span>
+                </div>
+                <div className="menu-sep" />
                 <div className="menu-item" role="menuitem" onClick={() => { setAnalyzeOpen(false); startAnalysis(false); }}
                      title="Lift every function bottom-up over the call graph, in parallel, and record argument counts and return values">
                   Signatures <span className="menu-hint">args and returns</span>

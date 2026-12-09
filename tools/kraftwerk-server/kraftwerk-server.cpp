@@ -483,6 +483,18 @@ struct AgentConfig {
   std::string apiKey;
 };
 
+/// Function discovery over the whole binary (POST /api/discover).
+struct DiscoveryJob {
+  DiscoveryProgress progress;
+  std::atomic<bool> running{false};
+  std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+  double seconds = 0;
+  std::string summary; // when done: "N functions: ..."
+  json::Object bySource;
+  unsigned found = 0, noReturn = 0;
+  bool cancelled = false;
+};
+
 struct State {
   std::mutex mu;
   std::shared_ptr<Session> session;
@@ -498,6 +510,7 @@ struct State {
   ResultStore results;
   std::atomic<bool> agentCancel{false};
   std::shared_ptr<AnalysisProgress> analysis; // whole-binary analysis
+  std::shared_ptr<struct DiscoveryJob> discovery; // function discovery
   std::shared_ptr<LiftAllJob> liftAll;        // lifting every function
   std::shared_ptr<struct NamingJob> naming;   // agent naming of all functions
   std::shared_ptr<struct PatchJob> patch;      // recompiling into the binary
@@ -873,6 +886,10 @@ bool openSession(const std::string &path, std::string &err) {
   {
     std::lock_guard<std::mutex> g(state.mu);
     state.session = sp;
+    if (state.discovery) { // discovery of the file that was open
+      state.discovery->progress.cancel = true;
+      state.discovery = nullptr;
+    }
     state.model = nullptr;
     state.wasm = nullptr;
     state.dex = nullptr;
@@ -4793,6 +4810,82 @@ void addRoutes(httplib::Server &svr) {
     auto it = state.jobs.find(req.matches[1]);
     if (it != state.jobs.end())
       it->second->cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  // Function discovery (FunctionDiscovery.h): starts and extents of every
+  // function, in the background; the result joins the function list.
+  svr.Post("/api/discover", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    DiscoveryOptions o;
+    o.pointers = body->getBoolean("pointers").value_or(true);
+    o.gaps = body->getBoolean("gaps").value_or(true);
+    o.ehFrame = body->getBoolean("eh_frame").value_or(true);
+    o.threads = unsigned(std::max<int64_t>(0, body->getInteger("threads").value_or(0)));
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.discovery && state.discovery->running)
+      return sendError(res, "function discovery is already running", 409);
+    auto job = std::make_shared<DiscoveryJob>();
+    job->running = true;
+    state.discovery = job;
+    std::thread([s, job, o] {
+      std::vector<DiscoveredFunction> found = s->discoverFunctions(o, &job->progress);
+      job->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - job->started).count();
+      job->cancelled = job->progress.cancel;
+      std::map<std::string, unsigned> by;
+      for (const DiscoveredFunction &f : found) {
+        ++by[functionSourceName(f.source)];
+        job->noReturn += f.noReturn;
+      }
+      for (auto &[k, n] : by)
+        job->bySource[k] = n;
+      job->found = unsigned(found.size());
+      if (!job->cancelled) {
+        json::Object done{{"done", true}, {"functions", int64_t(found.size())}, {"seconds", job->seconds}};
+        s->setExtra("discovery", llvm::formatv("{0}", json::Value(std::move(done))).str());
+      }
+      job->running = false;
+    }).detach();
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/discover", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<DiscoveryJob> j;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      j = state.discovery;
+    }
+    if (!j)
+      return sendJson(res, json::Object{{"running", false}});
+    std::string phase;
+    {
+      std::lock_guard<std::mutex> g(j->progress.mu);
+      phase = j->progress.phase;
+    }
+    bool running = j->running;
+    double secs = running ? std::chrono::duration<double>(std::chrono::steady_clock::now() - j->started).count()
+                          : j->seconds;
+    json::Object o{{"running", running},
+                   {"phase", phase},
+                   {"functions", int64_t(j->progress.functions.load())},
+                   {"walked", int64_t(j->progress.walked.load())},
+                   {"seconds", secs}};
+    if (!running) {
+      o["found"] = int64_t(j->found);
+      o["noReturn"] = int64_t(j->noReturn);
+      o["bySource"] = json::Object(j->bySource);
+      o["cancelled"] = j->cancelled;
+    }
+    sendJson(res, std::move(o));
+  });
+
+  svr.Delete("/api/discover", [](const httplib::Request &, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.discovery)
+      state.discovery->progress.cancel = true;
     sendJson(res, json::Object{{"ok", true}});
   });
 

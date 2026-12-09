@@ -162,6 +162,12 @@ export interface LiftAllStatus {
   /** Seconds in the current phase (for the rate and the estimate). */
   phaseSeconds?: number;
 }
+export interface DiscoveryOptions { pointers: boolean; gaps: boolean; eh_frame: boolean; threads?: number }
+export interface DiscoveryStatus {
+  running: boolean; phase?: string; functions?: number; walked?: number; seconds?: number;
+  /** When done: the functions found, by where their start came from. */
+  found?: number; noReturn?: number; bySource?: Record<string, number>; cancelled?: boolean;
+}
 export interface AnalysisStatus { running: boolean; phase?: string; total?: number; done?: number; incomplete?: number; failed?: number; seconds?: number }
 export interface NamingStatus {
   running: boolean; phase?: string; current?: string; error?: string;
@@ -241,6 +247,9 @@ export const api = {
   analyze: (abi: string, redo = false, snapshot = false) => req<{ ok: boolean }>('POST', '/api/analyze', { abi, redo, snapshot }),
   analysis: () => req<AnalysisStatus>('GET', '/api/analyze'),
   cancelAnalysis: () => req<{ ok: boolean }>('DELETE', '/api/analyze'),
+  discover: (o: DiscoveryOptions) => req<{ ok: boolean }>('POST', '/api/discover', o),
+  discovery: () => req<DiscoveryStatus>('GET', '/api/discover'),
+  cancelDiscovery: () => req<{ ok: boolean }>('DELETE', '/api/discover'),
   liftAll: (o: LiftOptions) => req<{ ok: boolean }>('POST', '/api/liftall', o),
   liftAllStatus: () => req<LiftAllStatus>('GET', '/api/liftall'),
   cancelLiftAll: () => req<{ ok: boolean }>('DELETE', '/api/liftall'),
