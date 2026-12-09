@@ -295,7 +295,7 @@ json::Value insnJson(Session &s, const Insn &in,
                  {"kind", kinds[int(in.kind)]}};
   if (in.target) {
     o["target"] = hex(*in.target);
-    std::string n = s.nameAt(*in.target);
+    std::string n = s.shownNameAt(*in.target);
     if (!n.empty()) {
       putDemangled(o, "targetDemangled", n);
       o["targetName"] = std::move(n);
@@ -309,7 +309,7 @@ json::Value insnJson(Session &s, const Insn &in,
       o["refName"] = std::move(n);
     }
   }
-  std::string label = s.nameAt(in.addr);
+  std::string label = s.shownNameAt(in.addr);
   if (!label.empty()) {
     putDemangled(o, "labelDemangled", label);
     o["label"] = std::move(label);
@@ -394,7 +394,7 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
   LiftSetup out;
   LiftRequest lr;
   lr.addr = *addr;
-  lr.name = s->displayName(*addr);
+  lr.name = s->liftName(*addr);
   lr.abi = body->getString("abi").value_or("").str();
   lr.optimize = body->getBoolean("optimize").value_or(true);
   lr.resolve = body->getBoolean("resolve").value_or(false);
@@ -419,7 +419,7 @@ LiftSetup makeLiftSetup(const std::shared_ptr<Session> &s,
       std::lock_guard<std::mutex> g(deps->first);
       deps->second.insert(t);
     }
-    return s->nameAt(t);
+    return s->liftNameAt(t);
   };
   lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
   lr.virtualTarget = [s](uint64_t m, int64_t o) { return s->virtualTarget(m, o); };
@@ -2189,7 +2189,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     // Code for the model: the C view with exact call arguments.
     LiftRequest lr;
     lr.addr = a;
-    lr.name = s->displayName(a);
+    lr.name = s->liftName(a);
     lr.abi = s->defaultAbi();
     lr.resolve = true;
     lr.returnRax = true;
@@ -2198,7 +2198,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     lr.wantLLVMOpt = true;
     lr.cancel = &job->cancel;
     lr.callees = [s, conv](uint64_t t) { return s->summary(conv, t); };
-    lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
+    lr.nameOf = [s](uint64_t t) { return s->liftNameAt(t); };
     lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
     lr.virtualTarget = [s](uint64_t m, int64_t o) { return s->virtualTarget(m, o); };
     lr.thisClass = [s](uint64_t m, const std::vector<uint64_t> &v) { return s->thisClass(m, v); };
@@ -4771,6 +4771,55 @@ void addRoutes(httplib::Server &svr) {
       json::Object d = demangledNames(o);
       if (!d.empty())
         o["demangled"] = std::move(d);
+      // C++ (RTTI): links from the pseudo C to data: named vftables and
+      // type descriptors ("dataLinks": identifier -> address) and the
+      // vtable of the class `this` points to ("thisVftable": its address
+      // and pointer size, for this->vftable[i]).
+      if (std::shared_ptr<Session> cs = state.current())
+        if (json::Object *pc = o.getObject("pseudoC"))
+          if (auto text = pc->getString("text")) {
+            auto r = cs->rtti();
+            std::map<std::string, uint64_t> byIdent;
+            for (auto &[a, label] : r->labels)
+              byIdent.emplace(service::rttiIdentifier(label), a);
+            json::Object links;
+            llvm::StringRef t = *text;
+            for (size_t i = 0; i < t.size();) {
+              if (!(std::isalpha((unsigned char)t[i]) || t[i] == '_')) {
+                ++i;
+                continue;
+              }
+              size_t j = i;
+              while (j < t.size() && (std::isalnum((unsigned char)t[j]) || t[j] == '_'))
+                ++j;
+              std::string id = t.slice(i, j).str();
+              if (auto it = byIdent.find(id); it != byIdent.end())
+                links[id] = hex(it->second);
+              i = j;
+            }
+            if (!links.empty())
+              o["dataLinks"] = std::move(links);
+            // "(struct ns_Foo *this" in the header
+            size_t at = t.find(" *this");
+            size_t st = at == llvm::StringRef::npos ? at : t.take_front(at).rfind("struct ");
+            if (st != llvm::StringRef::npos) {
+              std::string cls = t.slice(st + 7, at).str();
+              for (const service::RttiClass &c : r->classes)
+                if (service::rttiIdentifier(c.name) == cls) {
+                  for (const service::RttiVtable &v : c.vtables)
+                    if (v.offset == 0) {
+                      auto img = cs->image();
+                      unsigned pb = img->arch() == BinaryImage::Arch::X86_32 ||
+                                            img->arch() == BinaryImage::Arch::ARM
+                                        ? 4
+                                        : 8;
+                      o["thisVftable"] = json::Object{{"addr", hex(v.addr)}, {"ptr", int64_t(pb)}};
+                      break;
+                    }
+                  break;
+                }
+            }
+          }
       // Debug info: "file.c:12" per pseudo C line (by its address).
       std::shared_ptr<Session> s = state.current();
       if (!s || !s->debugImport())

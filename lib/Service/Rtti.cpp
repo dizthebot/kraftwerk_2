@@ -384,5 +384,41 @@ RttiInfo service::buildRttiInfo(const BinaryImage &image) {
         r.slotsOf[v.slots[i]].push_back({ci, vi, i});
     }
   }
+  // Placeholder names: the most basic class holding the method, when every
+  // other holder derives from it; its slot there (the primary table first).
+  for (auto &[fn, slots] : r.slotsOf) {
+    const RttiInfo::Slot *best = nullptr;
+    for (const RttiInfo::Slot &s : slots) {
+      if (!best) {
+        best = &s;
+        continue;
+      }
+      const RttiClass &c = r.classes[s.cls], &b = r.classes[best->cls];
+      if (c.bases.size() < b.bases.size() ||
+          (s.cls == best->cls && c.vtables[s.vtable].offset < b.vtables[best->vtable].offset))
+        best = &s;
+    }
+    const RttiClass &intro = r.classes[best->cls];
+    bool family = true;
+    for (const RttiInfo::Slot &s : slots) {
+      const RttiClass &c = r.classes[s.cls];
+      if (s.cls == best->cls)
+        continue;
+      bool derives = false;
+      for (const RttiBase &b : c.bases)
+        derives |= b.name == intro.name;
+      if (!derives) {
+        family = false;
+        break;
+      }
+    }
+    // (a secondary table's slots: "Foo::Base_M1", apart from Foo's own)
+    if (family) {
+      const RttiVtable &v = intro.vtables[best->vtable];
+      std::string sub = v.offset == 0 ? "" : !v.forBase.empty() ? rttiIdentifier(v.forBase) + "_"
+                                                                : "at" + std::to_string(v.offset) + "_";
+      r.methodNames.emplace(fn, intro.name + "::" + sub + "M" + std::to_string(best->slot));
+    }
+  }
   return r;
 }

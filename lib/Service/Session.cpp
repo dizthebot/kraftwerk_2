@@ -306,8 +306,32 @@ std::shared_ptr<const service::RttiInfo> Session::rttiFor(bool wait) const {
   return rttiCache;
 }
 
-std::string Session::displayName(uint64_t addr) const {
+std::string Session::autoName(uint64_t addr) const {
+  auto r = rttiFor(true);
+  auto it = r->methodNames.find(addr);
+  return it == r->methodNames.end() ? "" : it->second;
+}
+
+std::string Session::shownNameAt(uint64_t addr) const {
   std::string n = nameAt(addr);
+  return n.empty() ? autoName(addr) : n;
+}
+
+std::string Session::liftNameAt(uint64_t addr) const {
+  std::string n = nameAt(addr);
+  if (n.empty())
+    if (std::string a = autoName(addr); !a.empty())
+      return service::rttiIdentifier(a);
+  return n;
+}
+
+std::string Session::liftName(uint64_t addr) const {
+  std::string n = liftNameAt(addr);
+  return n.empty() ? "sub_" + llvm::utohexstr(addr, /*LowerCase=*/true) : n;
+}
+
+std::string Session::displayName(uint64_t addr) const {
+  std::string n = shownNameAt(addr);
   return n.empty() ? "sub_" + llvm::utohexstr(addr, /*LowerCase=*/true) : n;
 }
 

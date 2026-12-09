@@ -110,6 +110,10 @@ export interface LiftResult {
   instructions: number; ops: number; seconds: number;
   /** Mangled C++ names in the views -> demangled. */
   demangled?: Record<string, string>;
+  /** C++ (RTTI): pseudo C identifiers of data (vftables, type descriptors). */
+  dataLinks?: Record<string, Hex>;
+  /** The vtable of the class `this` points to (this->vftable[i]). */
+  thisVftable?: { addr: Hex; ptr: number };
 }
 export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number; demangled?: string; prototype?: string; source?: string }
 export type TypeKind = 'func' | 'type' | 'consts';

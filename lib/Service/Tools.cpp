@@ -182,7 +182,7 @@ std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
   std::map<uint64_t, std::string> args = callArgumentNotes(ctx.session, seq);
   std::string lastSource;
   for (const Insn &in : listing) {
-    std::string label = ctx.session.nameAt(in.addr);
+    std::string label = ctx.session.shownNameAt(in.addr);
     if (!label.empty())
       os << label << ":\n";
     // Debug info source lines, where the line changes.
@@ -199,7 +199,7 @@ std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
     os << "  " << hex(in.addr) << "  " << in.text;
     std::string note;
     if (in.target) {
-      std::string n = ctx.session.nameAt(*in.target);
+      std::string n = ctx.session.shownNameAt(*in.target);
       if (!n.empty())
         note = n;
     } else if (in.memRef) {
@@ -327,7 +327,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   uint64_t addr = argAddr(ctx, a, "addr");
   LiftRequest req;
   req.addr = addr;
-  req.name = ctx.session.displayName(addr);
+  req.name = ctx.session.liftName(addr);
   req.abi = defaultAbi(ctx, a);
   req.resolve = argBool(a, "resolve", true);
   req.devirtualize = argBool(a, "devirtualize", false);
@@ -347,7 +347,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
         std::lock_guard<std::mutex> g(*mu);
         deps->insert(t);
       }
-      return sp->nameAt(t);
+      return sp->liftNameAt(t);
     };
     req.registerVarsFrom = [sp](uint64_t t) { return sp->registerVarNamesAt(t); };
     req.virtualTarget = [sp](uint64_t m, int64_t o) { return sp->virtualTarget(m, o); };

@@ -18,6 +18,12 @@ export function Modal({ title, children, onClose }: { title: string; children: R
 
 const close = () => setState({ dialog: null });
 
+/** A name the function has no name of its own behind: sub_ADDR, or an
+ *  RTTI placeholder for a virtual method ("ns::Foo::M3", "Foo::Base_M1"). */
+function placeholderName(n: string) {
+  return n.startsWith('sub_') || /::(?:\w+_)?M\d+$/.test(n);
+}
+
 function OpenDialog() {
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
@@ -374,7 +380,7 @@ function NameAllDialog() {
   const setScope = (sc: Scope) => { setScopeRaw(sc); setOnlyUnnamed(sc === 'all'); };
   const selectedUnnamed = [...selected].filter((a) => {
     const f = functions.find((x) => x.addr === a);
-    return f && f.name.startsWith('sub_') && !names.has(big(a));
+    return f && placeholderName(f.name) && !names.has(big(a));
   }).length;
   const [comments, setComments] = useState(true);
   const [variables, setVariables] = useState(true);
@@ -382,7 +388,7 @@ function NameAllDialog() {
   const [parallel, setParallel] = useState(1);
   const [minConfidence, setMinConfidence] = useState(0);
   const [err, setErr] = useState('');
-  const unnamed = functions.filter((f) => f.name.startsWith('sub_') && !names.has(big(f.addr))).length;
+  const unnamed = functions.filter((f) => placeholderName(f.name) && !names.has(big(f.addr))).length;
   const start = async () => {
     try {
       await api.nameAll(scope === 'current' && func

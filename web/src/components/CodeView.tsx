@@ -146,6 +146,7 @@ function nameDecorations(
   demangled: ReadonlyMap<string, string> | undefined,
   currentFuncAddr?: bigint,
   localVars?: Set<string>,
+  dataLinks?: DataLinks,
 ): Extension {
   return EditorView.decorations.compute([], (state) => {
     const b = new RangeSetBuilder<Decoration>();
@@ -187,6 +188,31 @@ function nameDecorations(
         while (i < n && isIdChar(t[i])) ++i;
         const id = t.slice(start, i);
         const dem = demangled?.get(id);
+        // Data (C++ RTTI): this->vftable[i] -> slot i of the class's
+        // vtable, named vftables and type descriptors.
+        if (dataLinks && !comment) {
+          let data: bigint | undefined;
+          let end = i;
+          if (id === 'vftable' && dataLinks.vftable && t.slice(Math.max(0, start - 6), start) === 'this->') {
+            data = dataLinks.vftable.addr;
+            const m = /^\[(\d+)\]/.exec(t.slice(i));
+            if (m) {
+              data += BigInt(m[1]) * BigInt(dataLinks.vftable.ptr);
+              end = i + m[0].length;
+            }
+          } else {
+            data = dataLinks.names.get(id);
+          }
+          if (data !== undefined) {
+            const h = '0x' + data.toString(16);
+            b.add(line.from + start, line.from + end, Decoration.mark({
+              class: 'cm-func-link',
+              attributes: { 'data-data-addr': h, title: `${t.slice(start, end)} (${h}) — click to show in the disassembly` },
+            }));
+            i = end;
+            continue;
+          }
+        }
         let hexAddr: string | undefined;
         if (funcLinks && !comment && !localVars?.has(id)) {
           let addr = funcLinks.get(id);
@@ -221,6 +247,13 @@ function nameDecorations(
   });
 }
 
+/** C++ (RTTI) data links in the C view: named data, and the vtable of the
+ *  class `this` points to (this->vftable[i]: its slot i). */
+export interface DataLinks {
+  names: Map<string, bigint>;
+  vftable?: { addr: bigint; ptr: number };
+}
+
 export interface CodeViewProps {
   text: string;
   addrs?: string[];
@@ -240,6 +273,9 @@ export interface CodeViewProps {
   demangled?: ReadonlyMap<string, string>;
   /** Jump to a clicked function link. */
   onFuncClick?: (addr: bigint) => void;
+  /** Links to data (C++ RTTI vtables) and where a click on one goes. */
+  dataLinks?: DataLinks;
+  onDataClick?: (addr: bigint) => void;
   showLineNumbers?: boolean;
   marks?: TextMark[];
   /** Bubbles in a gutter next to the lines, by normalized hex address. */
@@ -255,13 +291,15 @@ export interface CodeViewProps {
   onCursorLine?: (line: number) => void;
 }
 
-export function CodeView({ text, addrs, srcLines, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, onTypeWord, scrollToLine, onCursorLine }: CodeViewProps) {
+export function CodeView({ text, addrs, srcLines, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, dataLinks, onDataClick, showLineNumbers = true, marks, lineBadges, onRenameWord, onTypeWord, scrollToLine, onCursorLine }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
   clickRef.current = onAddrClick;
   const funcClickRef = useRef(onFuncClick);
   funcClickRef.current = onFuncClick;
+  const dataClickRef = useRef(onDataClick);
+  dataClickRef.current = onDataClick;
   const renameRef = useRef(onRenameWord);
   renameRef.current = onRenameWord;
   const typeRef = useRef(onTypeWord);
@@ -341,6 +379,13 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
           if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
           if (v.state.selection.main.from !== v.state.selection.main.to) return false;
           const el = (e.target as HTMLElement | null)?.closest('.cm-func-link') as HTMLElement | null;
+          const d = el?.getAttribute('data-data-addr');
+          if (d && dataClickRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            try { dataClickRef.current(BigInt(d)); } catch { /* ignore */ }
+            return true;
+          }
           const a = el?.getAttribute('data-func-addr');
           if (!a || !funcClickRef.current) return false;
           e.preventDefault();
@@ -386,9 +431,9 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
       }));
     }
     if (marks?.length) exts.push(markDecorations(marks));
-    if (funcLinks?.size || demangled?.size)
+    if (funcLinks?.size || demangled?.size || dataLinks)
       exts.push(nameDecorations(funcLinks?.size ? funcLinks : undefined, demangled?.size ? demangled : undefined,
-                                currentFuncAddr, localVars ? new Set(localVars) : undefined));
+                                currentFuncAddr, localVars ? new Set(localVars) : undefined, dataLinks));
     if (lineBadges?.size && lineAddrs.length) exts.push(badgeGutter(lineAddrs, lineBadges));
     exts.push(foldGutter());
     const v = new EditorView({ state: EditorState.create({ doc: text, extensions: exts }), parent: host.current });
@@ -396,7 +441,7 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
     if (highlight) v.dispatch({ effects: setHighlight.of(highlight) });
     return () => { v.destroy(); view.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, addrs, srcLines, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars, demangled]);
+  }, [text, addrs, srcLines, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars, demangled, dataLinks]);
 
   useEffect(() => {
     const v = view.current;

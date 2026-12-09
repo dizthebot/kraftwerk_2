@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api, big, hex, type LeanResult, type LeanTheorem, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, getState, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
-import { CodeView, type LineBadge } from './CodeView';
+import { CodeView, type DataLinks, type LineBadge } from './CodeView';
 import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
 const TABS: { id: State['outputTab']; label: string }[] = [
@@ -183,6 +183,14 @@ export function OutputPane() {
     return demangle && d ? new Map(Object.entries(d)) : undefined;
   }, [demangle, lift?.result]);
   const cveId = useStore((s) => s.cve?.id ?? 'CVE');
+  const dataLinks = useMemo((): DataLinks | undefined => {
+    const r = lift?.result;
+    if (!r?.dataLinks && !r?.thisVftable) return undefined;
+    return {
+      names: new Map(Object.entries(r.dataLinks ?? {}).map(([k, v]) => [k, big(v)])),
+      vftable: r.thisVftable ? { addr: big(r.thisVftable.addr), ptr: r.thisVftable.ptr } : undefined,
+    };
+  }, [lift?.result]);
   const funcLinks = useMemo(() => {
     const m = new Map<string, bigint>();
     const addName = (raw: string, addr: bigint) => {
@@ -309,6 +317,8 @@ export function OutputPane() {
                   localVars={tab === 'c' ? r.pseudoC?.variables : undefined}
                   demangled={demangled}
                   onFuncClick={tab === 'c' ? (a) => openFunction(a) : undefined}
+                  dataLinks={tab === 'c' ? dataLinks : undefined}
+                  onDataClick={(a) => navigate(a)}
                   lineBadges={cveBadges}
                   onRenameWord={tab === 'c' && lift ? (word) => {
                     // Only parameters and locals: not keywords, types,

@@ -18,8 +18,14 @@
 # MSVC: 4 classes (4 match, 4 shown)
 # MSVC-NEXT: class Box<char> (type info {{0x[0-9a-f]+}}) : shapes::Square, shapes::Shape, Named@+{{8|16}}
 # MSVC-NEXT:   vtable {{0x[0-9a-f]+}}, 4 slots
-# MSVC-COUNT-4:     [{{[0-3]}}] {{0x[0-9a-f]+}} sub_
+# Unnamed virtual methods get placeholders: the class that introduces
+# them and their slot there (the second table's thunks apart).
+# MSVC-NEXT:     [0] {{0x[0-9a-f]+}} shapes::Square::M0
+# MSVC-NEXT:     [1] {{0x[0-9a-f]+}} Box<char>::M1
+# MSVC-NEXT:     [2] {{0x[0-9a-f]+}} shapes::Square::M2
+# MSVC-NEXT:     [3] {{0x[0-9a-f]+}} shapes::Square::M3
 # MSVC-NEXT:   vtable {{0x[0-9a-f]+}} at +{{8|16}} for Named, 2 slots
+# MSVC-NEXT:     [0] {{0x[0-9a-f]+}} Box<char>::Named_M0
 # MSVC:      struct Named
 # MSVC-NEXT: struct shapes::Shape
 # MSVC-NEXT: class shapes::Square (type info {{0x[0-9a-f]+}}) : shapes::Shape
@@ -49,8 +55,8 @@
 # is overridden in Box<char> and stays a call through the pointer.
 # RUN: %python %S/../Inputs/rtti/lift-slot.py kraftwerk-server %t/x64.exe %t square 3 | FileCheck %s --check-prefix=VCALL
 # The method's `this` is typed by its class; fields by offset.
-# VCALL: sub_{{[0-9a-f]+}}(struct shapes_Square *this) {
-# VCALL-NEXT: = /* virtual shapes::Square[2] */ sub_{{[0-9a-f]+}}(this);
+# VCALL: shapes_Square_M3(struct shapes_Square *this) {
+# VCALL-NEXT: = /* virtual shapes::Square[2] */ shapes_Square_M2(this);
 # VCALL-NEXT: = (*(uint64_t (*)(uint64_t))this->vftable[1])(this);
 
 # A method reading a field: Square::area (slot 1 of Square's vtable).

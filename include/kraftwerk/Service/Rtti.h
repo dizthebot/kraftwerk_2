@@ -68,6 +68,10 @@ struct RttiInfo {
   struct Slot { size_t cls; unsigned vtable, slot; };
   /// virtual function -> its slots (tables share functions: several)
   std::map<uint64_t, std::vector<Slot>> slotsOf;
+  /// Placeholder names of virtual methods ("ns::Foo::M3": the class that
+  /// introduces the method and its slot there), for functions every class
+  /// holding them derives from one class (not shared stubs).
+  std::map<uint64_t, std::string> methodNames;
 };
 
 RttiInfo buildRttiInfo(const BinaryImage &image);

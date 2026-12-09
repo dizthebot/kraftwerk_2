@@ -1,10 +1,10 @@
 // C++ classes from the binary's RTTI: bases, vtables and the virtual
-// function in each slot. Click a class to open it, a vtable or a slot to
-// go there.
+// function in each slot. Click a class to open it, a vtable to go there,
+// a method to open it (disassembly and its lift, like the function list).
 
 import { useEffect, useMemo, useState } from 'react';
 import { api, big, type RttiClass } from '../api';
-import { navigate, useStore, shownName } from '../store';
+import { navigate, openFunction, useStore, shownName } from '../store';
 import { VirtualList } from './VirtualList';
 
 type Row =
@@ -79,7 +79,8 @@ export function ClassesPane() {
             return <div key={i} style={style} className="vrow"><span style={{ paddingLeft: '3ch', color: 'var(--fg-dim)' }}>base </span><span>{r.text}</span></div>;
           if (r.k === 'slot')
             return (
-              <div key={i} style={style} className="vrow frow" onClick={() => navigate(big(r.addr))}>
+              <div key={i} style={style} className="vrow frow" onClick={() => void openFunction(big(r.addr))}
+                   title="Open (disassembly and pseudo C)">
                 <span style={{ paddingLeft: '5ch', color: 'var(--fg-dim)', width: '10ch' }}>[{r.i}]</span>
                 <span className="faddr">{r.addr.replace(/^0x/, '')}</span>
                 <span className="fname">{shownName(r.name)}</span>

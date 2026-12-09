@@ -5308,7 +5308,13 @@ unsigned trimTrailingUndefSubCalls(llvm::Module &m) {
           unsigned minArgs = 0;
           bool eligible = false;
           bool varArg = false;
-          if (callee->getName().starts_with("sub_")) {
+          // sub_ADDR, or an RTTI placeholder ("ns_Foo_M3"): no prototype
+          llvm::StringRef cn = callee->getName();
+          bool placeholder = false;
+          if (size_t m = cn.rfind("_M"); m != llvm::StringRef::npos && m + 2 < cn.size() &&
+                                         !callee->hasFnAttribute("kraftwerk.proto"))
+            placeholder = llvm::all_of(cn.drop_front(m + 2), [](char ch) { return std::isdigit((unsigned char)ch); });
+          if (cn.starts_with("sub_") || placeholder) {
             eligible = true;
           } else if (callee->isVarArg()) {
             eligible = true;

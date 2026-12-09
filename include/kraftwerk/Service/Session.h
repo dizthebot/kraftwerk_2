@@ -125,6 +125,16 @@ public:
 
   //===--- Names and comments -----------------------------------------===//
   std::string nameAt(uint64_t addr) const; // empty if none
+  /// A placeholder name for an unnamed function: a virtual method's class
+  /// and slot from RTTI ("ns::Foo::M3"); empty if none. Not a name of its
+  /// own (nameAt stays empty: naming still treats it as unnamed).
+  std::string autoName(uint64_t addr) const;
+  /// nameAt, else autoName: what listings show.
+  std::string shownNameAt(uint64_t addr) const;
+  /// For lifts: nameAt, else autoName as a C identifier.
+  std::string liftNameAt(uint64_t addr) const;
+  /// The lifted function's name: liftNameAt, else sub_ADDR.
+  std::string liftName(uint64_t addr) const;
   /// C++ classes from the image's RTTI (parsed on first use; opening a
   /// binary parses it in the background). nameAt labels their vftables and
   /// type descriptors once it is there.
