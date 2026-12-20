@@ -108,6 +108,33 @@ viacall:
         pop rbx
         ret
 
+# jumpcall(x) = 2 * x + (x & 255): one `ret` that first jumps to the code
+# below, behind a loop that fills a buffer in the frame, and then calls.
+        .globl jumpcall
+jumpcall:
+        sub rsp, 40
+        lea rax, [rip + .Ljc1]
+        push rax
+        xor ecx, ecx
+.Ljcfill:
+        mov byte ptr [rsp + rcx + 16], dil
+        inc rcx
+        cmp rcx, 16
+        jne .Ljcfill
+.Ljcret:
+        ret
+.Ljc1:
+        lea rax, [rip + .Ljc2]
+        push rax
+        mov rax, qword ptr [rip + fnptr]
+        push rax
+        jmp .Ljcret
+.Ljc2:
+        movzx ecx, byte ptr [rsp + 11]
+        add rax, rcx
+        add rsp, 40
+        ret
+
         .data
 base:
         .quad fnptr - 8

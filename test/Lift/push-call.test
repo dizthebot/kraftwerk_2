@@ -44,16 +44,26 @@
 # VIA-NOT: jump_indirect
 # VIA: return
 
+# One `ret` that jumps on one path and calls on the other: each copy has its
+# own targets (LiftOptions::copyJumps), not those of both.
+# RUN: kraftwerk-lift %t --func=jumpcall --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=JCALL
+# JCALL: func.func @jumpcall(
+# JCALL-NOT: {{mach.call|jump_indirect}}
+# JCALL: mach.call
+# JCALL-NOT: {{mach.call|jump_indirect}}
+# JCALL: return
+
 # Without a convention nothing folds across the first call, but the slots
 # are proven.
 # RUN: kraftwerk-lift %t --survey --resolve --func=one --func=known | FileCheck %s --check-prefix=SURVEY
 # SURVEY: 0 unresolved
 
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=100 --func=one --func=jmpcall --func=known --func=shared --func=leaf --func=viacall | FileCheck %s --check-prefix=DIFF
-# RUN: kraftwerk-difftest %t --resolve --bridge-calls --trials=100 --func=one --func=jmpcall --func=known --func=shared --func=leaf --func=viacall | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=100 --func=one --func=jmpcall --func=known --func=shared --func=leaf --func=viacall --func=jumpcall | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --resolve --bridge-calls --trials=100 --func=one --func=jmpcall --func=known --func=shared --func=leaf --func=viacall --func=jumpcall | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS one (100 trials)
 # DIFF: PASS jmpcall (100 trials)
 # DIFF: PASS known (100 trials)
 # DIFF: PASS shared (100 trials)
 # DIFF: PASS leaf (100 trials)
 # DIFF: PASS viacall (100 trials)
+# DIFF: PASS jumpcall (100 trials)

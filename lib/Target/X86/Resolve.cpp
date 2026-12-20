@@ -3553,10 +3553,19 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   bool converged = false;
   // Jumps whose target set was exact in the last iteration (ValueSets).
   std::set<uint64_t> complete;
+  // An indirect jump: its address, and the edge if it is a copy that decides
+  // for itself (LiftOptions::copyJumps).
+  using JumpSite = std::pair<uint64_t, std::optional<LiftOptions::Edge>>;
+  auto ownJump = [&](const JumpSite &site) -> LiftOptions::CopyJump * {
+    if (!site.second)
+      return nullptr;
+    auto it = opts.copyJumps.find({site.first, *site.second});
+    return it == opts.copyJumps.end() ? nullptr : &it->second;
+  };
   // Code entered by jumps with a return address pushed: target -> jump ->
   // return addresses. Entered with two different ones it is a subroutine,
   // and the jumps are calls.
-  std::map<uint64_t, std::map<uint64_t, std::vector<uint64_t>>> enteredWith;
+  std::map<uint64_t, std::map<JumpSite, std::vector<uint64_t>>> enteredWith;
   std::set<uint64_t> subroutines;
   // Calls with a pushed return address whose slot holds it for sure.
   std::set<uint64_t> callProven;
@@ -3602,6 +3611,13 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
             }
             break;
           }
+    // Branches with copies (LiftOptions::edgePaths) have no single decision:
+    // a copy's condition is constant for its edge only. (Noted here: the
+    // simplification deletes copies that cannot be reached.)
+    std::set<uint64_t> copied;
+    for (auto &[blk, edge] : info.copies)
+      if (auto at = addrOf(blk->getTerminator()->getLoc()))
+        copied.insert(*at);
     auto tSimplify = std::chrono::steady_clock::now();
     PassManager pm(ctx);
     // Intermediate resolution passes run on a throwaway scratch module; skip
@@ -3662,12 +3678,13 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     std::set<uint64_t> retJumpsNow;
     // Jumps to unknown targets with a code address of this image as the
     // pushed return address; calls once nothing else is learnt.
-    std::map<uint64_t, std::vector<uint64_t>> callCandidates;
+    std::map<JumpSite, std::vector<uint64_t>> callCandidates;
     std::set<uint64_t> callProvenNow, callOpenNow, incompleteNow;
-    auto addCall = [&](uint64_t at, ArrayRef<uint64_t> nexts) {
+    auto addCall = [&](const JumpSite &site, ArrayRef<uint64_t> nexts) {
       if (nexts.empty())
         return false;
-      auto &known = opts.callJumps[at];
+      LiftOptions::CopyJump *own = ownJump(site);
+      auto &known = own ? own->callReturns : opts.callJumps[site.first];
       bool added = false;
       for (uint64_t next : nexts)
         if (!llvm::is_contained(known, next)) {
@@ -3731,12 +3748,6 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
              std::binary_search(image.functions().begin(),
                                 image.functions().end(), a);
     };
-    // Branches with copies (LiftOptions::edgePaths) have no single decision:
-    // a copy's condition is constant for its edge only.
-    std::set<uint64_t> copied;
-    for (auto &[blk, edge] : info.copies)
-      if (auto at = addrOf(blk->getTerminator()->getLoc()))
-        copied.insert(*at);
     // Call sites that share a jump (one `ret` for every `push next; push
     // target`): a copy of the jump for each of them. Likewise a shared `ret`
     // that jumps to a different constant address from each.
@@ -3745,6 +3756,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       for (Block *blk : liveOrder) {
         Operation *end = blk->getTerminator();
         auto self = info.blockAddrs.find(blk);
+        auto jumpAt = addrOf(end->getLoc());
         // The state the jump leaves with; for one that became a call since,
         // what the call behind the check gets.
         SmallVector<Value> state;
@@ -3753,6 +3765,19 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           state = llvm::to_vector(jmp.getState());
           if (isRetProbe(jmp))
             popped = jmp.getTarget();
+        } else if (auto sw = dyn_cast<cf::SwitchOp>(end)) {
+          // Targets found while fewer paths led here: the jump is the
+          // fallback.
+          auto jmp = dyn_cast<mach::JumpIndirectOp>(
+              sw.getDefaultDestination()->getTerminator());
+          // (Not a jump table: looking at the edges adds instructions to
+          // the blocks there, which the search for dispatchers would see.)
+          if (jmp && jumpAt && addrOf(jmp->getLoc()) == jumpAt &&
+              (isRetProbe(jmp) || opts.callJumps.count(*jumpAt))) {
+            state = llvm::to_vector(jmp.getState());
+            if (isRetProbe(jmp))
+              popped = jmp.getTarget();
+          }
         } else if (auto br = dyn_cast<cf::CondBranchOp>(end)) {
           auto at = addrOf(br->getLoc());
           if (at && opts.callJumps.count(*at))
@@ -3762,7 +3787,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
                 break;
               }
         }
-        if (state.empty() || !archInfo || !archInfo->callPushBytes ||
+        if (!jumpAt || state.empty() || !archInfo || !archInfo->callPushBytes ||
             self == info.blockAddrs.end() || info.copies.count(blk) ||
             info.stubs.count(self->second) || blk->isEntryBlock())
           continue;
@@ -3837,12 +3862,17 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
             if (!path.empty() && path.back() == info.blockAddrs.at(s.from)) {
               path.push_back(self->second);
               any = true;
+              // What it does is found again, for this copy only.
+              opts.copyJumps[{*jumpAt, copy->second}];
             }
             continue;
           }
-          any |= opts.edgePaths
-                     .try_emplace(s.edge, std::vector<uint64_t>{self->second})
-                     .second;
+          if (opts.edgePaths
+                  .try_emplace(s.edge, std::vector<uint64_t>{self->second})
+                  .second) {
+            any = true;
+            opts.copyJumps[{*jumpAt, s.edge}];
+          }
         }
       }
       return any;
@@ -3891,13 +3921,24 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         continue;
       // Already a call with a pushed return address whose check does not
       // fold: without a proof the other side stays an unresolved jump.
-      if (auto call = opts.callJumps.find(*at); call != opts.callJumps.end()) {
+      JumpSite site{*at, std::nullopt};
+      if (auto copy = info.copies.find(blk); copy != info.copies.end())
+        site.second = copy->second;
+      LiftOptions::CopyJump *own = ownJump(site);
+      if (!own)
+        site.second.reset();
+      std::vector<uint64_t> callNexts;
+      if (own)
+        callNexts = own->callReturns;
+      else if (auto it = opts.callJumps.find(*at); it != opts.callJumps.end())
+        callNexts = it->second;
+      if (!callNexts.empty()) {
         bool proven = false;
         std::vector<uint64_t> nexts = pushedReturns(jmp, &proven);
         if (llvm::any_of(nexts, [&](uint64_t n) {
-              return !llvm::is_contained(call->second, n);
+              return !llvm::is_contained(callNexts, n);
             }))
-          addCall(*at, nexts);
+          addCall(site, nexts);
         if (!nexts.empty()) {
           if (!proven)
             callOpenNow.insert(*at);
@@ -3918,12 +3959,12 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       if (!targets.empty() && llvm::all_of(targets, isFunctionStart))
         if (auto nexts = pushedReturns(jmp); !nexts.empty()) {
           incompleteNow.insert(*at);
-          if (addCall(*at, nexts))
+          if (addCall(site, nexts))
             continue;
         }
       if (targets.size() == 1)
         if (auto nexts = pushedReturns(jmp); nexts.size() == 1)
-          if (auto &known = enteredWith[targets[0]][*at];
+          if (auto &known = enteredWith[targets[0]][site];
               !llvm::is_contained(known, nexts[0]))
             known.push_back(nexts[0]);
       // Nothing else: what the computable paths give (the jump keeps its
@@ -3955,9 +3996,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           ++leftReachable;
         }
         if (targets.empty() && !callerReturn)
-          llvm::append_range(callCandidates[*at], pushedReturns(jmp));
+          llvm::append_range(callCandidates[site], pushedReturns(jmp));
       } else if (targets.empty()) {
-        llvm::append_range(callCandidates[*at], pushedReturns(jmp));
+        llvm::append_range(callCandidates[site], pushedReturns(jmp));
       }
       if (!isComplete)
         incompleteNow.insert(*at);
@@ -3989,7 +4030,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         if (!isRetProbe(jmp))
           --leftReachable; // its default goes away in the final lift
       }
-      auto &known = opts.indirectTargets[*at];
+      auto &known = own ? own->targets : opts.indirectTargets[*at];
       bool added = false;
       for (uint64_t t : targets)
         if (!llvm::is_contained(known, t)) {
@@ -4010,14 +4051,17 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         nexts.insert(n.begin(), n.end());
       if (nexts.size() < 2 || !subroutines.insert(target).second)
         continue;
-      for (auto &[at, n] : jumps) {
-        if (auto it = opts.indirectTargets.find(at);
+      for (auto &[site, n] : jumps) {
+        uint64_t at = site.first;
+        if (LiftOptions::CopyJump *own = ownJump(site))
+          llvm::erase(own->targets, target);
+        else if (auto it = opts.indirectTargets.find(at);
             it != opts.indirectTargets.end()) {
           llvm::erase(it->second, target);
           if (it->second.empty())
             opts.indirectTargets.erase(it);
         }
-        addCall(at, n);
+        addCall(site, n);
       }
       changed = true;
     }
@@ -4052,6 +4096,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     // A check that folded in this lift left no jump behind.
     for (auto &[at, nexts] : opts.callJumps)
       callProvenNow.insert(at);
+    for (auto &[site, own] : opts.copyJumps)
+      if (!own.callReturns.empty())
+        callProvenNow.insert(site.first);
     for (uint64_t at : callOpenNow)
       callProvenNow.erase(at);
     complete = std::move(completeNow);
@@ -4175,9 +4222,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     // Nothing else is learnt: what is still unresolved and returns to a
     // pushed address is a call through a computed pointer.
     if (!changed)
-      for (auto &[at, nexts] : callCandidates)
-        if (addCall(at, nexts) && getenv("KRAFTWERK_RESOLVE_TARGETS")) {
-          llvm::errs() << "call 0x" << llvm::utohexstr(at) << ", returns to";
+      for (auto &[site, nexts] : callCandidates)
+        if (addCall(site, nexts) && getenv("KRAFTWERK_RESOLVE_TARGETS")) {
+          llvm::errs() << "call 0x" << llvm::utohexstr(site.first) << ", returns to";
           for (uint64_t next : nexts)
             llvm::errs() << " " << llvm::utohexstr(next);
           llvm::errs() << "\n";
@@ -4327,5 +4374,16 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   st.branchTaken = opts.branchTaken;
   st.branchProven = opts.branchProven;
   st.callJumps = opts.callJumps;
+  auto merge = [](std::vector<uint64_t> &into, ArrayRef<uint64_t> more) {
+    for (uint64_t a : more)
+      if (!llvm::is_contained(into, a))
+        into.push_back(a);
+  };
+  for (auto &[site, own] : opts.copyJumps) {
+    if (!own.targets.empty())
+      merge(st.indirectTargets[site.first], own.targets);
+    if (!own.callReturns.empty())
+      merge(st.callJumps[site.first], own.callReturns);
+  }
   return fn;
 }

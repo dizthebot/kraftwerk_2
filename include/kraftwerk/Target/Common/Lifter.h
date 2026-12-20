@@ -113,6 +113,14 @@ struct LiftOptions {
   /// constant when entered over the edge: the compare chain of a
   /// control-flow flattening dispatcher behind `state = constant`.
   std::map<Edge, std::vector<uint64_t>> edgePaths;
+  /// What an indirect jump (its address) does in the copy for an edge, in
+  /// place of `indirectTargets` and `callJumps`: a `ret` shared by a jump
+  /// and a call does one thing in each copy. Without an entry a copy does
+  /// what is known for the address.
+  struct CopyJump {
+    std::vector<uint64_t> targets, callReturns;
+  };
+  std::map<std::pair<uint64_t, Edge>, CopyJump> copyJumps;
   /// Instructions that select between two values (`cmovcc`, `csel`) lifted
   /// as a branch with an edge per value (edges {address, 0} and {address,
   /// 1}), so each can have a path of its own: `state = cond ? a : b`.

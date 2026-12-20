@@ -75,6 +75,32 @@ private:
   /// Emits the code at `leader` into `block`; `copy` if it is a copy.
   LogicalResult emitBlock(uint64_t leader, Block *block,
                           const Copy *copy = nullptr);
+  /// What is known about the indirect jump at `addr` (in `copy`): the
+  /// targets, and the pushed return addresses if it is a call.
+  ArrayRef<uint64_t> jumpTargets(uint64_t addr, const Copy *copy) const {
+    if (const LiftOptions::CopyJump *own = ownJump(addr, copy))
+      return own->targets;
+    auto it = opts.indirectTargets.find(addr);
+    return it == opts.indirectTargets.end() ? ArrayRef<uint64_t>()
+                                            : ArrayRef<uint64_t>(it->second);
+  }
+  ArrayRef<uint64_t> callReturns(uint64_t addr, const Copy *copy) const {
+    if (const LiftOptions::CopyJump *own = ownJump(addr, copy))
+      return own->callReturns;
+    auto it = opts.callJumps.find(addr);
+    return it == opts.callJumps.end() ? ArrayRef<uint64_t>()
+                                      : ArrayRef<uint64_t>(it->second);
+  }
+  bool hasOwnJumps(uint64_t addr) const {
+    auto it = opts.copyJumps.lower_bound({addr, {0, 0}});
+    return it != opts.copyJumps.end() && it->first.first == addr;
+  }
+  const LiftOptions::CopyJump *ownJump(uint64_t addr, const Copy *copy) const {
+    if (!copy)
+      return nullptr;
+    auto it = opts.copyJumps.find({addr, copy->edge});
+    return it == opts.copyJumps.end() ? nullptr : &it->second;
+  }
   /// Can a path go through the block at `addr`?
   bool canCopy(uint64_t addr) const {
     auto it = insns.find(addr);
@@ -248,7 +274,7 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
       // are code of this function.
       bool retJump = in.flow == Flow::Return &&
                      (opts.retProbes || opts.indirectTargets.count(addr) ||
-                      opts.callJumps.count(addr));
+                      opts.callJumps.count(addr) || hasOwnJumps(addr));
       bool indirectJmp = in.isIndirectJump() || retJump;
       if (opts.info && isJcc)
         opts.info->condBranches.insert(addr);
@@ -283,6 +309,14 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
         if (auto it = opts.callJumps.find(addr); it != opts.callJumps.end())
           for (uint64_t next : it->second)
             addLeader(next, work);
+      if (indirectJmp)
+        for (auto it = opts.copyJumps.lower_bound({addr, {0, 0}});
+             it != opts.copyJumps.end() && it->first.first == addr; ++it) {
+          for (uint64_t t : it->second.targets)
+            addLeader(t, work);
+          for (uint64_t next : it->second.callReturns)
+            addLeader(next, work);
+        }
       if (in.isTerminator()) {
         if (isJcc)
           addLeader(in.next(), work);
@@ -490,7 +524,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
     // An indirect jump (or a return used as one) over its known targets:
     // a cf.switch whose default is `fallback`, or none when the set is
     // complete.
-    auto switchOver = [&](Value target, const std::vector<uint64_t> &targets,
+    auto switchOver = [&](Value target, ArrayRef<uint64_t> targets,
                           llvm::function_ref<void()> fallback) {
       Block *other = new Block();
       block->getParent()->getBlocks().insertAfter(Region::iterator(block),
@@ -525,13 +559,13 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
     // of `target` that continues there. True if that is all;
     // otherwise the builder is left where the jump itself goes.
     auto callPushed = [&](Value target) -> bool {
-      auto it = opts.callJumps.find(addr);
+      ArrayRef<uint64_t> nexts = callReturns(addr, copy);
       const ArchInfo &arch = fe.arch();
-      if (it == opts.callJumps.end() || !arch.callPushBytes)
+      if (nexts.empty() || !arch.callPushBytes)
         return false;
       Type slotTy = b.getIntegerType(8 * arch.callPushBytes);
       Value slot;
-      for (auto [i, pushedAddr] : llvm::enumerate(it->second)) {
+      for (auto [i, pushedAddr] : llvm::enumerate(nexts)) {
         Block *next = blockFor(pushedAddr);
         if (!next)
           continue;
@@ -540,7 +574,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
               mach::CallOp::create(b, loc, args.getTypes(), target, args);
           cf::BranchOp::create(b, loc, next, call.getResults());
         };
-        if (i + 1 == it->second.size() && opts.callJumpsProven.count(addr)) {
+        if (i + 1 == nexts.size() && opts.callJumpsProven.count(addr)) {
           emitCall();
           return true;
         }
@@ -575,8 +609,8 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
         cf::BranchOp::create(b, loc, dst, pass);
         return success();
       }
-      auto known = opts.indirectTargets.find(addr);
-      if (known == opts.indirectTargets.end() || known->second.empty()) {
+      ArrayRef<uint64_t> known = jumpTargets(addr, copy);
+      if (known.empty()) {
         if (callPushed(t.target))
           return success();
         mach::JumpIndirectOp::create(b, loc, t.target, args);
@@ -589,7 +623,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
       SmallVector<APInt> cases;
       SmallVector<Block *> dests;
       SmallVector<ValueRange> operands;
-      for (uint64_t c : known->second) {
+      for (uint64_t c : known) {
         Block *dst = blockFor(c);
         if (!dst || llvm::is_contained(dests, dst))
           continue;
@@ -598,7 +632,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
         operands.push_back(args);
       }
       if (opts.indirectComplete.count(addr) && !dests.empty() &&
-          dests.size() == known->second.size()) {
+          dests.size() == known.size()) {
         // Complete: the last target is the default.
         other->erase();
         Block *last = dests.pop_back_val();
@@ -646,7 +680,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
           auto j = mach::JumpIndirectOp::create(b, loc, t.target, args);
           j->setAttr("kraftwerk.ret", b.getUnitAttr());
         } else if (t.target && (opts.retJumps.count(addr) ||
-                                opts.callJumps.count(addr))) {
+                                !callReturns(addr, copy).empty())) {
           mach::JumpIndirectOp::create(b, loc, t.target, args);
         } else {
           func::ReturnOp::create(b, loc, args);
@@ -661,9 +695,8 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
           }
         }
       };
-      auto known = opts.indirectTargets.find(addr);
-      if (!t.target || known == opts.indirectTargets.end() ||
-          known->second.empty()) {
+      ArrayRef<uint64_t> known = jumpTargets(addr, copy);
+      if (!t.target || known.empty()) {
         exit();
         return success();
       }
@@ -672,7 +705,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
           cf::BranchOp::create(b, loc, dst, args);
           return success();
         }
-      switchOver(t.target, known->second, exit);
+      switchOver(t.target, known, exit);
       return success();
     }
     case Terminator::Trap:

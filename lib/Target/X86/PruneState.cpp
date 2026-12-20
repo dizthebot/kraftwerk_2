@@ -11,6 +11,9 @@
 //   the vector-register count of variadic calls) and the callee-saved
 //   registers, which it returns unchanged. Other operands become
 //   mach.undef, and the callee-saved results are replaced by the operands.
+//   An operand stays if the code needs the register's value after the call:
+//   then the callee does hand it back (a compiler that sees the whole
+//   program keeps values in volatile registers its callees do not touch).
 // - jump_indirect through a fixed address (a tail call, see
 //   PromoteStack.cpp): like a call's operands, since the target returns to
 //   this function's caller.
@@ -177,6 +180,71 @@ struct TailCallsPass
   }
 };
 
+/// The values something needs under a convention: what reaches a return's or
+/// a call's live state, a branch condition, or an operation with an effect.
+/// A call's result needs the register's value before the call as well.
+class NeededValues {
+public:
+  NeededValues(func::FuncOp fn, const llvm::BitVector &liveAtReturn,
+               const llvm::BitVector &liveAtCall, unsigned numValues) {
+    fn.walk([&](Operation *op) {
+      auto state = [&](OperandRange vals, const llvm::BitVector *live) {
+        for (auto [i, v] : llvm::enumerate(vals))
+          if (!live || i >= numValues || live->test(i))
+            need(v);
+      };
+      if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+        state(ret.getOperands(), &liveAtReturn);
+      } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+        need(call.getTarget());
+        state(call.getArgs(), &liveAtCall);
+      } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
+        llvm::BitVector forwarded(op->getNumOperands());
+        for (unsigned s = 0; s < op->getNumSuccessors(); ++s) {
+          OperandRange vals = br.getSuccessorOperands(s).getForwardedOperands();
+          if (!vals.empty())
+            forwarded.set(vals.getBeginOperandIndex(),
+                          vals.getBeginOperandIndex() + vals.size());
+        }
+        for (unsigned i = 0; i < op->getNumOperands(); ++i)
+          if (!forwarded[i])
+            need(op->getOperand(i));
+      } else if (op != fn && (op->hasTrait<OpTrait::IsTerminator>() ||
+                              !isMemoryEffectFree(op))) {
+        state(op->getOperands(), nullptr);
+      }
+    });
+    while (!work.empty())
+      follow(work.pop_back_val());
+  }
+  bool contains(Value v) const { return needed.contains(v); }
+
+private:
+  void need(Value v) {
+    if (v && needed.insert(v).second)
+      work.push_back(v);
+  }
+  void follow(Value v) {
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      Block *b = arg.getOwner();
+      for (auto it = b->pred_begin(); it != b->pred_end(); ++it)
+        if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+          need(br.getSuccessorOperands(it.getSuccessorIndex())
+                   [arg.getArgNumber()]);
+      return;
+    }
+    Operation *op = v.getDefiningOp();
+    if (auto call = dyn_cast<mach::CallOp>(op))
+      need(call.getArgs()[cast<OpResult>(v).getResultNumber()]);
+    else
+      for (Value o : op->getOperands())
+        need(o);
+  }
+
+  llvm::DenseSet<Value> needed;
+  SmallVector<Value> work;
+};
+
 struct PruneStatePass
     : PassWrapper<PruneStatePass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PruneStatePass)
@@ -233,28 +301,35 @@ struct PruneStatePass
       }
     };
 
+    fn.walk([&](mach::CallOp call) {
+      bool presRet = call->hasAttr("kraftwerk.preserves_ret");
+      for (unsigned i = 0; i < n; ++i) {
+        if ((info.calleeSaved[i] || (presRet && info.returned[i])) &&
+            i != arch->spIdx && i != arch->memIdx) {
+          call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
+        } else if (info.calleeSavedLow64[i]) {
+          SmallVector<mach::SliceOp, 4> lowSlices;
+          for (Operation *u : call.getResult(i).getUsers())
+            if (auto sl = dyn_cast<mach::SliceOp>(u);
+                sl && sl.getOffset() == 0 &&
+                sl.getType().getIntOrFloatBitWidth() <= 64)
+              lowSlices.push_back(sl);
+          for (mach::SliceOp sl : lowSlices)
+            sl->setOperand(0, call.getArgs()[i]);
+        }
+      }
+    });
+
+    NeededValues needed(fn, liveAtReturn, liveAtCall, n);
     fn.walk([&](Operation *op) {
       if (auto ret = dyn_cast<func::ReturnOp>(op)) {
         undefize(ret, 0, liveAtReturn);
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
-        unsigned first = call.getArgs().getBeginOperandIndex();
-        bool presRet = call->hasAttr("kraftwerk.preserves_ret");
-        for (unsigned i = 0; i < n; ++i) {
-          if ((info.calleeSaved[i] || (presRet && info.returned[i])) &&
-              i != arch->spIdx && i != arch->memIdx) {
-            call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
-          } else if (info.calleeSavedLow64[i]) {
-            SmallVector<mach::SliceOp, 4> lowSlices;
-            for (Operation *u : call.getResult(i).getUsers())
-              if (auto sl = dyn_cast<mach::SliceOp>(u);
-                  sl && sl.getOffset() == 0 &&
-                  sl.getType().getIntOrFloatBitWidth() <= 64)
-                lowSlices.push_back(sl);
-            for (mach::SliceOp sl : lowSlices)
-              sl->setOperand(0, call.getArgs()[i]);
-          }
-        }
-        undefize(call, first, liveAtCall);
+        llvm::BitVector live = liveAtCall;
+        for (unsigned i = 0; i < n; ++i)
+          if (needed.contains(call.getResult(i)))
+            live.set(i);
+        undefize(call, call.getArgs().getBeginOperandIndex(), live);
       } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
         Value t = jmp.getTarget();
         auto ld = t.getDefiningOp<mach::LoadOp>();

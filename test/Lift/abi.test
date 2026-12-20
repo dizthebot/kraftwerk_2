@@ -51,3 +51,12 @@
 # RUN: kraftwerk-lift %t.more --func=guarded --abi=sysv | FileCheck %s --check-prefix=ROD
 # ROD-COUNT-2: mach.load %arg56[%{{[a-z0-9]+}}] : i128
 # ROD-NOT: mach.load
+
+# Code that reads a volatile register after a call relies on the callee
+# keeping it: its value before the call is passed on, not undefined (here r11
+# and the loop counter r9, and the carry flag).
+# RUN: clang -c %S/../Inputs/kept-regs.s -o %t.kept.o
+# RUN: ld.lld -static -e 0 %t.kept.o -o %t.kept
+# RUN: kraftwerk-difftest %t.kept --bridge-calls --trials=50 --abi=sysv --func=kept --func=carry:small | FileCheck %s --check-prefix=KEPT
+# KEPT: PASS kept (50 trials)
+# KEPT: PASS carry (50 trials)

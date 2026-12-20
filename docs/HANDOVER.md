@@ -760,7 +760,9 @@ unpacking, Studio view.
 - `popsCallerSlot`: where the stack pointer is not known after a call, a `ret` is a return only if the popped slot is the one at the stack pointer. A pushed target loaded from an address that depends on a call used to count as one, and the code after the call was lost.
 - Tests: `Lift/push-call.test`, `unflatten.test`, `peb-base.test` (`make-pe-from-elf.py --dll`). Results: `docs/evaluation/README.md`. The survey of FileCheck and of two unprotected C++ programs is unchanged, as is its time. Lift format 27.
 - Checking protected Windows functions with `kraftwerk-difftest` needs `--emulate-loader --emulate-stop-at=ENTRY`: without a TEB/PEB both sides run on garbage. Many functions there end in an API call after which nothing is compared ("0 compared"), so a PASS alone says little.
-- Open: one corpus function where two sites share a `ret` inside a longer gadget keeps an unresolved jump; nested or encoded states (state computed from the previous one with unknown input) are not followed.
+- A `ret` that jumps on one path and calls on another: each copy learns its own targets (`LiftOptions::copyJumps`, by address and edge). With the targets of all copies merged per address, the impossible ones made a loop with a different stack pointer, and stack promotion gave up.
+- `x86-prune-state` keeps a volatile register at a call if the code needs its value afterwards (`NeededValues`): compilers that see the whole program keep values in registers their callees do not touch. It used to become undefined (wrong results with `--abi`). Tests: `Lift/abi.test` (`kept-regs.s`).
+- Open: nested or encoded states (state computed from the previous one with unknown input) are not followed.
 
 ## Release 0.5.0 (2026-12-17)
 
