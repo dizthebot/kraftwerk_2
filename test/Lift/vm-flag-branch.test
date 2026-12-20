@@ -1,0 +1,24 @@
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/flag-branch.S -o %t
+
+# A virtual branch on one bit of flags merged from two operations: the mask
+# leaves the halves disjoint, so the bit is that of one operation and the
+# bytecode pointer has two values.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_either","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=EITHER
+# EITHER: return rdi == 0 ? rsi : rdi;
+
+# Bits of a stack address (a part read back, a part overwritten) that cancel
+# out: nothing of them is left.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_junk","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=JUNK
+# JUNK: return rsi + rdi;
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vm_either:small,small --func=vm_either --func=vm_junk 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS vm_either (200 trials)
+# DIFF: PASS vm_either (200 trials)
+# DIFF: PASS vm_junk (200 trials)
+
+# A pointer into the frame put together from halves would write a slot the
+# evaluation tracks; a half in a global could come back as a pointer.
+# RUN: kraftwerk-lift %t --func=vm_alias --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=ALIAS
+# ALIAS: vm_alias: not devirtualized: a store through an untracked address
+# RUN: kraftwerk-lift %t --func=vm_leak --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=LEAK
+# LEAK: vm_leak: not devirtualized: a stack address escapes into memory

@@ -39,6 +39,10 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   any depth there. A virtual branch that forks more than 16 times is an
   input-dependent loop or recursion and is refused. `KRAFTWERK_VM_TRACE=1`
   prints the addresses evaluated, to compare with an emulator's trace.
+- Parts of stack addresses (a half read back, a byte overwritten) are computed
+  with as bits of the entry stack pointer, since opaque values mix them in and
+  cancel them out. An address built from them, a store of them outside the
+  stack and a call argument are refused: they could alias the tracked frame.
 - Writable globals: stores to constant addresses outside the stack are
   emitted (the side effect stays) and remembered byte by byte, so bytecode a
   run-once initializer decrypted into a global reads back as constants. If

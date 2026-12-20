@@ -63,6 +63,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/KnownBits.h"
 
 #include <map>
 #include <vector>
@@ -297,6 +298,7 @@ public:
             allowSplit = false;
             return false;
           }
+          traceLost(op, task.env);
           ++opIdx;
         }
         if (splitTriggered)
@@ -755,6 +757,7 @@ private:
   uint64_t rootEntry = 0;
   Value entrySp;
   Value entryMem;
+  Value stackBitsSym; // entry_sp as a number (see stackBits)
   Value retAddrSym; // lazy load of [entry_sp] if the VM inspects *retAddr
   bool assume; // writable bytes not yet written hold their image value
   bool flat; // calls as push and jump, every `ret` as a jump
@@ -1276,6 +1279,47 @@ private:
                     : Value(arith::AddIOp::create(b, loc, entrySp, offC));
   }
 
+  /// The bits of the stack address `scale * entry_sp + off`, to compute with
+  /// when an operation does not yield a stack address again. Obfuscators mix
+  /// them into opaque values in which they cancel out. They are built from a
+  /// symbol of their own: an address computed from them may lie in the frame,
+  /// which is tracked here and not in memory, so `usesStackBits` refuses it.
+  Value stackBits(int64_t off, int8_t scale, Location loc) {
+    unsigned pw = arch->pointerBytes * 8;
+    if (!stackBitsSym) {
+      OpBuilder::InsertionGuard g(b);
+      b.setInsertionPointToStart(entrySp.getParentBlock());
+      Value zero = arith::ConstantOp::create(
+          b, loc, b.getIntegerAttr(b.getIntegerType(pw), 0));
+      stackBitsSym = arith::AddIOp::create(b, loc, entrySp, zero);
+    }
+    if (!off && scale == 1)
+      return stackBitsSym;
+    Value offC = constant(APInt(pw, uint64_t(off)), loc);
+    return scale == 1
+               ? Value(arith::AddIOp::create(b, loc, stackBitsSym, offC))
+               : Value(arith::SubIOp::create(b, loc, offC, stackBitsSym));
+  }
+
+  bool usesStackBits(Value root) const {
+    if (!stackBitsSym || !root)
+      return false;
+    SmallVector<Value> work{root};
+    DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value cur = work.pop_back_val();
+      if (cur == stackBitsSym)
+        return true;
+      if (!seen.insert(cur).second)
+        continue;
+      Operation *def = cur.getDefiningOp();
+      // What memory holds does not come from them: such stores are refused.
+      if (def && !isa<mach::LoadOp, mach::CallOp>(def))
+        llvm::append_range(work, def->getOperands());
+    }
+    return false;
+  }
+
   /// Flushes tracked non-RetAddr stack bytes at `off >= floor` into `token`
   /// via `mach.store` so an external call observes stack arguments and any
   /// local buffers whose address escaped. Sets `sawStackPtr` if a flushed
@@ -1323,6 +1367,8 @@ private:
           continue;
         }
       }
+      if (first.v && !first.stackOff && usesStackBits(first.v))
+        sawStackPtr = true;
       // Contiguous whole SSA value.
       if (first.v && !first.stackOff && !containsUntracked(first.v) &&
           first.idx == 0) {
@@ -1406,7 +1452,8 @@ private:
         callArgs.push_back(materializeStackAddr(lv.off, lv.scale, loc));
       } else if (i == arch->memIdx) {
         callArgs.push_back(memToken);
-      } else if (lv.kind == LV::Val && !containsUntracked(lv.v)) {
+      } else if (lv.kind == LV::Val && !containsUntracked(lv.v) &&
+                 !(ci.arguments[i] && usesStackBits(lv.v))) {
         callArgs.push_back(lv.v);
       } else if (lv.kind == LV::Stack && lv.scale == 1) {
         if (ci.arguments[i])
@@ -1583,6 +1630,7 @@ private:
       return JumpOutcome::Continue;
     }
 
+    traceValue("jump target", tgt);
     failAt("an unresolved indirect jump", loc);
     return JumpOutcome::Failed;
   }
@@ -2046,69 +2094,68 @@ private:
     bool inverted = false; // if sym is set: value is (inverted ? !sym : sym)
   };
 
-  /// Conservative upper bound on bits of `v` that may be 1 (any 0 bit is
-  /// provably always 0).
-  APInt possibleOnes(Value v, unsigned depth = 0) const {
+  /// The bits of `v` that are 0, and those that are 1, whatever the inputs.
+  /// Both have to be followed: the flag merges of some virtual machines are
+  /// `~(~f | mask)`, where the zeros come from ones below the complement.
+  llvm::KnownBits knownBits(Value v) const {
+    DenseMap<Value, llvm::KnownBits> memo;
+    return knownBits(v, memo, 0);
+  }
+  llvm::KnownBits knownBits(Value v, DenseMap<Value, llvm::KnownBits> &memo,
+                            unsigned depth) const {
     auto it = dyn_cast<IntegerType>(v.getType());
     if (!it)
-      return APInt(1, 1);
+      return llvm::KnownBits(1);
     unsigned w = it.getWidth();
-    if (!v || depth > 16)
-      return APInt::getAllOnes(w);
+    llvm::KnownBits out(w);
     APInt k;
     if (matchPattern(v, m_ConstantInt(&k)))
-      return k;
+      return llvm::KnownBits::makeConstant(k);
     Operation *def = v.getDefiningOp();
-    if (!def)
-      return APInt::getAllOnes(w);
-    if (auto andOp = dyn_cast<arith::AndIOp>(def))
-      return possibleOnes(andOp.getLhs(), depth + 1) &
-             possibleOnes(andOp.getRhs(), depth + 1);
-    if (auto orOp = dyn_cast<arith::OrIOp>(def))
-      return possibleOnes(orOp.getLhs(), depth + 1) |
-             possibleOnes(orOp.getRhs(), depth + 1);
-    if (auto xorOp = dyn_cast<arith::XOrIOp>(def))
-      return possibleOnes(xorOp.getLhs(), depth + 1) |
-             possibleOnes(xorOp.getRhs(), depth + 1);
-    if (auto ext = dyn_cast<arith::ExtUIOp>(def))
-      return possibleOnes(ext.getIn(), depth + 1).zext(w);
-    if (auto tr = dyn_cast<arith::TruncIOp>(def))
-      return possibleOnes(tr.getIn(), depth + 1).trunc(w);
-    if (auto shl = dyn_cast<arith::ShLIOp>(def))
-      if (matchPattern(shl.getRhs(), m_ConstantInt(&k))) {
-        uint64_t sh = k.getZExtValue();
-        return sh >= w ? APInt(w, 0)
-                       : possibleOnes(shl.getLhs(), depth + 1).shl(sh);
+    if (!def || depth > 24)
+      return out;
+    if (auto known = memo.find(v); known != memo.end())
+      return known->second;
+    auto of = [&](Value x) { return knownBits(x, memo, depth + 1); };
+    if (isa<arith::AndIOp>(def)) {
+      out = of(def->getOperand(0)) & of(def->getOperand(1));
+    } else if (isa<arith::OrIOp>(def)) {
+      out = of(def->getOperand(0)) | of(def->getOperand(1));
+    } else if (isa<arith::XOrIOp>(def)) {
+      out = of(def->getOperand(0)) ^ of(def->getOperand(1));
+    } else if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
+      out = of(ext.getIn()).zext(w);
+    } else if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
+      out = of(ext.getIn()).sext(w);
+    } else if (auto tr = dyn_cast<arith::TruncIOp>(def)) {
+      out = of(tr.getIn()).trunc(w);
+    } else if (isa<arith::ShLIOp, arith::ShRUIOp>(def)) {
+      if (matchPattern(def->getOperand(1), m_ConstantInt(&k))) {
+        uint64_t sh = k.getLimitedValue(w);
+        llvm::KnownBits x = of(def->getOperand(0));
+        if (isa<arith::ShLIOp>(def)) {
+          out.Zero = x.Zero.shl(sh) | APInt::getLowBitsSet(w, sh);
+          out.One = x.One.shl(sh);
+        } else {
+          out.Zero = x.Zero.lshr(sh) | APInt::getHighBitsSet(w, sh);
+          out.One = x.One.lshr(sh);
+        }
       }
-    if (auto shr = dyn_cast<arith::ShRUIOp>(def))
-      if (matchPattern(shr.getRhs(), m_ConstantInt(&k))) {
-        uint64_t sh = k.getZExtValue();
-        return sh >= w ? APInt(w, 0)
-                       : possibleOnes(shr.getLhs(), depth + 1).lshr(sh);
-      }
-    if (auto sl = dyn_cast<mach::SliceOp>(def))
-      return possibleOnes(sl.getInput(), depth + 1)
-          .extractBits(w, sl.getOffset());
-    if (auto ins = dyn_cast<mach::InsertOp>(def)) {
-      APInt d = possibleOnes(ins.getDest(), depth + 1);
-      APInt s = possibleOnes(ins.getValue(), depth + 1);
-      unsigned iw = s.getBitWidth();
-      unsigned io = ins.getOffset();
-      d.clearBits(io, io + iw);
-      d.insertBits(s, io);
-      return d;
-    }
-    if (auto cat = dyn_cast<mach::ConcatOp>(def)) {
-      APInt res(w, 0);
+    } else if (auto sl = dyn_cast<mach::SliceOp>(def)) {
+      out = of(sl.getInput()).extractBits(w, sl.getOffset());
+    } else if (auto ins = dyn_cast<mach::InsertOp>(def)) {
+      out = of(ins.getDest());
+      out.insertBits(of(ins.getValue()), ins.getOffset());
+    } else if (auto cat = dyn_cast<mach::ConcatOp>(def)) {
       unsigned pos = 0;
       for (Value part : cat.getParts()) {
-        APInt p = possibleOnes(part, depth + 1);
-        res.insertBits(p, pos);
+        llvm::KnownBits p = of(part);
+        out.insertBits(p, pos);
         pos += p.getBitWidth();
       }
-      return res;
     }
-    return APInt::getAllOnes(w);
+    memo.insert({v, out});
+    return out;
   }
 
   Value materializeBit(const BitInfo &bi, Location loc) {
@@ -2189,7 +2236,8 @@ private:
     if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
       // Disjoint bits up through `bit` => zero carry into `bit`, so
       // `(a + b)[bit] == (a | b)[bit]`.
-      APInt overlap = possibleOnes(addOp.getLhs()) & possibleOnes(addOp.getRhs());
+      APInt overlap = ~knownBits(addOp.getLhs()).Zero &
+                      ~knownBits(addOp.getRhs()).Zero;
       APInt lowMask = APInt::getLowBitsSet(w, bit + 1);
       if ((overlap & lowMask).isZero()) {
         BitInfo a = extractBit(addOp.getLhs(), bit, depth + 1);
@@ -2499,6 +2547,71 @@ private:
   }
 
   uint64_t lastTraced = 0;
+  /// With KRAFTWERK_VM_TRACE=1: the ops that compute `lv`, which stopped the
+  /// evaluation.
+  static void traceValue(const char *what, const LV &lv) {
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    if (!trace)
+      return;
+    static const char *kinds[] = {"none", "value", "stack", "stack select",
+                                  "memory", "return address"};
+    llvm::errs() << "vm-stop " << what << ": " << kinds[lv.kind] << " "
+                 << lv.off << " " << lv.off2 << "\n";
+    SmallVector<Value> todo;
+    DenseSet<Operation *> seen;
+    if (lv.v)
+      todo.push_back(lv.v);
+    for (unsigned i = 0; i < todo.size() && seen.size() < 60; ++i) {
+      Operation *def = todo[i].getDefiningOp();
+      if (!def) {
+        llvm::errs() << "vm-stop   argument " << todo[i] << "\n";
+        continue;
+      }
+      if (!seen.insert(def).second)
+        continue;
+      llvm::errs() << "vm-stop   " << *def << "\n";
+      for (Value v : def->getOperands())
+        if (!isa<mach::MemType>(v.getType()))
+          todo.push_back(v);
+    }
+  }
+  /// With KRAFTWERK_VM_TRACE=1: an operation that made an untracked value from
+  /// tracked ones, or put one on the stack.
+  void traceLost(Operation &op, const DenseMap<Value, LV> &env) const {
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    if (!trace)
+      return;
+    auto lost = [&](Value v) { return env.lookup(v).kind == LV::None; };
+    auto st = dyn_cast<mach::StoreOp>(op);
+    if (st ? !lost(st.getValue()) &&
+                 !containsUntracked(env.lookup(st.getValue()).v)
+           : llvm::none_of(op.getResults(), lost) ||
+                 llvm::any_of(op.getOperands(), lost))
+      return;
+    llvm::errs() << "vm-lost " << op.getName();
+    for (Value o : op.getOperands()) {
+      LV lv = env.lookup(o);
+      llvm::errs() << " [kind " << int(lv.kind) << " at " << lv.off;
+      if (lv.kind == LV::Val)
+        llvm::errs() << " " << lv.v;
+      llvm::errs() << "]";
+    }
+    // Where the bytes of a load came from: written by nothing, the return
+    // address, a stack address (or one of two), a value.
+    if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      LV mem = env.lookup(ld.getMem()), addr = env.lookup(ld.getAddr());
+      if (mem.kind == LV::Mem && addr.kind == LV::Stack)
+        for (unsigned i = 0; i < ld.getType().getIntOrFloatBitWidth() / 8; ++i) {
+          auto it = mem.mem->bytes.find(addr.off + i);
+          llvm::errs() << (it == mem.mem->bytes.end() ? " unwritten"
+                           : it->second.retAddr       ? " return-address"
+                           : it->second.stackOff      ? " stack-address"
+                           : it->second.v             ? " value"
+                                                      : " untracked");
+        }
+    }
+    llvm::errs() << "\n";
+  }
   // Flat mode: the call evalOp stopped at (target, state), for runTop.
   std::optional<std::pair<uint64_t, SmallVector<LV>>> pendingCall;
   bool evalOp(Operation &op, DenseMap<Value, LV> &env, Frame &frame,
@@ -2556,7 +2669,8 @@ private:
         return true;
       }
       if (addr.kind != LV::Val || containsUntracked(addr.v))
-        return fail("a load through an untracked address", &op), false;
+        return traceValue("load address", addr),
+               fail("a load through an untracked address", &op), false;
       if (auto a = constOf(addr)) {
         uint64_t at = a->getZExtValue();
         if (auto v = readGlobal(*mem.mem, at, w / 8, ld.getType(), loc)) {
@@ -2588,6 +2702,9 @@ private:
           }
         }
       }
+      if (usesStackBits(addr.v))
+        return traceValue("load address", addr),
+               fail("a load through an untracked address", &op), false;
       if (diamondDepth > 0 && !mem.mem->pendingStores.empty())
         return false;
       Value loadTok = mem.mem->token;
@@ -2606,7 +2723,9 @@ private:
          val = get(st.getValue());
       if (mem.kind != LV::Mem)
         return fail("a store to an untracked memory state", &op), false;
-      if (addr.kind != LV::Stack && val.kind == LV::Stack)
+      if (addr.kind != LV::Stack &&
+          (val.kind == LV::Stack ||
+           (val.kind == LV::Val && usesStackBits(val.v))))
         return fail("a stack address escapes into memory", &op), false;
       if (addr.kind != LV::Stack &&
           (val.kind != LV::Val || containsUntracked(val.v)))
@@ -2626,7 +2745,8 @@ private:
                   ? Byte{val.v, val.off, val.off2, 2, i, false}
               : val.kind == LV::RetAddr ? Byte{Value(), std::nullopt, 0, 0, i, true}
                                         : Byte{};
-      } else if (addr.kind == LV::Val && !containsUntracked(addr.v)) {
+      } else if (addr.kind == LV::Val && !containsUntracked(addr.v) &&
+                 !usesStackBits(addr.v)) {
         bool writesStack = (minMaterializedStackOff != INT64_MAX &&
                             exprUsesValue(addr.v, entrySp));
         if (diamondDepth > 0) {
@@ -2663,7 +2783,8 @@ private:
           next->unknownStore = true;
         }
       } else {
-        return fail("a store through an untracked address", &op), false;
+        return traceValue("store address", addr),
+               fail("a store through an untracked address", &op), false;
       }
       env[st.getResult()] = LV::memory(next);
       return true;
@@ -2819,6 +2940,11 @@ private:
     if (auto ins = dyn_cast<mach::InsertOp>(op)) {
       LV val = get(ins.getValue());
       LV dst = get(ins.getDest());
+      // The rest of a register that held a stack address: the address's bits.
+      if (val.kind == LV::Stack)
+        val = LV::val(stackBits(val.off, val.scale, loc));
+      if (dst.kind == LV::Stack)
+        dst = LV::val(stackBits(dst.off, dst.scale, loc));
       if ((val.kind == LV::Val && dst.kind != LV::Val) ||
           (val.kind != LV::Val && dst.kind == LV::Val)) {
         Value vv = val.kind == LV::Val
@@ -3055,22 +3181,30 @@ private:
         }
         return env[op.getResult(0)] = LV::val(constant(APInt(1, r), loc)), true;
       }
-      // Flags of stack pointer arithmetic: represent as untracked i1 undefs so
-      // bit-exact operations on RFLAGS (e.g. pushfq + checking TF/bit 8 = 0)
-      // preserve the known constant bits while keeping the unknown flag bits
-      // untracked.
-      if ((op.getName().getStringRef() == "mach.flag" ||
-           isa<arith::CmpIOp>(op)) &&
-          op.getNumResults() == 1 && op.getResult(0).getType().isInteger(1)) {
-        env[op.getResult(0)] =
-            LV::val(makeUntrackedUndef(op.getResult(0).getType(), loc));
+      // Otherwise compute with the bits of the address.
+      bool known = llvm::all_of(op.getOperands(), [&](Value v) {
+        LV lv = get(v);
+        return lv.kind == LV::Stack ||
+               (lv.kind == LV::Val && !containsUntracked(lv.v));
+      });
+      if (!known) {
+        // Flags of stack pointer arithmetic: represent as untracked i1 undefs so
+        // bit-exact operations on RFLAGS (e.g. pushfq + checking TF/bit 8 = 0)
+        // preserve the known constant bits while keeping the unknown flag bits
+        // untracked.
+        if ((op.getName().getStringRef() == "mach.flag" ||
+             isa<arith::CmpIOp>(op)) &&
+            op.getNumResults() == 1 && op.getResult(0).getType().isInteger(1)) {
+          env[op.getResult(0)] =
+              LV::val(makeUntrackedUndef(op.getResult(0).getType(), loc));
+          return true;
+        }
+        // Untracked: fine while nothing uses it; a use that matters stops the
+        // evaluation.
+        for (Value r : op.getResults())
+          env[r] = LV();
         return true;
       }
-      // Untracked: fine while nothing uses it; a use that matters stops the
-      // evaluation.
-      for (Value r : op.getResults())
-        env[r] = LV();
-      return true;
     }
 
     // Everything else: the operation on the emitted operands, folded.
@@ -3082,6 +3216,8 @@ private:
           env[r] = LV();
         return true;
       }
+      if (lv.kind == LV::Stack)
+        lv = LV::val(stackBits(lv.off, lv.scale, loc));
       if (lv.kind != LV::Val)
         return fail("an operand that is not a value", &op), false;
       map.map(v, lv.v);
@@ -3501,11 +3637,24 @@ private:
                    e.value().idx == e.index();
           }))
         return LV::stack(*raw[0].stackOff, raw[0].stackScale);
-      return LV();
+      if (llvm::any_of(raw, [](const Byte &x) {
+            return x.stackOff ? x.stackScale == 2 : !x.v;
+          }))
+        return LV();
     }
+    // Parts of a stack address are read as bits of it.
+    std::map<std::pair<int64_t, int>, Value> addresses;
     SmallVector<std::pair<Value, unsigned>> bytes;
-    for (const Byte &x : raw)
-      bytes.push_back({x.v, x.idx});
+    for (const Byte &x : raw) {
+      Value v = x.v;
+      if (x.stackOff) {
+        Value &bits = addresses[{*x.stackOff, x.stackScale}];
+        if (!bits)
+          bits = stackBits(*x.stackOff, x.stackScale, loc);
+        v = bits;
+      }
+      bytes.push_back({v, x.idx});
+    }
     SmallVector<Value> parts;
     for (unsigned i = 0; i < n;) {
       Value v = bytes[i].first;
@@ -3733,6 +3882,10 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
       stats = DevirtualizeStats();
       if (failed(attempt(workFn, image, options, stats, arch, entryAddr, assume,
                          flat))) {
+        if (getenv("KRAFTWERK_VM_TRACE"))
+          llvm::errs() << "vm-attempt assume=" << assume << " flat=" << flat
+                       << " ops=" << stats.evaluated << " " << stats.failure
+                       << "\n";
         // All failed: the reason of whichever got furthest.
         if (!stats.assumptions.empty() || !stats.envAssumptions.empty())
           stats.failure += " (assuming initial memory / environment)";

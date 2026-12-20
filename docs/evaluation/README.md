@@ -51,13 +51,13 @@ and once per protector.
 ### Virtualizing protectors
 
 `--devirtualize` on the virtualized builds of the arithmetic, constants and
-crackme programs. Since 2026-12-20, 16 of the 26 VMProtect 3.7.2 functions
+crackme programs. Since 2026-12-20, 21 of the 26 VMProtect 3.7.2 functions
 devirtualize; each matches the protected code in Unicorn on 200 random
 inputs. No function of the other builds does yet. Where the rest stops:
 
 | Protector | Where it stops |
 |---|---|
-| VMProtect 3.7.2 (10 of 26) | An unresolved handler jump (5) or a load through an untracked address (4); one recursion whose depth is an input |
+| VMProtect 3.7.2 (5 of 26) | Loops and recursion over input data (`name_hash`, `mix`, `expected_serial`, `parse_serial`, `check_license`): they are unrolled, which does not end |
 | VMProtect 3.12.0 (all 26) | Stores through an untracked address early in the program (23), a store of an untracked value (3) |
 | Code Virtualizer (Tiger, Fish, Dolphin) | "a stack address escapes into memory" (the VM context keeps stack pointers in memory) |
 | Enigma Protector | VM is in packed sections. `--emulate-loader` runs the unpacker through 5910 Windows API calls, then stops where it opens its own executable (needs emulated file APIs serving the image) |
@@ -70,6 +70,6 @@ inputs. No function of the other builds does yet. Where the rest stops:
 
 ### Open work
 
-1. The unresolved handler jumps and untracked addresses in the table above.
+1. Virtual loops over input data, and the untracked addresses in the table above.
 2. Emulated file APIs that serve the image's own bytes.
 3. Function mapping for recompiled builds.

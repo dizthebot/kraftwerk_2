@@ -726,10 +726,16 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Virtual branches on merged flags, bits of stack addresses (2026-12-20)
+
+- `lib/VM/Devirtualize.cpp`: `knownBits` follows zeros and ones (was: possible ones only), so a flag merge `(fa & m) + ~(~fb | m)` is seen as disjoint and a bytecode pointer picked by one flag bit forks. `stackBits`: parts of a stack address are expressions over their own symbol, and cancel in opaque values; `usesStackBits` refuses them as an address, in a store outside the stack and as a call argument.
+- `KRAFTWERK_VM_TRACE=1` also prints every attempt's reason, the expression that stopped it (`vm-stop`) and where a value became untracked (`vm-lost`). Lift format 29. Test: `Lift/vm-flag-branch.test`.
+- No unresolved handler jump or untracked address is left in the older version's samples; what is left there are virtual loops and recursion over input data. Next: keep such loops as loops (merge states at a virtual address seen before) instead of unrolling; then the newer version's stores through untracked addresses (cause not looked at yet).
+
 ## VM entries through calls that never return (2026-12-20)
 
 - `lib/VM/Devirtualize.cpp`: callee returns are checked against the pushed address, and a second, "flat" evaluation treats calls as push and jump (docs/vm-dialect.md, "Calls"). Before, the evaluator ran whole virtual programs correctly and then went on behind the entry `call`, into padding. Unused `rdtsc` is dropped from the result. Lift format 28. Test: `Lift/vm-call-entry.test`.
-- First functions of a commercial VM devirtualized, each checked with `kraftwerk-difftest --devirtualize`; numbers and what stops the rest in `docs/evaluation/README.md`. Next: the unresolved handler jumps (cause not looked at yet; virtual branches on input data are the first thing to check), then the newer version's stores through untracked addresses.
+- First functions of a commercial VM devirtualized, each checked with `kraftwerk-difftest --devirtualize`; numbers and what stops the rest in `docs/evaluation/README.md`.
 - `corpus-private/obfuscator-results/scripts/eval.py` uses the `build-full` tools whatever `$KW` says.
 
 ## Pushed-return calls, unflattening (2026-12-20)
