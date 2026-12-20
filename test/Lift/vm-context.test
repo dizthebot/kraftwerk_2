@@ -53,6 +53,16 @@
 # SAME-NOT: if (
 # SAME: {{^ *}}return rsi + rdi;
 
+# The top found through its low bits, which the stack pointer at entry fixes.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_align","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ALIGN
+# ALIGN-NOT: if (
+# ALIGN: {{^ *}}return rsi + rdi;
+
+# Junk chooses one of two slots of data far from the context.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_far","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=FAR
+# FAR-NOT: if (
+# FAR: {{^ *}}return rsi + rdi;
+
 # A function called later finds the frame by the context: what it writes there
 # counts.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_escape","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ESCAPE
@@ -63,7 +73,7 @@
 # STORES-COUNT-5: mach.store
 # STORES-NOT: mach.store
 
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS ctx_plain (200 trials)
 # DIFF: PASS ctx_slot (200 trials)
 # DIFF: PASS ctx_ones (200 trials)
@@ -74,4 +84,6 @@
 # DIFF: PASS ctx_narrow (200 trials)
 # DIFF: PASS ctx_many (200 trials)
 # DIFF: PASS ctx_same (200 trials)
+# DIFF: PASS ctx_align (200 trials)
+# DIFF: PASS ctx_far (200 trials)
 # DIFF: PASS ctx_escape (200 trials)

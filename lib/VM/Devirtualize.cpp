@@ -3023,6 +3023,16 @@ private:
     return false;
   }
 
+  /// Whether `addr` is one of a few addresses in the image (a choice of the
+  /// obfuscation between slots of its own data).
+  bool fewGlobals(Value addr) const {
+    constexpr size_t kFew = 8;
+    auto all = valuesOf(addr);
+    return all && all->size() > 1 && all->size() <= kFew &&
+           llvm::all_of(*all,
+                         [&](uint64_t a) { return !image.bytesAt(a).empty(); });
+  }
+
   /// All values `v` can have, if they are few constants behind selects.
   using Values = std::optional<std::set<uint64_t>>;
   Values valuesOf(Value v) const {
@@ -3230,7 +3240,29 @@ private:
     }
     Value input(Value v) {
       inputs.push_back(v);
-      return v;
+      return v == ev.entrySp ? alignedSp() : v;
+    }
+    /// The stack pointer at entry with the low bits the convention fixes set
+    /// as it says (they are what they are): for code that aligns the stack.
+    Value spAligned;
+    Value alignedSp() {
+      if (spAligned)
+        return spAligned;
+      auto [align, bias] = ev.entryAlignment();
+      auto type = dyn_cast<IntegerType>(ev.entrySp.getType());
+      if (!align || !llvm::isPowerOf2_32(align) || !type)
+        return spAligned = ev.entrySp;
+      const unsigned w = type.getWidth();
+      OpBuilder::InsertionGuard g(tb);
+      tb.setInsertionPointToStart(&block);
+      Value keep = arith::ConstantOp::create(
+          tb, loc, tb.getIntegerAttr(type, ~APInt(w, align - 1)));
+      Value low = arith::ConstantOp::create(
+          tb, loc,
+          tb.getIntegerAttr(type, APInt(w, uint64_t(bias) & (align - 1))));
+      return spAligned = arith::OrIOp::create(
+                 tb, loc, arith::AndIOp::create(tb, loc, ev.entrySp, keep),
+                 low);
     }
     Value copy(Value v) {
       if (matchPattern(v, m_Constant()))
@@ -3327,7 +3359,8 @@ private:
     /// What `v` is above `base` (null: `v` itself), if that is constant.
     std::optional<uint64_t> constant(Value v, Value base) {
       if (base)
-        v = arith::SubIOp::create(tb, loc, v, base);
+        v = arith::SubIOp::create(tb, loc, v,
+                                  base == ev.entrySp ? alignedSp() : base);
       return ev.opts.resolve.proveConstantValue(v, 0);
     }
   };
@@ -5054,6 +5087,19 @@ private:
             setGlobal(*next, a->getZExtValue() + i, byteOf(val, i), address);
           if (!storedOnce.insert(a->getZExtValue()).second)
             rewritten.insert(a->getZExtValue());
+        } else if (diamondDepth == 0 && !isAddress(val) &&
+                   fewGlobals(addr.v)) {
+          // One of a few addresses of the image: what each holds now is
+          // read back from memory; the other globals stay known.
+          Type type = stored.getType();
+          const auto few = valuesOf(addr.v);
+          for (uint64_t at : *few) {
+            Value from = constant(APInt(arch->pointerBytes * 8, at), loc);
+            LV now = LV::val(
+                mach::LoadOp::create(b, loc, type, next->token, from));
+            for (unsigned i = 0; i < w / 8; ++i)
+              setGlobal(*next, at + i, byteOf(now, i), false);
+          }
         } else {
           // It may have written any global: what was stored is no longer
           // known, and initial values can no longer be assumed.

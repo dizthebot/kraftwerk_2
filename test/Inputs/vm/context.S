@@ -6,7 +6,7 @@
 .balign 8
 handlers:
   .quad h_x, h_y, h_add, h_exit, h_slot, h_ones, h_wide, h_copy, h_paths
-  .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same
+  .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same, h_align, h_far
 code_plain:  .byte 0, 1, 2, 3            // x + y
 code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
 code_ones:   .byte 0, 1, 5, 2, 3
@@ -17,6 +17,8 @@ code_hidden: .byte 0, 1, 9, 2, 3
 code_narrow: .byte 0, 1, 10, 2, 3
 code_many:   .byte 0, 1, 11, 2, 3
 code_same:   .byte 0, 1, 12, 13, 14, 2, 3
+code_align:  .byte 0, 1, 15, 2, 3
+code_far:    .byte 0, 1, 16, 2, 3
 
 .bss
 .balign 16
@@ -29,6 +31,12 @@ context:
 .set c_slots, 32      // 4 slots
 .set c_flag, 96
 .set c_junk, 104
+
+// Data of its own, far from the context.
+.balign 16
+  .zero 8192
+far:
+  .zero 16
 
 .text
 .macro program name, code
@@ -56,6 +64,8 @@ program ctx_hidden, code_hidden
 program ctx_narrow, code_narrow
 program ctx_many, code_many
 program ctx_same, code_same
+program ctx_align, code_align
+program ctx_far, code_far
 
 // After the virtual machine: a function finds the frame by the context and
 // writes to it.
@@ -297,3 +307,26 @@ h_same:
   jmp dispatch
 1:
   ud2
+
+// The address of the top through its low bits: the top is 8 more than a
+// multiple of 16 (as the stack pointer at entry), so vsp ^ 8 is vsp - 8.
+h_align:
+  mov rax, qword ptr [r10 + c_vsp]
+  xor rax, 8
+  mov rcx, qword ptr [rax + 8]
+  not rcx
+  not rcx
+  mov qword ptr [rax + 8], rcx
+  jmp dispatch
+
+// Junk chooses one of two slots of other data: written there, read back.
+h_far:
+  vpop rax
+  lea rdx, [rip + far]
+  lea r8, [rip + far + 8]
+  test byte ptr [r10 + c_junk], 4
+  cmovne rdx, r8
+  mov qword ptr [rdx], rax
+  mov r8, qword ptr [rdx]
+  vpush r8
+  jmp dispatch
