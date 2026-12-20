@@ -94,6 +94,9 @@ static cl::opt<unsigned> variants("variants", cl::init(3),
                                   cl::desc("encodings per form"));
 static cl::opt<bool> verbose("v", cl::desc("print every form"));
 static cl::opt<unsigned> trials("trials", cl::init(100));
+static cl::opt<unsigned long long> maxInsns(
+    "max-insns", cl::init(50'000'000),
+    cl::desc("instructions a reference run or a bridged call may take"));
 static cl::opt<unsigned> seed("seed", cl::init(1));
 static cl::opt<bool> mbaSimplify(
     "mba", cl::desc("run mba-simplify (SiMBA) before export"));
@@ -547,11 +550,16 @@ public:
     std::memcpy(&rsp, slot(unsigned(Reg::RSP)), 8);
     uint64_t retAddr = *reinterpret_cast<uint64_t *>(rsp);
     envStop.clear();
-    uc_err e = uc_emu_start(uc, target, retAddr, 0, 50'000'000);
+    // Returns to an address of its own: a recursive function comes by its
+    // real return address in its inner calls, too.
+    const uint64_t until = kReturnAddr;
+    std::memcpy(reinterpret_cast<void *>(rsp), &until, 8);
+    uc_err e = uc_emu_start(uc, target, until, 0, maxInsns);
     uint64_t pc = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &pc);
+    std::memcpy(reinterpret_cast<void *>(rsp), &retAddr, 8);
     if (bridgeError.empty() &&
-        (e != UC_ERR_OK || !envStop.empty() || pc != retAddr))
+        (e != UC_ERR_OK || !envStop.empty() || pc != until))
       bridgeError = formatv("call to {0:x}: {1}", target,
                             !envStop.empty() ? envStop
                             : e != UC_ERR_OK ? std::string(uc_strerror(e))
@@ -602,7 +610,7 @@ public:
     std::memcpy(&esp, slot(unsigned(Reg::RSP)), 8);
     uint32_t retAddr = *reinterpret_cast<uint32_t *>(esp);
     envStop.clear();
-    uc_err e = uc_emu_start(uc, target, retAddr, 0, 50'000'000);
+    uc_err e = uc_emu_start(uc, target, retAddr, 0, maxInsns);
     uint64_t pc = 0;
     uc_reg_read(uc, UC_X86_REG_EIP, &pc);
     if (bridgeError.empty() &&
@@ -814,7 +822,7 @@ public:
               },
               traceOut.get(), 1, 0);
       }
-      uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, 50'000'000);
+      uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, maxInsns);
       if (traceHook)
         uc_hook_del(uc, traceHook);
       traceOut.reset();

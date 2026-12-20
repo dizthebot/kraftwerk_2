@@ -1,0 +1,58 @@
+# Virtual loops over input data stay loops, recursive virtual code becomes
+# calls.
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/loop.S -o %t
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_single","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SINGLE
+# SINGLE: if (rdi == 0)
+# SINGLE: for (i = rdi; ; i--) {
+# SINGLE: * 3) ^ i;
+# SINGLE-NOT: for (
+# SINGLE: return
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_nested","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=NESTED
+# NESTED: for (i = rdi; ; i--) {
+# NESTED: for (j = rsi; ; j--) {
+# NESTED: + i) * 3) ^ j;
+# NESTED-NOT: for (
+# NESTED: return
+
+# The state variable is the distance of a virtual jump: it has to be known
+# there, so each state keeps its own code and the variable is gone.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_states","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=STATES
+# STATES: for (i = rdi; ; i -= 2) {
+# STATES: [[R:t[0-9]+]] = i + t
+# STATES: [[R]] * 5;
+
+# A function whose virtual code calls it again calls itself; what its calls
+# leave alone (the bytecode pointer) is assumed first, then checked.
+# RUN: kraftwerk-lift %t --func=vm_rec --resolve --devirtualize --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=REC
+# REC: vm_rec: devirtualized
+# REC: assum{{.*}}the virtual machine behaves the same deeper in the stack (virtual calls of vm_rec)
+# REC: mach.call
+# REC-NOT: {{mach.call|jump_indirect}}
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_outer","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=OUTER
+# OUTER: ret = vm_rec(rdi, rsi
+# OUTER-NEXT: return ret + rsi;
+
+# Pointers into the frame: each way in with another one is another point of
+# the program, so these are exact.
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_single:small,small --func=vm_nested:small,small --func=vm_states:small,small --func=vm_rec:small --func=vm_outer:small --func=vm_pointer:small,ptr --func=vm_alias:small,ptr 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS vm_single (200 trials)
+# DIFF: PASS vm_nested (200 trials)
+# DIFF: PASS vm_states (200 trials)
+# DIFF: PASS vm_rec (200 trials)
+# DIFF: PASS vm_outer (200 trials)
+# DIFF: PASS vm_pointer (200 trials)
+# DIFF: PASS vm_alias (200 trials)
+
+# Merged with an input, such a pointer may write any tracked slot: refused.
+# RUN: kraftwerk-lift %t --func=vm_merged --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=MERGED
+# MERGED: vm_merged: not devirtualized: a store through an untracked address
+
+# So is a stack that grows with the input, and soon.
+# RUN: kraftwerk-lift %t --func=vm_grow --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=GROW
+# GROW: vm_grow: not devirtualized: virtual code that runs ever deeper in the stack
+
+# A reference run over its budget is no result.
+# RUN: not kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=1 --func=vm_single:0x20 --max-insns=100 2>&1 | FileCheck %s --check-prefix=BUDGET
+# BUDGET: FAIL vm_single: unicorn stopped at {{.*}} (instruction budget?)

@@ -45,7 +45,7 @@ struct DevirtualizeOptions {
   /// How callees (the interpreter) are lifted: resolution of their jump
   /// tables (the handler dispatch) with these options.
   x86::ResolveOptions resolve;
-  unsigned maxEvaluated = 4'000'000; // IR operations, all frames together
+  unsigned maxEvaluated = 16'000'000; // IR operations, all frames together
   unsigned maxDepth = 8;             // nested calls evaluated inline
   /// If the exact evaluation fails, retry with writable memory that is
   /// read before it is written holding its initial (image) value; each

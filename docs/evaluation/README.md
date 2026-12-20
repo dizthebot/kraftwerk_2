@@ -51,14 +51,18 @@ and once per protector.
 ### Virtualizing protectors
 
 `--devirtualize` on the virtualized builds of the arithmetic, constants and
-crackme programs. Since 2026-12-20, 21 of the 26 VMProtect 3.7.2 functions
-devirtualize; each matches the protected code in Unicorn on 200 random
-inputs. No function of the other builds does yet. Where the rest stops:
+crackme programs. Since 2026-12-20, all 26 functions of the VMProtect 3.7.2
+build and all 26 of the 3.12.0 build devirtualize, with loops as loops and
+recursion as calls; each matches the protected code in Unicorn on 50 to 200
+random inputs, and `parse_serial` and `check_license` also on 21 valid, nearly
+valid and malformed serials. The two that call the recursive `mix`, and `mix`
+itself, rest on one stated assumption: that the virtual machine behaves the
+same deeper in the stack. Most take a few seconds; the slowest (3.12.0) are
+`expected_serial` with about 50 s and `check_license` with about two minutes.
+No function of the other builds devirtualizes yet. Where they stop:
 
 | Protector | Where it stops |
 |---|---|
-| VMProtect 3.7.2 (5 of 26) | Loops and recursion over input data (`name_hash`, `mix`, `expected_serial`, `parse_serial`, `check_license`): they are unrolled, which does not end |
-| VMProtect 3.12.0 (all 26) | Stores through an untracked address early in the program (23), a store of an untracked value (3) |
 | Code Virtualizer (Tiger, Fish, Dolphin) | "a stack address escapes into memory" (the VM context keeps stack pointers in memory) |
 | Enigma Protector | VM is in packed sections. `--emulate-loader` runs the unpacker through 5910 Windows API calls, then stops where it opens its own executable (needs emulated file APIs serving the image) |
 
@@ -70,6 +74,6 @@ inputs. No function of the other builds does yet. Where the rest stops:
 
 ### Open work
 
-1. Virtual loops over input data, and the untracked addresses in the table above.
+1. Stack pointers in the VM context (the first row of the table above).
 2. Emulated file APIs that serve the image's own bytes.
 3. Function mapping for recompiled builds.

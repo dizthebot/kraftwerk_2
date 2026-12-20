@@ -1,0 +1,59 @@
+# Virtual registers and flags in a frame on the stack; the dispatcher pushes
+# the handler's address and returns to it, and one handler is listed as a
+# function.
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/frame.S -o %t
+
+# The flags are merged into the old ones each time around. A loop has to keep
+# which bits of them never change (vm_flags looks at TF), and each way a
+# branch on ZF goes has to know the flag wherever it is masked out.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_flags","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=FLAGS
+# FLAGS: for (i = rdi; ; i--) {
+# FLAGS: + i) * 3;
+# FLAGS-NOT: for (
+# FLAGS: return
+
+# SF and OF added up.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_less","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LESS
+# LESS: return (int64_t)rdi < (int64_t)rsi ? rdi * 3 : rsi;
+
+# A byte of the frame nothing was written to has some value.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_junk","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=JUNK
+# JUNK: return rsi + rdi;
+
+# A store to one of two virtual registers.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_put","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PUT
+# PUT: return rdi == rsi ? rdi + 5 : rdi * 5 + 2;
+
+# Branches inside handlers: the two values of a slot are merged as a whole,
+# and a slot written on one side only is not as it was before both.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_min","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=MIN
+# MIN: return (rsi + 1 + smin64(rdi, rsi)) * 3;
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_once","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ONCE
+# ONCE: return (int64_t)rdi < 0xa ? rsi : rdi;
+
+# Both of it in a loop: registers first written inside it are its variables.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_last","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LAST
+# LAST: for (i = rdi; ; i--) {
+# LAST: ^ i : (i * 5) ^ 1;
+# LAST-NOT: for (
+# LAST: return
+
+# The flags saved at a virtual call have the same fixed bits as at the entry.
+# RUN: kraftwerk-lift %t --func=vm_rec --resolve --devirtualize --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=REC
+# REC: vm_rec: devirtualized
+# REC: mach.call
+# REC-NOT: {{mach.call|jump_indirect}}
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_flags:small,any --func=vm_less --func=vm_less:small,small --func=vm_junk --func=vm_put --func=vm_put:small,small --func=vm_min --func=vm_min:small,small --func=vm_once --func=vm_once:small,small --func=vm_last:small,small --func=vm_rec:small,any 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS vm_flags (200 trials)
+# DIFF: PASS vm_less (200 trials)
+# DIFF: PASS vm_less (200 trials)
+# DIFF: PASS vm_junk (200 trials)
+# DIFF: PASS vm_put (200 trials)
+# DIFF: PASS vm_put (200 trials)
+# DIFF: PASS vm_min (200 trials)
+# DIFF: PASS vm_min (200 trials)
+# DIFF: PASS vm_once (200 trials)
+# DIFF: PASS vm_once (200 trials)
+# DIFF: PASS vm_last (200 trials)
+# DIFF: PASS vm_rec (200 trials)

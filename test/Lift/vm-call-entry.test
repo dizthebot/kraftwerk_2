@@ -26,6 +26,8 @@
 # DIFF: PASS vm_twice (200 trials)
 # DIFF: PASS around (200 trials)
 
-# A virtual loop whose count is an input cannot be unrolled: refused soon.
-# RUN: kraftwerk-lift %t --func=vm_loop --resolve --devirtualize --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=LOOP
-# LOOP: vm_loop: not devirtualized: a virtual loop or recursion that depends on input data
+# A virtual loop whose count is an input stays a loop (more in vm-loop.test).
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_loop","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LOOP
+# LOOP: return rsi * (rdi + 1);
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=20 --func=vm_loop:0x1 --func=vm_loop:0x25 2>&1 | FileCheck %s --check-prefix=LOOPD
+# LOOPD-COUNT-2: PASS vm_loop (20 trials)

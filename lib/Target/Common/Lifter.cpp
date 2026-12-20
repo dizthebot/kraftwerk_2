@@ -101,6 +101,7 @@ private:
   std::set<uint64_t> noReturnCalls; // call instructions that end a block
   std::set<uint64_t> trapStubs;     // undecodable addresses
   std::set<uint64_t> skipped;       // not decoded (stub unless decoded later)
+  std::map<uint64_t, uint64_t> beyond; // past LiftOptions::maxBlocks -> entry
   std::set<uint64_t> untakenOnly;   // leaders only as an untaken branch side
   std::vector<Copy> copies;         // to be emitted
 };
@@ -203,8 +204,19 @@ static Value splitSelect(Block *block, Operation *before) {
 LogicalResult FunctionLifter::discover(uint64_t entry) {
   SmallVector<uint64_t> work{entry};
   leaders.insert(entry);
+  unsigned walked = 0;
   while (!work.empty()) {
-    uint64_t addr = work.pop_back_val();
+    uint64_t addr = opts.maxBlocks ? work.front() : work.back();
+    if (opts.maxBlocks) {
+      work.erase(work.begin());
+      if (walked++ >= opts.maxBlocks && !insns.count(addr)) {
+        skipped.insert(addr);
+        beyond[addr] = entry;
+        continue;
+      }
+    } else {
+      work.pop_back();
+    }
     while (true) {
       if (insns.count(addr) || trapStubs.count(addr))
         break;
@@ -276,7 +288,7 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
           addLeader(in.next(), work);
         break;
       }
-      if (auto c = in.callTarget(); c && !returns(*c)) {
+      if (auto c = in.callTarget(); c && !opts.maxBlocks && !returns(*c)) {
         noReturnCalls.insert(addr);
         break;
       }
@@ -288,7 +300,10 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
 
 void FunctionLifter::emitStub(uint64_t addr, Block *block) {
   b.setInsertionPointToEnd(block);
-  Location loc = locFor(addr);
+  // A jump to its own address says that the code there cannot be translated:
+  // code that was only left out gets another location.
+  auto cut = beyond.find(addr);
+  Location loc = locFor(cut == beyond.end() ? addr : cut->second);
   if (trapStubs.count(addr)) {
     mach::TrapOp::create(b, loc);
     return;

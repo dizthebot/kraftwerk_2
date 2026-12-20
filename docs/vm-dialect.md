@@ -28,17 +28,49 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   switch on a value loaded from the handler table after a byte fetch is a
   dispatch and becomes a `vm.insn`; the handler's code on real inputs is
   emitted after it. Anything inexact refuses with a reason (branch on input
-  data, stack address escaping to non-stack memory, unwritten stack bytes,
-  indirect calls, budget).
+  data, stack address escaping to non-stack memory, indirect calls, budget).
+  Code is lifted in pieces of about 8 blocks as it is reached
+  (`LiftOptions::maxBlocks`): behind junk branches there can be thousands.
+- A stack byte that was never written has some value, the same at each read
+  (one `mach.undef` at the entry); VMs copy such bytes of their registers
+  around. Once a callee may have written there it is untracked.
+- A byte written on one side of a merged branch is the choice between that and
+  what was there. A store to one of two stack slots forks.
+- A fork decides a bit: both the condition and every mask of the same bit fold
+  in each arm (a VM computes the next bytecode address, its key and the stack
+  slot from one flag, each time anew).
+- `ret` to an address that does not follow a call, with a byte of bytecode
+  fetched since the last dispatch, is a dispatch. A handler may be listed as a
+  function: it is a call only with a return address on the stack.
 - Calls: first evaluated as calls, through the callee's resolved lift; a
   callee that does not pop the address its call pushed is refused. Then
   "flat": a call is a push and a jump, and every `ret` goes where the popped
   value says. That follows VMs whose entry is a `call` that never returns
   (its return address is the bytecode pointer or key) and whose last `ret`
   goes to the caller of the whole function. Branches on input data fork at
-  any depth there. A virtual branch that forks more than 16 times is an
-  input-dependent loop or recursion and is refused. `KRAFTWERK_VM_TRACE=1`
-  prints the addresses evaluated, to compare with an emulator's trace.
+  any depth there. `KRAFTWERK_VM_TRACE=1` prints the addresses evaluated, to
+  compare with an emulator's trace.
+- Loops over constants are unrolled. Once a virtual branch forks more than 8
+  times, the evaluation starts again and keeps loops (`LoopPlan`): where a
+  jump goes to a handler is a point of the virtual program (handler, position
+  in the bytecode, stack layout), and one reached twice becomes a block whose
+  arguments are what differs between the ways in. Which parts differ is found
+  by repeating the evaluation until no way in brings a new one. A merged
+  constant that a jump needs (a state variable, a virtual return address) is
+  made part of the point instead. The bits of an argument that are the same
+  on all ways in stay known (fixed bits of saved flags), checked at each way
+  in like the rest; arguments that count are given up at once. A pointer into
+  the frame merged with
+  anything else is only a number: a store through it is refused.
+- Recursion: virtual code that keeps running deeper in the stack is looked for
+  among the functions whose first virtual instruction it is (`EntryPoint`, the
+  state there in terms of the function's inputs). Arriving there again is a
+  call of that function, with the inputs that give this state. What differs
+  and is no input (junk, copies of the stack pointer) is evaluated again as
+  untracked, so the result cannot depend on it. What inner calls leave alone
+  (`CallSummary`: memory, registers, inputs not read) is read off the result
+  it was assumed for. Stated as an assumption: the virtual machine behaves
+  the same deeper in the stack.
 - Parts of stack addresses (a half read back, a byte overwritten) are computed
   with as bits of the entry stack pointer, since opaque values mix them in and
   cancel them out. An address built from them, a store of them outside the

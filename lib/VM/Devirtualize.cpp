@@ -30,9 +30,14 @@
 //
 // Exactness: values that are not tracked stop the evaluation (and leave the
 // function as it was) instead of being guessed: an unmergeable branch on
-// input data, a stack address used as data or stored elsewhere, a read of
-// stack bytes no store wrote, an unresolved indirect jump or call, system
-// calls, the budget.
+// input data, a stack address used as data or stored elsewhere, an unresolved
+// indirect jump or call, system calls, the budget. A stack byte no store
+// wrote is one `mach.undef`: some value, the same wherever it is read.
+//
+// Loops: the bytecode is unrolled as it runs. Where a virtual branch on input
+// data repeats, the evaluation is done again with a LoopPlan, which merges
+// the paths that arrive at the same point of the virtual program; recursive
+// virtual code becomes calls of the function it starts (EntryPoint).
 //
 // Writable globals: stores to constant addresses outside the stack are
 // emitted (the side effect stays) and remembered byte by byte, so a later
@@ -57,14 +62,18 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetOperations.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/KnownBits.h"
 
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -149,10 +158,140 @@ struct LV {
   static LV retAddr() { LV l; l.kind = RetAddr; return l; }
 };
 
+/// The state at the first virtual instruction of a function, in terms of its
+/// inputs. Virtual calls enter a function's bytecode there, without its native
+/// entry: a state that is this one for other inputs is a call of it.
+struct EntryPoint {
+  struct Slot {
+    enum Kind {
+      Any,    // untracked: nothing depends on it
+      Opaque, // computed from inputs
+      Arg,    // input `arg`, or byte `at` of it
+      Const,  // `value`
+      Stack,  // entry_sp * scale + at (byte `idx` of it)
+      Ret,    // the return address
+      Bits,   // bits that are 0 (-1), 1 (-2) or a one-bit input
+    } kind = Any;
+    unsigned arg = 0, idx = 0;
+    int64_t at = 0;
+    int8_t scale = 1;
+    APInt value;
+    SmallVector<int, 8> bits;
+  };
+  uint64_t function = 0;
+  Block *block = nullptr; // the handler
+  uint64_t data = 0;      // the position in the bytecode
+  std::vector<Slot> regs;
+  std::map<int64_t, Slot> bytes;
+};
+/// Parts of that state which differ at a virtual call. They must not matter:
+/// the function is evaluated with them untracked.
+struct EntryLoss {
+  std::set<unsigned> regs;
+  std::set<int64_t> bytes;
+};
+
+/// What the evaluated body of a function says about calls of it.
+struct CallSummary {
+  bool pure = false;             // it uses no memory but its own frame
+  std::set<unsigned> unread;     // inputs it does not read
+  std::set<unsigned> preserved;  // registers it returns as they were
+  bool operator==(const CallSummary &o) const {
+    return pure == o.pure && unread == o.unread && preserved == o.preserved;
+  }
+};
+
+/// How virtual loops are kept as loops, learnt over several evaluations.
+///
+/// Each dispatch is a program point (`Key`: the handler, where the bytecode
+/// was last read, the stack layout). A point reached twice becomes a header:
+/// a block whose arguments are the parts of the state that differ between the
+/// ways in. What differs is only known at the second arrival, so the
+/// evaluation is repeated until no arrival finds a new difference (`dirty`).
+/// A merged value that a jump turns out to need (a virtual return address)
+/// is made part of the key instead (`control`).
+struct LoopPlan {
+  using Key = std::vector<uint64_t>;
+  struct Slots {
+    std::set<unsigned> regs, lostRegs;  // arguments; untracked from here on
+    std::set<int64_t> bytes, lostBytes; // of the stack, the same
+    // Those among the arguments that may be bits of a stack address.
+    std::set<unsigned> addressRegs;
+    std::set<int64_t> addressBytes;
+    // Bits of the arguments that are not the same on all ways in, by the byte
+    // of the stack or of the register; the others keep what is known of them.
+    struct Open {
+      uint8_t bits = 0;
+      unsigned times = 0; // widened
+    };
+    std::map<std::pair<bool, int64_t>, Open> open;
+    std::set<uint64_t> globals; // stored bytes no longer known
+    bool unknownStore = false, externalCall = false, stackEscaped = false;
+    int64_t escapedFloor = INT64_MAX;
+  };
+  struct Control {
+    std::set<unsigned> regs;
+    std::set<int64_t> bytes;
+  };
+  std::map<Key, Slots> headers;
+  std::map<Key, Control> control; // by the key without control values
+  bool dirty = false;
+
+  // Recursion: virtual calls of functions whose entry point is known are
+  // emitted as calls.
+  struct Callee {
+    EntryPoint entry;
+    EntryLoss loss;
+    bool verified = false; // it does not depend on what `loss` names
+    CallSummary summary;
+  };
+  bool probe = false;      // stop at the first virtual instruction
+  std::optional<EntryPoint> own;
+  EntryLoss ownLoss;
+  CallSummary ownSummary; // assumed of its inner calls, checked on the result
+  bool calledItself = false;
+  std::vector<Callee> callees;
+  // Points reached again and again ever deeper in the stack.
+  std::set<std::pair<Block *, uint64_t>> recursive;
+};
+
+/// The code lifted on the way, shared by all evaluations of a function.
+struct LiftedCode {
+  OwningOpRef<ModuleOp> module;
+  std::map<uint64_t, func::FuncOp> lifted;
+  std::map<uint64_t, func::FuncOp> fragments;
+};
+
+/// Lifts a threaded-dispatch handler/fragment on demand, keeping `ret` as
+/// `mach.jump_indirect {kraftwerk.ret}` so VM exit returns can dispatch to
+/// imports, continuations, or the caller's return address.
+std::optional<func::FuncOp> liftFragmentOf(LiftedCode &code,
+                                           const BinaryImage &image,
+                                           uint64_t addr) {
+  if (auto it = code.fragments.find(addr); it != code.fragments.end())
+    return it->second;
+  x86::LiftOptions lo;
+  lo.stubUntranslatable = true;
+  lo.retProbes = true;
+  lo.maxBlocks = 8;
+  auto f = x86::liftFunction(*code.module, image, addr,
+                             llvm::formatv("frag_{0:x}", addr).str(), lo);
+  if (failed(f))
+    return std::nullopt;
+  PassManager pm(code.module->getContext(), func::FuncOp::getOperationName());
+  pm.addPass(createCanonicalizerPass());
+  pm.addPass(createCSEPass());
+  pm.addPass(createCanonicalizerPass());
+  (void)pm.run(*f);
+  code.fragments[addr] = *f;
+  return *f;
+}
+
 struct ImportTarget {
   Value targetVal; // SSA value passed to mach.call
   std::string name;
   uint64_t key = 0; // IAT slot or thunk address (for diamond matching)
+  CallSummary summary;
 };
 
 class Evaluator {
@@ -160,14 +299,22 @@ public:
   Evaluator(const BinaryImage &image, const common::ArchInfo *arch,
             const DevirtualizeOptions &opts, DevirtualizeStats &stats,
             OpBuilder &b, Value entrySp, Value entryMem, bool assume,
-            bool flat)
+            bool flat, LiftedCode &code, LoopPlan *plan)
       : image(image), arch(arch), opts(opts), stats(stats), b(b),
         entrySp(entrySp), entryMem(entryMem), assume(assume), flat(flat),
-        callees(ModuleOp::create(b.getUnknownLoc())) {
+        code(code), callees(code.module), lifted(code.lifted), plan(plan) {
     for (const auto &seg : image.segments())
       if (seg.name == ".loader_heap")
         loaderHeapRanges.push_back({seg.addr, seg.addr + seg.bytes.size()});
   }
+
+  /// An integer SSA value that can take at most two constant values:
+  /// either a single constant (`!cond`), or `cond ? cTrue : cFalse`.
+  struct TwoValued {
+    Value cond; // null => single constant cFalse
+    APInt cTrue;
+    APInt cFalse;
+  };
 
   /// Evaluates the top-level function `f` into `out`, emitting multi-block CFG
   /// (`cf.cond_br` + `func.return`) whenever control flow splits on input data
@@ -182,6 +329,8 @@ public:
       DenseMap<Value, LV> env;
       Frame frame;
       std::optional<std::pair<uint64_t, uint64_t>> fetch;
+      uint64_t data = 0;
+      bool dispatched = false; // at the start of the code a jump went to
     };
 
     DenseMap<Value, LV> initEnv;
@@ -193,29 +342,35 @@ public:
     worklist.push_back(Task{&out.front(), entrySrc, 0, std::move(initEnv),
                             Frame{entry, false, 0}, std::nullopt});
 
-    constexpr unsigned kMaxSplits = 64;
-    unsigned splits = 0;
-    // How often each virtual branch split (its code and the bytecode last
-    // fetched). One that keeps doing so is a loop or a recursion whose count
+    const unsigned kMaxSplits = plan ? 4096 : 64;
+    // How often each virtual branch split (its code and where the bytecode
+    // was last read). One that keeps doing so is a loop or a recursion whose count
     // is up to the inputs: unrolling it does not end.
-    constexpr unsigned kMaxSiteSplits = 16;
+    constexpr unsigned kMaxSiteSplits = 8;
     std::map<std::pair<uint64_t, uint64_t>, unsigned> siteSplits;
     auto keepsSplitting = [&](Location loc) {
       auto at = addrOf(loc);
-      if (!at || !lastFetch ||
-          ++siteSplits[{*at, lastFetch->first}] <= kMaxSiteSplits)
+      if (plan || !at)
+        return false;
+      unsigned n = ++siteSplits[{*at, lastData}];
+      mostSplits = std::max(mostSplits, n);
+      if (n <= kMaxSiteSplits)
         return false;
       failAt("a virtual loop or recursion that depends on input data", loc);
+      unrolled = true;
       return true;
     };
 
     auto forkOnCond = [&](Location loc, Value cond, Task &cur,
                           unsigned resumeOpIdx, Block *trueSrc,
                           const SmallVector<LV> *trueArgs, Block *falseSrc,
-                          const SmallVector<LV> *falseArgs) -> bool {
+                          const SmallVector<LV> *falseArgs,
+                          Value decided = Value(),
+                          const TwoValued *values = nullptr) -> bool {
       if (keepsSplitting(loc))
         return false;
       if (++splits > kMaxSplits) {
+        unrolled = true;
         failAt("too many virtual branches", loc);
         return false;
       }
@@ -227,16 +382,18 @@ public:
                           const SmallVector<LV> *srcArgs, bool val) {
         b.setInsertionPointToEnd(dstOut);
         CondSubst sub(*this, cond, val, loc);
+        // What the fork is about has a value now, however it was computed.
+        if (decided)
+          sub.memo[decided] = constant(val ? values->cTrue : values->cFalse, loc);
+        // Blocks also use values of the blocks that dominate them.
         DenseMap<Value, LV> nextEnv;
-        if (srcArgs) {
+        for (auto &[k, lv] : cur.env)
+          nextEnv[k] = sub.substLV(lv);
+        if (srcArgs)
           for (auto [a, lv] : llvm::zip(srcBlk->getArguments(), *srcArgs))
             nextEnv[a] = sub.substLV(lv);
-        } else {
-          for (auto &[k, lv] : cur.env)
-            nextEnv[k] = sub.substLV(lv);
-        }
         return Task{dstOut, srcBlk, srcArgs ? 0u : resumeOpIdx,
-                    std::move(nextEnv), cur.frame, cur.fetch};
+                    std::move(nextEnv), cur.frame, cur.fetch, lastData};
       };
 
       Task fTask = makeTask(falseBB, falseSrc, falseArgs, false);
@@ -252,8 +409,16 @@ public:
       worklist.pop_back();
       b.setInsertionPointToEnd(task.outBlk);
       lastFetch = task.fetch;
+      lastData = task.data;
 
       while (true) {
+        if (std::exchange(task.dispatched, false) && plan &&
+            !enterPoint(out, task.blk, task.env, task.frame)) {
+          if (failure.empty())
+            break;
+          allowSplit = false;
+          return false;
+        }
         bool splitTriggered = false, entered = false;
         unsigned opIdx = 0;
         for (Operation &op : task.blk->without_terminator()) {
@@ -288,7 +453,7 @@ public:
             if (pendingSplit) {
               task.fetch = lastFetch;
               if (!forkOnCond(op.getLoc(), pendingSplit, task, opIdx, task.blk,
-                              nullptr, task.blk, nullptr)) {
+                              nullptr, task.blk, nullptr, pendingValue, &pendingValues)) {
                 allowSplit = false;
                 return false;
               }
@@ -372,6 +537,7 @@ public:
                       return false;
                     }
                     if (++splits > kMaxSplits) {
+                      unrolled = true;
                       failAt("too many virtual branches", merged->loc);
                       allowSplit = false;
                       return false;
@@ -402,7 +568,7 @@ public:
                         return emitReturn(merged->loc, armVals);
                       worklist.push_back(Task{dstOut, armBlk, 0,
                                               std::move(armEnv), armFrame,
-                                              lastFetch});
+                                              lastFetch, lastData, true});
                       return true;
                     };
                     if (!pushArm(falseBB, false, tv->cFalse) ||
@@ -428,6 +594,7 @@ public:
                   break;
                 }
                 task.startOpIdx = 0;
+                task.dispatched = true;
                 continue;
               }
             } else if (condVal) {
@@ -457,7 +624,7 @@ public:
               if (auto tv = matchTwoValued(flv.v, sw.getLoc());
                   tv && tv->cond && !containsUntracked(tv->cond)) {
                 if (!forkOnCond(sw.getLoc(), tv->cond, task, opIdx, task.blk,
-                                nullptr, task.blk, nullptr)) {
+                                nullptr, task.blk, nullptr, flv.v, &*tv)) {
                   allowSplit = false;
                   return false;
                 }
@@ -493,7 +660,7 @@ public:
                 tv && tv->cond && !containsUntracked(tv->cond) &&
                 tv->cTrue != tv->cFalse) {
               if (!forkOnCond(jmp.getLoc(), tv->cond, task, opIdx, task.blk,
-                              nullptr, task.blk, nullptr)) {
+                              nullptr, task.blk, nullptr, tgt.v, &*tv)) {
                 allowSplit = false;
                 return false;
               }
@@ -518,6 +685,7 @@ public:
             break;
           }
           task.startOpIdx = 0;
+          task.dispatched = true;
           continue;
         } else {
           fail(("a terminator it does not evaluate: " +
@@ -535,7 +703,7 @@ public:
       }
     }
     allowSplit = false;
-    return true;
+    return !plan || !plan->dirty;
   }
 
   /// Evaluates `f` from its entry with `args`; the returned state.
@@ -682,6 +850,10 @@ public:
   }
 
   std::string failure;
+  // A branch on input data was followed too often to unroll it.
+  bool unrolled = false;
+  unsigned mostSplits = 0; // of one virtual branch
+  unsigned splits = 0;     // of all
 
   void recordEnvAssumptions() const {
     if (assumedRdtsc)
@@ -689,6 +861,10 @@ public:
           llvm::formatv("rdtsc = 0 ({0} {1})", assumedRdtsc,
                         assumedRdtsc == 1 ? "query" : "queries")
               .str());
+    for (const std::string &name : assumedCalls)
+      stats.envAssumptions.push_back(
+          "the virtual machine behaves the same deeper in the stack (virtual "
+          "calls of " + name + ")");
     for (uint32_t leaf : assumedCpuid)
       stats.envAssumptions.push_back(
           llvm::formatv("cpuid({0:x}) from loader CPU", leaf).str());
@@ -757,6 +933,7 @@ private:
   uint64_t rootEntry = 0;
   Value entrySp;
   Value entryMem;
+  DenseSet<Value> stackArgs; // block arguments that may be bits of it
   Value stackBitsSym; // entry_sp as a number (see stackBits)
   Value retAddrSym; // lazy load of [entry_sp] if the VM inspects *retAddr
   bool assume; // writable bytes not yet written hold their image value
@@ -795,7 +972,12 @@ private:
   unsigned diamondDepth = 0;
   bool allowSplit = false;
   Value pendingSplit;
-  OwningOpRef<ModuleOp> callees;
+  Value pendingValue; // that gets one of `pendingValues` by it
+  TwoValued pendingValues;
+  LiftedCode &code;
+  OwningOpRef<ModuleOp> &callees;
+  std::map<uint64_t, func::FuncOp> &lifted;
+  LoopPlan *plan; // null: loops are unrolled
 
   /// Substitutes a known boolean condition `cond == val` into emitted SSA
   /// values and `LV` states, folding `arith.select`, `StackSelect`, and pure
@@ -806,6 +988,9 @@ private:
     bool condVal;
     Location loc;
     DenseMap<Value, Value> memo;
+    // If `cond` is a bit of a value: what is known with that bit decided
+    // (others may mask the same bit out of the value, not slice it).
+    DenseMap<Value, llvm::KnownBits> known;
 
     CondSubst(Evaluator &ev, Value cond, bool condVal, Location loc)
         : ev(ev), cond(cond), condVal(condVal), loc(loc) {
@@ -819,6 +1004,21 @@ private:
         else if (matchPattern(xo.getLhs(), m_ConstantInt(&k)) && k.isAllOnes())
           memo[xo.getRhs()] = ev.constant(APInt(1, condVal ? 0 : 1), loc);
       }
+      bool one = condVal;
+      Value bit = cond;
+      for (auto xo = bit.getDefiningOp<arith::XOrIOp>(); xo;
+           xo = bit.getDefiningOp<arith::XOrIOp>()) {
+        if (!matchPattern(xo.getRhs(), m_One()))
+          break;
+        one = !one;
+        bit = xo.getLhs();
+      }
+      if (auto slice = bit.getDefiningOp<mach::SliceOp>()) {
+        llvm::KnownBits of = ev.knownBits(slice.getInput());
+        (one ? of.One : of.Zero).setBit(slice.getOffset());
+        if (!of.hasConflict())
+          known[slice.getInput()] = of;
+      }
     }
 
     Value substVal(Value v, unsigned depth = 0) {
@@ -826,11 +1026,17 @@ private:
         return v;
       if (auto it = memo.find(v); it != memo.end())
         return it->second;
-      if (depth > 24)
+      if (depth > kMaxBitDepth)
         return v;
       Operation *def = v.getDefiningOp();
       if (!def || def->getNumResults() != 1 || !isMemoryEffectFree(def))
         return memo[v] = v;
+      if (!known.empty() && isa<IntegerType>(v.getType()) &&
+          !isa<arith::ConstantOp>(def)) {
+        llvm::KnownBits bits = ev.knownBits(v, known, 0);
+        if (bits.isConstant())
+          return memo[v] = ev.constant(bits.getConstant(), loc);
+      }
 
       if (auto sel = dyn_cast<arith::SelectOp>(def)) {
         Value sc = substVal(sel.getCondition(), depth + 1);
@@ -862,7 +1068,10 @@ private:
 
       Operation *c = ev.b.clone(*def, map);
       SmallVector<OpFoldResult> folded;
-      if (succeeded(c->fold(folded)) && folded.size() == 1) {
+      bool done = succeeded(c->fold(folded));
+      if (done && folded.empty()) // changed in place: once more
+        done = succeeded(c->fold(folded));
+      if (done && folded.size() == 1) {
         Value res;
         if (auto fv = dyn_cast<Value>(folded[0]))
           res = fv;
@@ -983,13 +1192,14 @@ private:
     func::ReturnOp::create(b, loc, rets);
     return true;
   }
-  std::map<uint64_t, func::FuncOp> lifted;
-  std::map<uint64_t, func::FuncOp> fragments;
   DenseSet<Value> untrackedUndefs;
+  mutable DenseMap<Value, bool> untrackedIn; // see containsUntracked
   // The last byte fetched from memory (the opcode before a dispatch):
   // address and value.
   std::optional<std::pair<uint64_t, uint64_t>> lastFetch;
-
+  // Where constant data was last read, pointers (handler tables) aside: the
+  // position in the bytecode, also right after a virtual jump.
+  uint64_t lastData = 0;
   std::nullopt_t fail(const std::string &why, Operation *at = nullptr) {
     if (failure.empty()) {
       failure = why;
@@ -1034,20 +1244,36 @@ private:
     return u;
   }
 
-  bool containsUntracked(Value v, unsigned depth = 0) const {
-    if (!v || depth > 16)
+  bool containsUntracked(Value root) const {
+    if (untrackedUndefs.empty() || !root)
       return false;
-    if (untrackedUndefs.contains(v))
-      return true;
-    Operation *def = v.getDefiningOp();
-    if (!def)
-      return false;
-    if (isa<arith::ConstantOp, mach::LoadOp, mach::CallOp, mach::OpaqueOp>(def))
-      return false;
-    for (Value op : def->getOperands())
-      if (containsUntracked(op, depth + 1))
-        return true;
-    return false;
+    // Bottom up, each value once: the answers are kept.
+    SmallVector<Value> work{root};
+    while (!work.empty()) {
+      Value v = work.back();
+      if (untrackedIn.count(v)) {
+        work.pop_back();
+        continue;
+      }
+      Operation *def = v.getDefiningOp();
+      bool found = untrackedUndefs.contains(v), open = false;
+      if (!found && def &&
+          !isa<arith::ConstantOp, mach::LoadOp, mach::CallOp, mach::OpaqueOp>(
+              def))
+        for (Value x : def->getOperands()) {
+          auto known = untrackedIn.find(x);
+          if (known == untrackedIn.end()) {
+            work.push_back(x);
+            open = true;
+          } else {
+            found |= known->second;
+          }
+        }
+      if (open && !found)
+        continue;
+      untrackedIn[v] = found;
+    }
+    return untrackedIn.lookup(root);
   }
 
   /// Extract a single byte from `v` when storing to stack, returning an
@@ -1203,7 +1429,7 @@ private:
       uint64_t a = c->getZExtValue();
       auto it = image.importThunks().find(a);
       if (it != image.importThunks().end())
-        return ImportTarget{tgt.v, it->second, a};
+        return ImportTarget{tgt.v, it->second, a, {}};
       return std::nullopt;
     }
     // Load from an import pointer slot (IAT / GOT).
@@ -1216,7 +1442,7 @@ private:
         if (matchPattern(ld.getAddr(), m_ConstantInt(&c))) {
           uint64_t slot = c.getZExtValue();
           if (auto imp = image.importAt(slot))
-            return ImportTarget{v, *imp, slot};
+            return ImportTarget{v, *imp, slot, {}};
         }
       }
       return std::nullopt;
@@ -1257,7 +1483,7 @@ private:
             return std::nullopt;
           if (!tv->cond || exprReadsConstAddr(tv->cond, a)) {
             assumedNoBreakpoints.insert(it->second);
-            return ImportTarget{constant(cand, tgt.v.getLoc()), it->second, a};
+            return ImportTarget{constant(cand, tgt.v.getLoc()), it->second, a, {}};
           }
           return std::nullopt;
         };
@@ -1301,14 +1527,51 @@ private:
                : Value(arith::SubIOp::create(b, loc, offC, stackBitsSym));
   }
 
+  /// What the ABI says about the stack pointer at entry: `bias` modulo
+  /// `align` (0: nothing).
+  std::pair<unsigned, int64_t> entryAlignment() const {
+    if (!opts.resolve.stack.entryAlign && arch->arch == common::Arch::X86_64)
+      return {16, 8};
+    return {opts.resolve.stack.entryAlign, opts.resolve.stack.entryBias};
+  }
+
+  /// `low` replaces the low bits of the stack address entry_sp + off: if it is
+  /// these bits with some cleared that the alignment at entry fixes (`and dil,
+  /// -16`), the offset of the address this gives.
+  std::optional<int64_t> alignedPart(Value low, int64_t off) const {
+    auto [align, bias] = entryAlignment();
+    auto mask = low.getDefiningOp<arith::AndIOp>();
+    APInt keep, k(arch->pointerBytes * 8, 0);
+    if (!align || !mask || !matchPattern(mask.getRhs(), m_ConstantInt(&keep)))
+      return std::nullopt;
+    auto part = mask.getLhs().getDefiningOp<mach::SliceOp>();
+    if (!part || part.getOffset() != 0)
+      return std::nullopt;
+    Value address = part.getInput();
+    if (auto add = address.getDefiningOp<arith::AddIOp>();
+        add && address != stackBitsSym) {
+      if (!matchPattern(add.getRhs(), m_ConstantInt(&k)))
+        return std::nullopt;
+      address = add.getLhs();
+    }
+    if (!stackBitsSym || address != stackBitsSym ||
+        k.trunc(keep.getBitWidth()) !=
+            APInt(k.getBitWidth(), uint64_t(off)).trunc(keep.getBitWidth()))
+      return std::nullopt;
+    APInt cleared = ~keep;
+    if (cleared.uge(align))
+      return std::nullopt;
+    return off - ((bias + off) & int64_t(cleared.getZExtValue()));
+  }
+
   bool usesStackBits(Value root) const {
-    if (!stackBitsSym || !root)
+    if ((!stackBitsSym && stackArgs.empty()) || !root)
       return false;
     SmallVector<Value> work{root};
     DenseSet<Value> seen;
     while (!work.empty()) {
       Value cur = work.pop_back_val();
-      if (cur == stackBitsSym)
+      if (cur == stackBitsSym || stackArgs.contains(cur))
         return true;
       if (!seen.insert(cur).second)
         continue;
@@ -1428,9 +1691,9 @@ private:
     int64_t afterSp = spLV.off + int64_t(arch->callPushBytes) + int64_t(pops);
 
     auto ci = common::conventionInfo(effectiveConvention());
-    bool stackEscapesNow = memLV.mem->stackEscaped;
+    bool stackEscapesNow = memLV.mem->stackEscaped && !imp.summary.pure;
     for (unsigned i = 0; i < stateVals.size(); ++i) {
-      if (ci.arguments[i] &&
+      if (ci.arguments[i] && !imp.summary.pure &&
           (stateVals[i].kind == LV::Stack ||
            stateVals[i].kind == LV::StackSelect))
         stackEscapesNow = true;
@@ -1439,8 +1702,10 @@ private:
     // Flush caller's frame bytes at `off >= afterSp` (stack arguments and any
     // local buffers passed by pointer) to memory before the call.
     bool sawStackPtrOnStack = false;
-    Value memToken = flushStackToMem(*memLV.mem, afterSp, memLV.mem->token, loc,
-                                     sawStackPtrOnStack);
+    Value memToken = memLV.mem->token;
+    if (!imp.summary.pure)
+      memToken = flushStackToMem(*memLV.mem, afterSp, memToken, loc,
+                                 sawStackPtrOnStack);
     if (sawStackPtrOnStack)
       stackEscapesNow = true;
 
@@ -1452,8 +1717,10 @@ private:
         callArgs.push_back(materializeStackAddr(lv.off, lv.scale, loc));
       } else if (i == arch->memIdx) {
         callArgs.push_back(memToken);
+      } else if (imp.summary.unread.count(i)) {
+        callArgs.push_back(mach::UndefOp::create(b, loc, resultTypes[i]));
       } else if (lv.kind == LV::Val && !containsUntracked(lv.v) &&
-                 !(ci.arguments[i] && usesStackBits(lv.v))) {
+                 !(ci.arguments[i] && !imp.summary.pure && usesStackBits(lv.v))) {
         callArgs.push_back(lv.v);
       } else if (lv.kind == LV::Stack && lv.scale == 1) {
         if (ci.arguments[i])
@@ -1490,8 +1757,10 @@ private:
 
     auto nextMem = std::make_shared<Memory>(*memLV.mem);
     nextMem->token = call.getResult(arch->memIdx);
-    nextMem->globals.clear();
-    nextMem->externalCall = true;
+    if (!imp.summary.pure) {
+      nextMem->globals.clear();
+      nextMem->externalCall = true;
+    }
     if (stackEscapesNow) {
       nextMem->stackEscaped = true;
       nextMem->escapedFloor = std::min(nextMem->escapedFloor, afterSp);
@@ -1513,13 +1782,26 @@ private:
         out[i] = LV::stack(afterSp);
       } else if (i == arch->memIdx) {
         out[i] = LV::memory(nextMem);
-      } else if (ci.calleeSaved[i]) {
+      } else if (ci.calleeSaved[i] || (imp.summary.preserved.count(i) &&
+                                       stateVals[i].kind != LV::None)) {
         out[i] = stateVals[i];
       } else {
         out[i] = LV::val(call.getResult(i));
       }
     }
     return out;
+  }
+
+  /// Whether the code before `at` looks like a call that returns there.
+  bool followsCall(uint64_t at) const {
+    for (unsigned n : {5u, 2u, 3u, 4u, 6u, 7u}) {
+      ArrayRef<uint8_t> code = image.mappedBytes(at - n, 2);
+      if (code.size() == 2 &&
+          (n == 5 ? code[0] == 0xe8
+                  : code[0] == 0xff && (code[1] >> 3 & 7) == 2))
+        return true;
+    }
+    return false;
   }
 
   /// Handles `mach.jump_indirect` (including `ret` lifted with retProbes).
@@ -1542,15 +1824,32 @@ private:
       if (auto c = constOf(tgt)) {
         uint64_t dst = c->getZExtValue();
         const auto &funcs = image.functions();
+        // With a return address on the stack: handlers may be listed as
+        // functions, too (those the protector wrote unwind data for).
+        auto returns = [&] {
+          const LV &sp = stateVals[arch->spIdx], &m = stateVals[arch->memIdx];
+          if (sp.kind != LV::Stack || m.kind != LV::Mem)
+            return false;
+          auto to = readStack(*m.mem, sp.off, arch->pointerBytes,
+                              b.getIntegerType(arch->pointerBytes * 8), loc,
+                              nullptr);
+          auto pc = to ? constOf(*to) : std::nullopt;
+          return to && (to->kind == LV::RetAddr ||
+                        (pc && image.isExecutable(pc->getZExtValue())));
+        };
         if (dst != rootEntry && image.isExecutable(dst) &&
-            std::binary_search(funcs.begin(), funcs.end(), dst)) {
+            std::binary_search(funcs.begin(), funcs.end(), dst) && returns()) {
           std::string name =
               image.symbolAt(dst).value_or(
-                  llvm::formatv("sub_{0:x}", dst).str());
-          callTarget = ImportTarget{tgt.v, std::move(name), dst};
+                  llvm::formatv("sub_{0:x-}", dst).str());
+          callTarget = ImportTarget{tgt.v, std::move(name), dst, {}};
         }
       }
     }
+    if (callTarget && getenv("KRAFTWERK_VM_TRACE"))
+      llvm::errs() << "vm-extern " << callTarget->name << "\n";
+    if (forcedCall)
+      callTarget = std::exchange(forcedCall, std::nullopt);
     if (callTarget) {
       if (frame.entered)
         emitVMExit(loc, frame);
@@ -1580,6 +1879,7 @@ private:
 
       auto contPc = constOf(*contAddr);
       if (!contPc || !image.isExecutable(contPc->getZExtValue())) {
+        blame(*contAddr);
         failAt("an external call returned to an unknown address", loc);
         return JumpOutcome::Failed;
       }
@@ -1613,7 +1913,8 @@ private:
                loc);
         return JumpOutcome::Failed;
       }
-      if (!isRet && lastFetch)
+      // `push handler; ret` dispatches, too.
+      if (lastFetch && (!isRet || !followsCall(dst)))
         noteDispatch(loc, *c, frame);
       else if (isRet && frame.entered && !flat)
         emitVMExit(loc, frame);
@@ -1631,6 +1932,7 @@ private:
     }
 
     traceValue("jump target", tgt);
+    blame(tgt);
     failAt("an unresolved indirect jump", loc);
     return JumpOutcome::Failed;
   }
@@ -1680,6 +1982,788 @@ private:
         matchPattern(b.v, m_ConstantInt(&kb)))
       return ka.extractBits(8, a.idx * 8) == kb.extractBits(8, b.idx * 8);
     return false;
+  }
+
+  // --- Virtual loops (LoopPlan) ------------------------------------------
+
+  struct Header {
+    struct Arg {
+      enum Kind { Token, Reg, Bytes } kind;
+      int64_t at = 0;     // register, or first stack byte
+      unsigned bytes = 0; // Bytes: how many
+    };
+    LoopPlan::Key base; // the key without control values
+    Block *block = nullptr;
+    SmallVector<LV> state; // in the block, arguments in place
+    SmallVector<Arg> args;
+    SmallVector<SmallVector<Value>> incoming; // for each way in
+  };
+  std::map<LoopPlan::Key, Header> headers;
+  std::set<LoopPlan::Key> visited;
+  std::map<std::pair<Block *, uint64_t>, std::set<LoopPlan::Key>> stackLayouts;
+  bool sawEntry = false;
+  std::optional<ImportTarget> forcedCall; // for handleIndirectJump
+  std::set<std::string> assumedCalls;
+
+  /// What can be handed on as a block argument: values, and stack addresses
+  /// as numbers (an address again only where all ways in agree on it).
+  bool passable(const LV &lv) const {
+    return lv.kind == LV::Stack ||
+           ((lv.kind == LV::Val || lv.kind == LV::StackSelect) && lv.v &&
+            !containsUntracked(lv.v));
+  }
+  bool passable(const Byte &byte) const {
+    if (byte.stackOff)
+      return byte.stackScale != 2;
+    return byte.v && !byte.retAddr && !containsUntracked(byte.v);
+  }
+  Value passed(const LV &lv, Location loc) {
+    if (lv.kind == LV::Stack)
+      return stackBits(lv.off, lv.scale, loc);
+    if (lv.kind == LV::StackSelect)
+      return arith::SelectOp::create(b, loc, lv.v, stackBits(lv.off, 1, loc),
+                                     stackBits(lv.off2, 1, loc));
+    return lv.v;
+  }
+  /// Stack bytes no store wrote that are still memory's (the caller's frame).
+  bool inMemory(const Memory &m, int64_t off) const {
+    return off >= int64_t(arch->pointerBytes) ||
+           (m.stackEscaped && off >= m.escapedFloor);
+  }
+
+  LoopPlan::Key pointKey(ArrayRef<LV> state, Block *blk, const Frame &frame,
+                         LoopPlan::Key &base) const {
+    base = {uint64_t(reinterpret_cast<uintptr_t>(blk)), lastData,
+            uint64_t(frame.entered)};
+    for (auto [i, lv] : llvm::enumerate(state))
+      if (lv.kind == LV::Stack) {
+        base.push_back(i);
+        base.push_back(uint64_t(lv.off) * 2 + (lv.scale < 0));
+      }
+    LoopPlan::Key key = base;
+    auto it = plan->control.find(base);
+    if (it == plan->control.end())
+      return key;
+    auto add = [&](uint64_t slot, std::optional<uint64_t> value) {
+      key.push_back(slot);
+      key.push_back(value.has_value());
+      key.push_back(value.value_or(0));
+    };
+    for (unsigned r : it->second.regs) {
+      auto c = constOf(state[r]);
+      add(r, c ? std::optional<uint64_t>(c->getLimitedValue()) : std::nullopt);
+    }
+    const Memory &m = *state[arch->memIdx].mem;
+    for (int64_t off : it->second.bytes) {
+      std::optional<uint64_t> value;
+      APInt k;
+      if (auto b2 = m.bytes.find(off);
+          b2 != m.bytes.end() && b2->second.v && !b2->second.stackOff &&
+          matchPattern(b2->second.v, m_ConstantInt(&k)))
+        value = k.extractBitsAsZExtValue(8, b2->second.idx * 8);
+      add(uint64_t(off), value);
+    }
+    return key;
+  }
+
+  /// At the start `blk` of code a jump went to: merges with an earlier
+  /// arrival at the same program point. False: this path ends here.
+  bool enterPoint(func::FuncOp out, Block *&blk, DenseMap<Value, LV> &env,
+                  Frame &frame) {
+    SmallVector<LV> state;
+    for (Value a : blk->getArguments())
+      state.push_back(env.lookup(a));
+    if (state.size() <= arch->memIdx || state[arch->memIdx].kind != LV::Mem ||
+        state[arch->spIdx].kind != LV::Stack)
+      return true;
+    Location loc = blk->getParentOp()->getLoc();
+    // In a virtual machine: some bytecode was read.
+    const bool isVirtual = lastData != 0;
+    if (isVirtual) {
+      if (!std::exchange(sawEntry, true)) {
+        auto m = std::make_shared<Memory>(*state[arch->memIdx].mem);
+        for (unsigned r : plan->ownLoss.regs)
+          state[r] = LV();
+        for (int64_t off : plan->ownLoss.bytes)
+          m->bytes[off] = Byte{};
+        state[arch->memIdx] = LV::memory(m);
+        for (auto [a, lv] : llvm::zip(blk->getArguments(), state))
+          env[a] = lv;
+        plan->own = describeEntry(state, blk);
+        if (plan->probe)
+          return failAt("the first virtual instruction", loc), false;
+      } else if (plan->own && plan->own->block == blk &&
+                 plan->own->data == lastData) {
+        return virtualCall(*plan->own, plan->ownLoss, nullptr, state, blk, env,
+                           frame, loc);
+      }
+      for (LoopPlan::Callee &c : plan->callees)
+        if (c.entry.block == blk && c.entry.data == lastData)
+          return virtualCall(c.entry, c.loss, &c, state, blk, env, frame, loc);
+    }
+    LoopPlan::Key base, key = pointKey(state, blk, frame, base);
+    if (isVirtual) {
+      constexpr unsigned kMaxDepths = 8;
+      auto &depths = stackLayouts[{blk, lastData}];
+      depths.insert(LoopPlan::Key(base.begin() + 3, base.end()));
+      if (depths.size() > kMaxDepths) {
+        // Its entry point is among what each activation went through.
+        for (auto &[point, layouts] : stackLayouts)
+          if (layouts.size() >= kMaxDepths / 2)
+            plan->recursive.insert(point);
+        return failAt("virtual code that runs ever deeper in the stack", loc), false;
+      }
+    }
+    auto slots = plan->headers.find(key);
+    if (slots == plan->headers.end()) {
+      if (visited.insert(key).second)
+        return true;
+      plan->headers[key];
+      plan->dirty = true;
+      return false;
+    }
+    auto it = headers.find(key);
+    if (it == headers.end()) {
+      Header &h = headers[key];
+      h.base = base;
+      openHeader(out, h, slots->second, std::move(state), loc);
+      for (auto [a, lv] : llvm::zip(blk->getArguments(), h.state))
+        env[a] = lv;
+      return true;
+    }
+    if (!joinHeader(out, it->second, slots->second, state, loc))
+      plan->dirty = true;
+    return false;
+  }
+
+  static constexpr unsigned kMaxRegBytes = 64;
+  /// What is known of the header arguments' bits, on all ways in.
+  DenseMap<Value, llvm::KnownBits> argKnown;
+
+  /// `arg` gets `in` on the way that opened its header: the bits known there
+  /// count as known until another way in has others.
+  void keepKnown(Value arg, Value in, const LoopPlan::Slots &slots, bool reg,
+                 int64_t at) {
+    if (!isa<IntegerType>(in.getType()))
+      return;
+    llvm::KnownBits known = knownBits(in);
+    for (unsigned bit = 0; bit < known.getBitWidth(); ++bit) {
+      auto it = slots.open.find({reg, at + bit / 8});
+      if (it != slots.open.end() && it->second.bits >> (bit % 8) & 1) {
+        known.Zero.clearBit(bit);
+        known.One.clearBit(bit);
+      }
+    }
+    if (!known.isUnknown())
+      argKnown[arg] = known;
+  }
+
+  /// Whether `in` is `arg` with something added to or subtracted from it, or
+  /// from a part of it.
+  static bool counts(Value in, Value arg) {
+    SmallVector<std::pair<Value, bool>> work{{in, false}};
+    for (unsigned i = 0; i < work.size() && i < 64; ++i) {
+      auto [v, added] = work[i];
+      if (v == arg && added)
+        return true;
+      Operation *def = v.getDefiningOp();
+      const bool adds = isa_and_nonnull<arith::AddIOp, arith::SubIOp>(def);
+      if (adds || isa_and_nonnull<arith::ExtUIOp, arith::ExtSIOp,
+                                  arith::TruncIOp, mach::SliceOp,
+                                  mach::ConcatOp, mach::InsertOp>(def))
+        for (Value o : def->getOperands())
+          work.push_back({o, added || adds});
+    }
+    return false;
+  }
+
+  /// Whether `in` has the bits that count as known of `arg`; else notes which
+  /// do not.
+  bool agrees(Value arg, Value in, LoopPlan::Slots &slots, bool reg,
+              int64_t at) {
+    auto it = argKnown.find(arg);
+    if (it == argKnown.end())
+      return true;
+    const llvm::KnownBits &there = it->second;
+    llvm::KnownBits here = knownBits(in);
+    APInt differ = (there.Zero & ~here.Zero) | (there.One & ~here.One);
+    if (differ.isZero())
+      return true;
+    // Give up on what counts, and on what is different in every round.
+    bool all = counts(in, arg);
+    for (unsigned i = 0; i * 8 < differ.getBitWidth(); ++i)
+      if (differ.extractBitsAsZExtValue(
+              std::min(8u, differ.getBitWidth() - i * 8), i * 8))
+        all |= ++slots.open[{reg, at + i}].times > 4;
+    for (unsigned i = 0; i * 8 < differ.getBitWidth(); ++i) {
+      unsigned n = std::min(8u, differ.getBitWidth() - i * 8);
+      LoopPlan::Slots::Open &open = slots.open[{reg, at + i}];
+      open.bits |= uint8_t(differ.extractBitsAsZExtValue(n, i * 8));
+      if (all)
+        open.bits = 0xff;
+    }
+    return false;
+  }
+
+  void openHeader(func::FuncOp out, Header &h, LoopPlan::Slots &slots,
+                  SmallVector<LV> state, Location loc) {
+    auto m = std::make_shared<Memory>(*state[arch->memIdx].mem);
+    SmallVector<Value> values;
+    h.block = out.addBlock();
+    auto addArg = [&](typename Header::Arg::Kind kind, int64_t at,
+                      unsigned bytes, Value v) -> Value {
+      h.args.push_back({kind, at, bytes});
+      values.push_back(v);
+      return h.block->addArgument(v.getType(), loc);
+    };
+    // The stack bytes, as wide as they come.
+    auto passBytes = [&](int64_t at, unsigned n) {
+      for (unsigned i = 0; i < n; ++i)
+        if (!slots.bytes.count(at + i))
+          return false;
+      auto v = readStack(*state[arch->memIdx].mem, at, n,
+                         b.getIntegerType(n * 8), loc, nullptr);
+      if (!v || !passable(*v))
+        return false;
+      Value in = passed(*v, loc);
+      bool address = usesStackBits(in);
+      for (unsigned i = 0; i < n; ++i)
+        address |= slots.addressBytes.count(at + i) != 0;
+      Value arg = addArg(Header::Arg::Bytes, at, n, in);
+      if (address)
+        stackArgs.insert(arg);
+      keepKnown(arg, in, slots, /*reg=*/false, at);
+      for (unsigned i = 0; i < n; ++i)
+        m->bytes[at + i] = Byte{arg, std::nullopt, 0, 0, i, false};
+      return true;
+    };
+    for (int64_t off : std::set<int64_t>(slots.bytes)) {
+      if (!h.args.empty() && h.args.back().kind == Header::Arg::Bytes &&
+          off < h.args.back().at + int64_t(h.args.back().bytes))
+        continue;
+      bool passed = false;
+      for (unsigned n : {8u, 4u, 2u, 1u})
+        if (off % n == 0 && passBytes(off, n)) {
+          passed = true;
+          break;
+        }
+      if (!passed) {
+        slots.bytes.erase(off);
+        slots.lostBytes.insert(off);
+      }
+    }
+    for (int64_t off : slots.lostBytes)
+      m->bytes[off] = Byte{};
+    for (unsigned r : std::set<unsigned>(slots.regs)) {
+      if (passable(state[r])) {
+        Value in = passed(state[r], loc);
+        bool address = usesStackBits(in) || slots.addressRegs.count(r);
+        Value arg = addArg(Header::Arg::Reg, r, 0, in);
+        if (address)
+          stackArgs.insert(arg);
+        keepKnown(arg, in, slots, /*reg=*/true, int64_t(r) * kMaxRegBytes);
+        state[r] = LV::val(arg);
+      } else {
+        slots.regs.erase(r);
+        slots.lostRegs.insert(r);
+      }
+    }
+    for (unsigned r : slots.lostRegs)
+      state[r] = LV();
+    m->token = addArg(Header::Arg::Token, 0, 0, m->token);
+    for (uint64_t at : slots.globals)
+      m->globals.erase(at);
+    m->unknownStore |= slots.unknownStore || !slots.globals.empty();
+    m->externalCall |= slots.externalCall;
+    m->stackEscaped |= slots.stackEscaped;
+    m->escapedFloor = std::min(m->escapedFloor, slots.escapedFloor);
+
+    cf::BranchOp::create(b, loc, h.block, values);
+    h.incoming.push_back(values);
+    b.setInsertionPointToEnd(h.block);
+    // Constants anew, so that they are there whichever way in is taken.
+    DenseMap<Attribute, Value> constants;
+    auto here = [&](Value &v) {
+      APInt k;
+      if (!v || !matchPattern(v, m_ConstantInt(&k)))
+        return;
+      Value &c = constants[b.getIntegerAttr(v.getType(), k)];
+      if (!c)
+        c = constant(k, loc);
+      v = c;
+    };
+    for (LV &lv : state)
+      if (lv.kind == LV::Val)
+        here(lv.v);
+    for (auto *bytes : {&m->bytes})
+      for (auto &[at, byte] : *bytes)
+        here(byte.v);
+    for (auto &[at, byte] : m->globals)
+      here(byte.v);
+    state[arch->memIdx] = LV::memory(m);
+    h.state = std::move(state);
+  }
+
+  /// Another way into a header: a branch to it if the state there covers
+  /// `state`; else notes what differs and returns false.
+  bool joinHeader(func::FuncOp out, Header &h, LoopPlan::Slots &slots,
+                  ArrayRef<LV> state, Location loc) {
+    Block *from = b.getInsertionBlock();
+    DominanceInfo dom(out);
+    auto there = [&](Value v) {
+      return !v || v.getParentBlock() == h.block ||
+             dom.dominates(v.getParentBlock(), from);
+    };
+    const Memory &hm = *h.state[arch->memIdx].mem;
+    const Memory &m = *state[arch->memIdx].mem;
+    bool covered = true;
+    SmallVector<Value> values;
+    std::set<unsigned> regArgs;
+    std::set<int64_t> byteArgs;
+    for (auto [i, arg] : llvm::enumerate(h.args)) {
+      // Bits of a stack address where none were expected.
+      auto newAddress = [&, at = i](Value v) {
+        return usesStackBits(v) &&
+               !stackArgs.contains(h.block->getArgument(unsigned(at)));
+      };
+      if (arg.kind == Header::Arg::Token) {
+        values.push_back(m.token);
+      } else if (arg.kind == Header::Arg::Reg) {
+        regArgs.insert(unsigned(arg.at));
+        if (passable(state[arg.at])) {
+          values.push_back(passed(state[arg.at], loc));
+          if (newAddress(values.back())) {
+            slots.addressRegs.insert(unsigned(arg.at));
+            covered = false;
+          }
+          covered &= agrees(h.block->getArgument(unsigned(i)), values.back(),
+                            slots, /*reg=*/true, arg.at * kMaxRegBytes);
+        } else {
+          slots.regs.erase(unsigned(arg.at));
+          slots.lostRegs.insert(unsigned(arg.at));
+          covered = false;
+        }
+      } else {
+        for (unsigned i = 0; i < arg.bytes; ++i)
+          byteArgs.insert(arg.at + i);
+        auto v = readStack(m, arg.at, arg.bytes,
+                           b.getIntegerType(arg.bytes * 8), loc, nullptr);
+        if (v && passable(*v)) {
+          values.push_back(passed(*v, loc));
+          if (newAddress(values.back())) {
+            for (unsigned i = 0; i < arg.bytes; ++i)
+              slots.addressBytes.insert(arg.at + i);
+            covered = false;
+          }
+          covered &= agrees(h.block->getArgument(unsigned(i)), values.back(),
+                            slots, /*reg=*/false, arg.at);
+          continue;
+        }
+        covered = false;
+        for (unsigned i = 0; i < arg.bytes; ++i) {
+          auto it = m.bytes.find(arg.at + i);
+          if (it == m.bytes.end() ? readable(m, arg.at + i)
+                                  : passable(it->second))
+            continue;
+          slots.bytes.erase(arg.at + i);
+          slots.lostBytes.insert(arg.at + i);
+        }
+      }
+    }
+    for (unsigned r = 0; r < state.size(); ++r) {
+      if (r == arch->memIdx || regArgs.count(r) ||
+          h.state[r].kind == LV::None)
+        continue;
+      if (equalLV(h.state[r], state[r]) && there(h.state[r].v))
+        continue;
+      covered = false;
+      (passable(h.state[r]) && passable(state[r]) ? slots.regs
+                                                  : slots.lostRegs)
+          .insert(r);
+    }
+    std::set<int64_t> offsets;
+    for (auto &[off, byte] : hm.bytes)
+      offsets.insert(off);
+    for (auto &[off, byte] : m.bytes)
+      offsets.insert(off);
+    for (int64_t off : offsets) {
+      if (byteArgs.count(off))
+        continue;
+      auto hi = hm.bytes.find(off), ni = m.bytes.find(off);
+      bool hasH = hi != hm.bytes.end(), hasN = ni != m.bytes.end();
+      // Untracked in the header anyway.
+      if (hasH ? !hi->second.v && !hi->second.stackOff && !hi->second.retAddr
+               : !readable(hm, off))
+        continue;
+      if (hasH && hasN && equalByte(hi->second, ni->second) &&
+          there(hi->second.v))
+        continue;
+      covered = false;
+      bool pass = (hasH ? passable(hi->second) : readable(hm, off)) &&
+                  (hasN ? passable(ni->second) : readable(m, off));
+      (pass ? slots.bytes : slots.lostBytes).insert(off);
+    }
+    for (auto &[at, byte] : hm.globals) {
+      auto it = m.globals.find(at);
+      if (it != m.globals.end() && equalByte(byte, it->second) &&
+          there(byte.v))
+        continue;
+      covered = false;
+      slots.globals.insert(at);
+    }
+    bool moreStored = llvm::any_of(
+        m.globals, [&](auto &e) { return !hm.globals.count(e.first); });
+    if ((m.unknownStore || moreStored) && !hm.unknownStore)
+      covered = false, slots.unknownStore = true;
+    if (m.externalCall && !hm.externalCall)
+      covered = false, slots.externalCall = true;
+    if (m.stackEscaped && !hm.stackEscaped)
+      covered = false, slots.stackEscaped = true;
+    if (m.escapedFloor < hm.escapedFloor)
+      covered = false, slots.escapedFloor = m.escapedFloor;
+    if (!covered)
+      return false;
+    cf::BranchOp::create(b, loc, h.block, values);
+    h.incoming.push_back(values);
+    return true;
+  }
+
+  /// The state at the first virtual instruction, as EntryPoint has it.
+  EntryPoint describeEntry(ArrayRef<LV> state, Block *blk) {
+    using Slot = EntryPoint::Slot;
+    Block *entry = entrySp.getParentBlock();
+    auto input = [&](Value v) -> std::optional<unsigned> {
+      auto arg = dyn_cast<BlockArgument>(v);
+      if (!arg || arg.getOwner() != entry)
+        return std::nullopt;
+      return arg.getArgNumber();
+    };
+    EntryPoint e;
+    e.function = rootEntry;
+    e.block = blk;
+    e.data = lastData;
+    for (const LV &lv : state) {
+      Slot slot;
+      APInt k;
+      if (lv.kind == LV::Stack) {
+        slot.kind = Slot::Stack;
+        slot.at = lv.off;
+        slot.scale = lv.scale;
+      } else if (lv.kind == LV::Val && matchPattern(lv.v, m_ConstantInt(&k))) {
+        slot.kind = Slot::Const;
+        slot.value = k;
+      } else if (lv.kind == LV::Val && input(lv.v)) {
+        slot.kind = Slot::Arg;
+        slot.arg = *input(lv.v);
+      } else if (lv.kind != LV::None && lv.kind != LV::Mem) {
+        slot.kind = Slot::Opaque;
+      }
+      e.regs.push_back(slot);
+    }
+    for (auto &[off, byte] : state[arch->memIdx].mem->bytes) {
+      Slot slot;
+      APInt k;
+      slot.idx = byte.idx;
+      if (byte.retAddr) {
+        slot.kind = Slot::Ret;
+      } else if (byte.stackOff) {
+        slot.kind = byte.stackScale == 2 ? Slot::Opaque : Slot::Stack;
+        slot.at = *byte.stackOff;
+        slot.scale = byte.stackScale;
+      } else if (!byte.v) {
+        slot.kind = Slot::Any;
+      } else if (matchPattern(byte.v, m_ConstantInt(&k))) {
+        slot.kind = Slot::Const;
+        slot.value = k.extractBits(8, byte.idx * 8);
+      } else if (auto arg = input(byte.v)) {
+        slot.kind = Slot::Arg;
+        slot.arg = *arg;
+      } else {
+        slot.kind = Slot::Bits;
+        for (unsigned i = 0; i < 8 && slot.kind == Slot::Bits; ++i) {
+          BitInfo bit = extractBit(byte.v, byte.idx * 8 + i);
+          if (bit.known)
+            slot.bits.push_back(*bit.known ? -2 : -1);
+          else if (bit.sym && !bit.inverted && input(bit.sym))
+            slot.bits.push_back(int(*input(bit.sym)));
+          else
+            slot.kind = Slot::Opaque;
+        }
+      }
+      e.bytes[off] = slot;
+    }
+    return e;
+  }
+
+  /// `state` is at the first virtual instruction of `e.function` again: emits
+  /// a call of it with the inputs for which its state there is this one, and
+  /// goes on at the return address. False: the path ends here (or `failure`).
+  bool virtualCall(const EntryPoint &e, EntryLoss &loss, LoopPlan::Callee *callee,
+                   ArrayRef<LV> state, Block *&blk, DenseMap<Value, LV> &env,
+                   Frame &frame, Location loc) {
+    using Slot = EntryPoint::Slot;
+    const Memory &m = *state[arch->memIdx].mem;
+    const unsigned pw = arch->pointerBytes;
+    Type word = b.getIntegerType(pw * 8);
+    // How much deeper: the stack pointer that has a return address on top.
+    std::optional<int64_t> deeper;
+    int64_t top = 0;
+    std::set<int64_t> moved;
+    for (auto [r, slot] : llvm::enumerate(e.regs)) {
+      if (slot.kind != Slot::Stack || state[r].kind != LV::Stack ||
+          slot.scale != 1 || state[r].scale != 1)
+        continue;
+      int64_t d = state[r].off - slot.at;
+      moved.insert(d);
+      if (deeper || (!callee && d == 0))
+        continue;
+      auto ret = readStack(m, d, pw, word, loc, nullptr);
+      if (!ret)
+        continue;
+      auto pc = constOf(*ret);
+      if (ret->kind == LV::RetAddr ||
+          (pc && image.isExecutable(pc->getZExtValue()))) {
+        deeper = d;
+        top = slot.at;
+      }
+    }
+    if (!deeper)
+      return failAt("a recursion of virtual code whose return address is not "
+                    "found",
+                    loc),
+             false;
+    bool more = false; // something else differs
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    auto loseByte = [&](int64_t off) {
+      more |= loss.bytes.insert(off).second;
+      if (trace)
+        llvm::errs() << "vm-call " << llvm::utohexstr(e.function)
+                     << " differs at stack byte " << off << " (kind "
+                     << int(e.bytes.at(off).kind) << ")";
+      if (trace) {
+        const auto &slot = e.bytes.at(off);
+        if (slot.kind == Slot::Const)
+          llvm::errs() << " was " << slot.value;
+        auto it = m.bytes.find(off + *deeper);
+        if (it == m.bytes.end())
+          llvm::errs() << " not written";
+        else if (it->second.stackOff)
+          llvm::errs() << " stack " << *it->second.stackOff;
+        else if (it->second.v)
+          llvm::errs() << " now byte " << it->second.idx << " of "
+                       << it->second.v;
+        else
+          llvm::errs() << (it->second.retAddr ? " return address" : " untracked");
+        llvm::errs() << "\n";
+      }
+    };
+    auto loseReg = [&](unsigned r) {
+      more |= loss.regs.insert(r).second;
+      if (trace)
+        llvm::errs() << "vm-call " << llvm::utohexstr(e.function)
+                     << " differs in " << arch->valueName(r) << " (kind "
+                     << int(e.regs[r].kind) << ")\n";
+    };
+    SmallVector<LV> args(state.size());
+    std::map<unsigned, std::map<unsigned, Byte>> parts; // input -> its bytes
+    for (auto &[off, slot] : e.bytes) {
+      if (slot.kind == Slot::Any || slot.kind == Slot::Ret ||
+          loss.bytes.count(off))
+        continue;
+      auto it = m.bytes.find(off + *deeper);
+      if (off < top || slot.kind == Slot::Opaque || it == m.bytes.end()) {
+        loseByte(off);
+        continue;
+      }
+      const Byte &now = it->second;
+      bool same = false;
+      APInt k;
+      if (slot.kind == Slot::Arg) {
+        auto [known, first] = parts[slot.arg].try_emplace(slot.idx, now);
+        same = first || equalByte(known->second, now);
+      } else if (slot.kind == Slot::Stack) {
+        same = now.stackOff && now.stackScale == slot.scale &&
+               now.idx == slot.idx && moved.count(*now.stackOff - slot.at);
+      } else if (slot.kind == Slot::Const) {
+        same = now.v && !now.stackOff && matchPattern(now.v, m_ConstantInt(&k)) &&
+               k.extractBits(8, now.idx * 8) == slot.value;
+      } else if (now.v && !now.stackOff && !containsUntracked(now.v)) {
+        same = true;
+        for (unsigned i = 0; i < 8; ++i) {
+          BitInfo bit = extractBit(now.v, now.idx * 8 + i);
+          if (slot.bits[i] < 0) {
+            same &= bit.known && *bit.known == (slot.bits[i] == -2);
+            continue;
+          }
+          if (!bit.known && !bit.sym)
+            bit.sym = mach::SliceOp::create(b, loc, b.getI1Type(), now.v,
+                                            now.idx * 8 + i);
+          args[unsigned(slot.bits[i])] = LV::val(materializeBit(bit, loc));
+        }
+      }
+      if (!same)
+        loseByte(off);
+    }
+    Block *entry = entrySp.getParentBlock();
+    for (auto &[arg, bytes] : parts) {
+      Type type = entry->getArgument(arg).getType();
+      SmallVector<Byte> raw(type.getIntOrFloatBitWidth() / 8);
+      for (auto &[i, byte] : bytes)
+        raw[i] = byte;
+      if (auto v = compose(raw, type, loc))
+        args[arg] = *v;
+    }
+    for (auto [r, slot] : llvm::enumerate(e.regs)) {
+      if (slot.kind == Slot::Any || loss.regs.count(r))
+        continue;
+      bool same = false;
+      if (slot.kind == Slot::Arg) {
+        if (args[slot.arg].kind == LV::None)
+          args[slot.arg] = state[r];
+        same = args[slot.arg].kind != LV::None &&
+               equalLV(args[slot.arg], state[r]);
+      } else if (slot.kind == Slot::Const) {
+        auto c = constOf(state[r]);
+        same = c && *c == slot.value;
+      } else if (slot.kind == Slot::Stack) {
+        same = state[r].kind == LV::Stack && state[r].scale == slot.scale &&
+               moved.count(state[r].off - slot.at);
+      }
+      if (!same)
+        loseReg(r);
+    }
+    if (more) {
+      if (callee)
+        callee->verified = false;
+      plan->dirty = true;
+      return false;
+    }
+    std::string name = image.symbolAt(e.function)
+                           .value_or(llvm::formatv("sub_{0:x-}", e.function).str());
+    assumedCalls.insert(name);
+    plan->calledItself |= !callee;
+    // Inputs its state there has nothing of (or only what `loss` names) are
+    // overwritten or irrelevant.
+    for (auto [i, arg] : llvm::enumerate(args))
+      if (arg.kind == LV::None && i != arch->spIdx && i != arch->memIdx)
+        arg = LV::val(mach::UndefOp::create(
+            b, loc, entry->getArgument(unsigned(i)).getType()));
+    args[arch->spIdx] = LV::stack(*deeper);
+    args[arch->memIdx] = state[arch->memIdx];
+    LV target = LV::val(constant(APInt(pw * 8, e.function), loc));
+    forcedCall = ImportTarget{target.v, std::move(name), e.function, {}};
+    forcedCall->summary = callee ? callee->summary : plan->ownSummary;
+    // The return address, for the function as for any other call of it.
+    auto ret = readStack(m, *deeper, pw, word, loc, nullptr);
+    if (ret && passable(*ret)) {
+      auto pushed = std::make_shared<Memory>(m);
+      pushed->token = mach::StoreOp::create(
+          b, loc, m.token.getType(), ret->v, m.token,
+          materializeStackAddr(*deeper, 1, loc));
+      args[arch->memIdx] = LV::memory(pushed);
+    }
+    Block *next = nullptr;
+    switch (handleIndirectJump(loc, /*isRet=*/true, target, args, frame, env,
+                               next)) {
+    case JumpOutcome::Failed:
+      return false;
+    case JumpOutcome::Returned:
+      emitReturn(loc, args);
+      return false;
+    case JumpOutcome::Continue:
+      blk = next;
+      return true;
+    }
+    return false;
+  }
+
+  /// The value that the `w` bits of `v` at `off` are bits of, at `off` then:
+  /// looks through slices, insertions, concatenations and zero extensions.
+  static Value partOf(Value v, unsigned &off, unsigned w) {
+    while (Operation *def = v.getDefiningOp()) {
+      if (auto sl = dyn_cast<mach::SliceOp>(def)) {
+        off += sl.getOffset();
+        v = sl.getInput();
+        continue;
+      }
+      if (auto ins = dyn_cast<mach::InsertOp>(def)) {
+        unsigned at = ins.getOffset();
+        unsigned n = ins.getValue().getType().getIntOrFloatBitWidth();
+        if (off >= at && off + w <= at + n) {
+          off -= at;
+          v = ins.getValue();
+          continue;
+        }
+        if (off + w <= at || off >= at + n) {
+          v = ins.getDest();
+          continue;
+        }
+        return v;
+      }
+      if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
+        if (off + w > ext.getIn().getType().getIntOrFloatBitWidth())
+          return v;
+        v = ext.getIn();
+        continue;
+      }
+      auto cat = dyn_cast<mach::ConcatOp>(def);
+      if (!cat)
+        return v;
+      unsigned pos = 0;
+      Value inside;
+      for (Value part : cat.getParts()) {
+        unsigned n = part.getType().getIntOrFloatBitWidth();
+        if (off >= pos && off + w <= pos + n) {
+          inside = part;
+          break;
+        }
+        pos += n;
+      }
+      if (!inside)
+        return v;
+      off -= pos;
+      v = inside;
+    }
+    return v;
+  }
+
+  /// `lv` was needed as a constant: the constants merged into it belong into
+  /// the keys of the points that merged them.
+  void blame(const LV &lv) {
+    if (!plan || plan->dirty || !lv.v)
+      return;
+    DenseMap<Block *, Header *> byBlock;
+    for (auto &[key, h] : headers)
+      byBlock[h.block] = &h;
+    SmallVector<Value> work{lv.v};
+    DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (isa<mach::MemType>(v.getType()) || !seen.insert(v).second)
+        continue;
+      if (Operation *def = v.getDefiningOp()) {
+        llvm::append_range(work, def->getOperands());
+        continue;
+      }
+      auto arg = cast<BlockArgument>(v);
+      Header *h = byBlock.lookup(arg.getOwner());
+      if (!h)
+        continue;
+      bool constantIn = false;
+      for (auto &in : h->incoming) {
+        constantIn |= matchPattern(in[arg.getArgNumber()], m_Constant());
+        work.push_back(in[arg.getArgNumber()]);
+      }
+      if (!constantIn)
+        continue;
+      const auto &slot = h->args[arg.getArgNumber()];
+      LoopPlan::Control &c = plan->control[h->base];
+      if (slot.kind == Header::Arg::Reg)
+        plan->dirty |= c.regs.insert(unsigned(slot.at)).second;
+      else
+        for (unsigned i = 0; i < slot.bytes; ++i)
+          plan->dirty |= c.bytes.insert(slot.at + i).second;
+    }
   }
 
   static bool equalPendingStores(ArrayRef<PendingStore> a,
@@ -1770,15 +2854,27 @@ private:
       merged->stackEscaped = t.mem->stackEscaped;
       merged->escapedFloor = t.mem->escapedFloor;
       // Merge stack bytes present in either arm.
+      DenseMap<std::pair<Value, Value>, Value> wholes;
+      // Written on one arm only: on the other it is as before both, which is
+      // not how it is after them.
+      auto oneArm = [&](const std::pair<const int64_t, Byte> &at, bool inTrue) {
+        const auto &[off, byte] = at;
+        Byte &out = merged->bytes[off];
+        if (!cond || !byte.v || byte.stackOff || containsUntracked(byte.v) ||
+            !neverWritten(*merged, off))
+          return;
+        Value now = extractByteVal(byte, loc), before = unwritten(off, loc);
+        out = Byte{arith::SelectOp::create(b, loc, cond, inTrue ? now : before,
+                                           inTrue ? before : now),
+                   std::nullopt, 0, 0, 0, false};
+      };
       auto itT = t.mem->bytes.begin(), endT = t.mem->bytes.end();
       auto itF = f.mem->bytes.begin(), endF = f.mem->bytes.end();
       while (itT != endT && itF != endF) {
         if (itT->first < itF->first) {
-          // Written only on true arm -> untracked if later read.
-          ++itT;
+          oneArm(*itT++, true);
         } else if (itF->first < itT->first) {
-          // Written only on false arm -> untracked if later read.
-          ++itF;
+          oneArm(*itF++, false);
         } else {
           int64_t off = itT->first;
           if (equalByte(itT->second, itF->second)) {
@@ -1786,10 +2882,20 @@ private:
           } else if (cond && itT->second.v && itF->second.v &&
                      !containsUntracked(itT->second.v) &&
                      !containsUntracked(itF->second.v)) {
-            Value bt = extractByteVal(itT->second, loc);
-            Value bf = extractByteVal(itF->second, loc);
-            Value sel = arith::SelectOp::create(b, loc, cond, bt, bf);
-            merged->bytes[off] = Byte{sel, std::nullopt, 0, 0, 0, false};
+            const Byte &bt = itT->second, &bf = itF->second;
+            if (bt.idx == bf.idx && bt.v.getType() == bf.v.getType()) {
+              // Bytes of the same two values stay together.
+              Value &whole = wholes[{bt.v, bf.v}];
+              if (!whole)
+                whole = arith::SelectOp::create(b, loc, cond, bt.v, bf.v);
+              merged->bytes[off] =
+                  Byte{whole, std::nullopt, 0, 0, bt.idx, false};
+            } else {
+              Value sel = arith::SelectOp::create(
+                  b, loc, cond, extractByteVal(bt, loc),
+                  extractByteVal(bf, loc));
+              merged->bytes[off] = Byte{sel, std::nullopt, 0, 0, 0, false};
+            }
           } else if (cond && itT->second.stackOff && itF->second.stackOff &&
                      itT->second.stackScale == 1 &&
                      itF->second.stackScale == 1 &&
@@ -1806,6 +2912,10 @@ private:
           ++itF;
         }
       }
+      for (; itT != endT; ++itT)
+        oneArm(*itT, true);
+      for (; itF != endF; ++itF)
+        oneArm(*itF, false);
       return LV::memory(merged);
     }
     return std::nullopt;
@@ -1832,11 +2942,18 @@ private:
     auto rollback = [&]() -> std::nullopt_t {
       while (!outBlk->empty() && &outBlk->back() != mark) {
         Operation *tail = &outBlk->back();
-        for (Value r : tail->getResults())
+        for (Value r : tail->getResults()) {
           untrackedUndefs.erase(r);
+          if (r == stackBitsSym)
+            stackBitsSym = Value();
+          if (r == retAddrSym)
+            retAddrSym = Value();
+        }
         tail->dropAllUses();
         tail->erase();
       }
+      argBits.clear(); // of values that may be gone
+      untrackedIn.clear();
       b.setInsertionPointToEnd(outBlk);
       stats.evaluated = savedEval;
       lastFetch = savedFetch;
@@ -2111,11 +3228,13 @@ private:
     APInt k;
     if (matchPattern(v, m_ConstantInt(&k)))
       return llvm::KnownBits::makeConstant(k);
-    Operation *def = v.getDefiningOp();
-    if (!def || depth > 24)
-      return out;
     if (auto known = memo.find(v); known != memo.end())
       return known->second;
+    if (auto known = argKnown.find(v); known != argKnown.end())
+      return known->second;
+    Operation *def = v.getDefiningOp();
+    if (!def || depth > kMaxBitDepth)
+      return out;
     auto of = [&](Value x) { return knownBits(x, memo, depth + 1); };
     if (isa<arith::AndIOp>(def)) {
       out = of(def->getOperand(0)) & of(def->getOperand(1));
@@ -2123,6 +3242,10 @@ private:
       out = of(def->getOperand(0)) | of(def->getOperand(1));
     } else if (isa<arith::XOrIOp>(def)) {
       out = of(def->getOperand(0)) ^ of(def->getOperand(1));
+    } else if (isa<arith::AddIOp>(def)) {
+      out = llvm::KnownBits::add(of(def->getOperand(0)), of(def->getOperand(1)));
+    } else if (isa<arith::SubIOp>(def)) {
+      out = llvm::KnownBits::sub(of(def->getOperand(0)), of(def->getOperand(1)));
     } else if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
       out = of(ext.getIn()).zext(w);
     } else if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
@@ -2158,6 +3281,12 @@ private:
     return out;
   }
 
+  /// Nothing is known but that it is a bit of `v`.
+  static bool isBitItself(const BitInfo &bi, Value v) {
+    auto slice = bi.sym ? bi.sym.getDefiningOp<mach::SliceOp>() : nullptr;
+    return slice && !bi.inverted && slice.getInput() == v;
+  }
+
   Value materializeBit(const BitInfo &bi, Location loc) {
     if (bi.known)
       return constant(APInt(1, *bi.known ? 1 : 0), loc);
@@ -2166,9 +3295,51 @@ private:
     return arith::XOrIOp::create(b, loc, bi.sym, constant(APInt(1, 1), loc));
   }
 
-  BitInfo extractBit(Value v, unsigned bit, unsigned depth = 0) {
-    if (!v || depth > 24)
+  DenseMap<std::pair<Value, unsigned>, Value> argBits;
+  /// Bit `bit` of `v`: known, or a symbol (inverted or not); the bit itself if
+  /// nothing more can be said. Neither: `v` holds something untracked.
+  BitInfo extractBit(Value v, unsigned bit) {
+    BitSearch search;
+    return extractBit(v, bit, search, 0);
+  }
+  struct BitSearch {
+    std::map<std::pair<void *, unsigned>, BitInfo> bits;
+    DenseMap<Value, llvm::KnownBits> known;
+  };
+  BitInfo extractBit(Value v, unsigned bit, BitSearch &search, unsigned depth) {
+    if (!v)
       return {};
+    auto key = std::make_pair(v.getAsOpaquePointer(), bit);
+    if (auto it = search.bits.find(key); it != search.bits.end())
+      return it->second;
+    BitInfo out = depth > kMaxBitDepth ? BitInfo{}
+                                       : bitOf(v, bit, search, depth);
+    auto type = dyn_cast<IntegerType>(v.getType());
+    if (!out.known && !out.sym && type) {
+      llvm::KnownBits known = knownBits(v, search.known, 0);
+      if (bit < known.getBitWidth() && (known.Zero | known.One)[bit])
+        out.known = bool(known.One[bit]);
+    }
+    if (!out.known && !out.sym && type && v != entrySp &&
+        !containsUntracked(v)) {
+      if (auto arg = dyn_cast<BlockArgument>(v)) {
+        Value &sym = argBits[{v, bit}];
+        if (!sym) {
+          OpBuilder::InsertionGuard g(b);
+          b.setInsertionPointToStart(arg.getOwner());
+          sym = mach::SliceOp::create(b, arg.getLoc(), b.getI1Type(), v, bit);
+        }
+        out.sym = sym;
+      } else {
+        out.sym =
+            mach::SliceOp::create(b, v.getLoc(), b.getI1Type(), v, bit);
+      }
+    }
+    search.bits[key] = out;
+    return out;
+  }
+  static constexpr unsigned kMaxBitDepth = 256;
+  BitInfo bitOf(Value v, unsigned bit, BitSearch &search, unsigned depth) {
     auto it = dyn_cast<IntegerType>(v.getType());
     if (!it)
       return {};
@@ -2178,7 +3349,8 @@ private:
     APInt k;
     if (matchPattern(v, m_ConstantInt(&k)))
       return {k[bit], Value(), false};
-    if (w == 1 && bit == 0)
+    if (w == 1 && bit == 0 &&
+        !isa_and_nonnull<mach::SliceOp, arith::TruncIOp>(v.getDefiningOp()))
       return containsUntracked(v) ? BitInfo{} : BitInfo{std::nullopt, v, false};
     Operation *def = v.getDefiningOp();
     if (!def)
@@ -2188,29 +3360,29 @@ private:
       unsigned sw = ext.getIn().getType().getIntOrFloatBitWidth();
       if (bit >= sw)
         return {false, Value(), false};
-      return extractBit(ext.getIn(), bit, depth + 1);
+      return extractBit(ext.getIn(), bit, search, depth + 1);
     }
     if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
       unsigned sw = ext.getIn().getType().getIntOrFloatBitWidth();
-      return extractBit(ext.getIn(), bit >= sw ? sw - 1 : bit, depth + 1);
+      return extractBit(ext.getIn(), bit >= sw ? sw - 1 : bit, search, depth + 1);
     }
     if (auto tr = dyn_cast<arith::TruncIOp>(def))
-      return extractBit(tr.getIn(), bit, depth + 1);
+      return extractBit(tr.getIn(), bit, search, depth + 1);
     if (auto sl = dyn_cast<mach::SliceOp>(def))
-      return extractBit(sl.getInput(), bit + sl.getOffset(), depth + 1);
+      return extractBit(sl.getInput(), bit + sl.getOffset(), search, depth + 1);
     if (auto ins = dyn_cast<mach::InsertOp>(def)) {
       unsigned io = ins.getOffset();
       unsigned iw = ins.getValue().getType().getIntOrFloatBitWidth();
       if (bit >= io && bit < io + iw)
-        return extractBit(ins.getValue(), bit - io, depth + 1);
-      return extractBit(ins.getDest(), bit, depth + 1);
+        return extractBit(ins.getValue(), bit - io, search, depth + 1);
+      return extractBit(ins.getDest(), bit, search, depth + 1);
     }
     if (auto shl = dyn_cast<arith::ShLIOp>(def)) {
       if (matchPattern(shl.getRhs(), m_ConstantInt(&k))) {
         uint64_t sh = k.getZExtValue();
         if (sh >= w || bit < sh)
           return {false, Value(), false};
-        return extractBit(shl.getLhs(), bit - unsigned(sh), depth + 1);
+        return extractBit(shl.getLhs(), bit - unsigned(sh), search, depth + 1);
       }
       return {};
     }
@@ -2219,7 +3391,7 @@ private:
         uint64_t sh = k.getZExtValue();
         if (sh >= w || bit + sh >= w)
           return {false, Value(), false};
-        return extractBit(shr.getLhs(), bit + unsigned(sh), depth + 1);
+        return extractBit(shr.getLhs(), bit + unsigned(sh), search, depth + 1);
       }
       return {};
     }
@@ -2228,72 +3400,14 @@ private:
       for (Value part : cat.getParts()) {
         unsigned pw = part.getType().getIntOrFloatBitWidth();
         if (bit >= pos && bit < pos + pw)
-          return extractBit(part, bit - pos, depth + 1);
+          return extractBit(part, bit - pos, search, depth + 1);
         pos += pw;
       }
       return {};
     }
-    if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
-      // Disjoint bits up through `bit` => zero carry into `bit`, so
-      // `(a + b)[bit] == (a | b)[bit]`.
-      APInt overlap = ~knownBits(addOp.getLhs()).Zero &
-                      ~knownBits(addOp.getRhs()).Zero;
-      APInt lowMask = APInt::getLowBitsSet(w, bit + 1);
-      if ((overlap & lowMask).isZero()) {
-        BitInfo a = extractBit(addOp.getLhs(), bit, depth + 1);
-        if (a.known && *a.known)
-          return {true, Value(), false};
-        BitInfo b2 = extractBit(addOp.getRhs(), bit, depth + 1);
-        if (b2.known && *b2.known)
-          return {true, Value(), false};
-        if (a.known && !*a.known)
-          return b2;
-        if (b2.known && !*b2.known)
-          return a;
-      }
-      return {};
-    }
-    if (auto orOp = dyn_cast<arith::OrIOp>(def)) {
-      BitInfo a = extractBit(orOp.getLhs(), bit, depth + 1);
-      if (a.known && *a.known)
-        return {true, Value(), false};
-      BitInfo b2 = extractBit(orOp.getRhs(), bit, depth + 1);
-      if (b2.known && *b2.known)
-        return {true, Value(), false};
-      if (a.known && !*a.known)
-        return b2;
-      if (b2.known && !*b2.known)
-        return a;
-      if (a.sym && b2.sym) {
-        if (sameValue(a.sym, b2.sym))
-          return a.inverted == b2.inverted ? a : BitInfo{true, Value(), false};
-        Value va = materializeBit(a, loc), vb = materializeBit(b2, loc);
-        return {std::nullopt, arith::OrIOp::create(b, loc, va, vb), false};
-      }
-      return {};
-    }
-    if (auto andOp = dyn_cast<arith::AndIOp>(def)) {
-      BitInfo a = extractBit(andOp.getLhs(), bit, depth + 1);
-      if (a.known && !*a.known)
-        return {false, Value(), false};
-      BitInfo b2 = extractBit(andOp.getRhs(), bit, depth + 1);
-      if (b2.known && !*b2.known)
-        return {false, Value(), false};
-      if (a.known && *a.known)
-        return b2;
-      if (b2.known && *b2.known)
-        return a;
-      if (a.sym && b2.sym) {
-        if (sameValue(a.sym, b2.sym))
-          return a.inverted == b2.inverted ? a : BitInfo{false, Value(), false};
-        Value va = materializeBit(a, loc), vb = materializeBit(b2, loc);
-        return {std::nullopt, arith::AndIOp::create(b, loc, va, vb), false};
-      }
-      return {};
-    }
-    if (auto xorOp = dyn_cast<arith::XOrIOp>(def)) {
-      BitInfo a = extractBit(xorOp.getLhs(), bit, depth + 1);
-      BitInfo b2 = extractBit(xorOp.getRhs(), bit, depth + 1);
+    auto xorOfBits = [&](Value x, Value y) -> BitInfo {
+      BitInfo a = extractBit(x, bit, search, depth + 1);
+      BitInfo b2 = extractBit(y, bit, search, depth + 1);
       if (a.known && b2.known)
         return {*a.known ^ *b2.known, Value(), false};
       if (a.known) {
@@ -2313,22 +3427,100 @@ private:
                 a.inverted != b2.inverted};
       }
       return {};
+    };
+    if (isa<arith::AddIOp, arith::SubIOp>(def)) {
+      // A flag made a mask (`neg`, `sbb`, flag - 1): with one unknown bit in
+      // one operand there are two results.
+      llvm::KnownBits x = knownBits(def->getOperand(0), search.known, 0),
+                      y = knownBits(def->getOperand(1), search.known, 0);
+      bool left = !x.isConstant();
+      const llvm::KnownBits &open = left ? x : y;
+      APInt unknown = ~(open.Zero | open.One);
+      if (left != !y.isConstant() && unknown.isPowerOf2()) {
+        auto result = [&](const APInt &value) {
+          const APInt &p = left ? value : x.getConstant();
+          const APInt &q = left ? y.getConstant() : value;
+          return isa<arith::AddIOp>(def) ? p + q : p - q;
+        };
+        bool one = result(open.One | unknown)[bit], zero = result(open.One)[bit];
+        if (one == zero)
+          return {one, Value(), false};
+        BitInfo flag = extractBit(def->getOperand(left ? 0 : 1),
+                                  unknown.logBase2(), search, depth + 1);
+        if (flag.known)
+          return {*flag.known ? one : zero, Value(), false};
+        if (flag.sym && zero)
+          flag.inverted = !flag.inverted;
+        return flag;
+      }
     }
+    if (auto addOp = dyn_cast<arith::AddIOp>(def)) {
+      // No carry into `bit` if the bits below are disjoint: it is the
+      // exclusive or of both (two flags added up: `SF + OF` for `jl`).
+      APInt overlap = ~knownBits(addOp.getLhs(), search.known, 0).Zero &
+                      ~knownBits(addOp.getRhs(), search.known, 0).Zero;
+      if ((overlap & APInt::getLowBitsSet(w, bit)).isZero())
+        return xorOfBits(addOp.getLhs(), addOp.getRhs());
+      return {};
+    }
+    if (auto orOp = dyn_cast<arith::OrIOp>(def)) {
+      BitInfo a = extractBit(orOp.getLhs(), bit, search, depth + 1);
+      if (a.known && *a.known)
+        return {true, Value(), false};
+      BitInfo b2 = extractBit(orOp.getRhs(), bit, search, depth + 1);
+      if (b2.known && *b2.known)
+        return {true, Value(), false};
+      if (a.known && !*a.known)
+        return b2;
+      if (b2.known && !*b2.known)
+        return a;
+      if (a.sym && b2.sym) {
+        if (sameValue(a.sym, b2.sym))
+          return a.inverted == b2.inverted ? a : BitInfo{true, Value(), false};
+        Value va = materializeBit(a, loc), vb = materializeBit(b2, loc);
+        return {std::nullopt, arith::OrIOp::create(b, loc, va, vb), false};
+      }
+      return {};
+    }
+    if (auto andOp = dyn_cast<arith::AndIOp>(def)) {
+      BitInfo a = extractBit(andOp.getLhs(), bit, search, depth + 1);
+      if (a.known && !*a.known)
+        return {false, Value(), false};
+      BitInfo b2 = extractBit(andOp.getRhs(), bit, search, depth + 1);
+      if (b2.known && !*b2.known)
+        return {false, Value(), false};
+      if (a.known && *a.known)
+        return b2;
+      if (b2.known && *b2.known)
+        return a;
+      if (a.sym && b2.sym) {
+        if (sameValue(a.sym, b2.sym))
+          return a.inverted == b2.inverted ? a : BitInfo{false, Value(), false};
+        Value va = materializeBit(a, loc), vb = materializeBit(b2, loc);
+        return {std::nullopt, arith::AndIOp::create(b, loc, va, vb), false};
+      }
+      return {};
+    }
+    if (auto xorOp = dyn_cast<arith::XOrIOp>(def))
+      return xorOfBits(xorOp.getLhs(), xorOp.getRhs());
     return {};
   }
 
-  /// Matches an integer SSA value that can take at most two constant values:
-  /// either a single constant (`!cond`), or `cond ? cTrue : cFalse`.
-  struct TwoValued {
-    Value cond; // null => single constant cFalse
-    APInt cTrue;
-    APInt cFalse;
-  };
-
+  std::map<void *, std::optional<TwoValued>> twoValued; // of this search
   std::optional<TwoValued> matchTwoValued(Value v, Location loc,
                                           unsigned depth = 0) {
-    if (!v || depth > 16)
+    if (!v || depth > kMaxBitDepth)
       return std::nullopt;
+    if (!depth)
+      twoValued.clear();
+    if (auto it = twoValued.find(v.getAsOpaquePointer()); it != twoValued.end())
+      return it->second;
+    auto out = matchTwoValuedOp(v, loc, depth);
+    twoValued[v.getAsOpaquePointer()] = out;
+    return out;
+  }
+  std::optional<TwoValued> matchTwoValuedOp(Value v, Location loc,
+                                            unsigned depth) {
     auto it = dyn_cast<IntegerType>(v.getType());
     if (!it)
       return std::nullopt;
@@ -2336,9 +3528,17 @@ private:
     APInt k;
     if (matchPattern(v, m_ConstantInt(&k)))
       return TwoValued{Value(), k, k};
-    if (w == 1)
-      return TwoValued{v, APInt(1, 1), APInt(1, 0)};
     Operation *def = v.getDefiningOp();
+    if (w == 1) {
+      // A bit of something that has two values itself: by its condition.
+      if (auto sl = dyn_cast_or_null<mach::SliceOp>(def))
+        if (auto of = matchTwoValued(sl.getInput(), loc, depth + 1)) {
+          APInt t = of->cTrue.extractBits(1, sl.getOffset()),
+                f = of->cFalse.extractBits(1, sl.getOffset());
+          return TwoValued{t == f ? Value() : of->cond, t, f};
+        }
+      return TwoValued{v, APInt(1, 1), APInt(1, 0)};
+    }
     if (!def)
       return std::nullopt;
 
@@ -2553,6 +3753,8 @@ private:
     static const bool trace = getenv("KRAFTWERK_VM_TRACE");
     if (!trace)
       return;
+    static const unsigned limit =
+        std::max(60, atoi(getenv("KRAFTWERK_VM_TRACE"))); // operations
     static const char *kinds[] = {"none", "value", "stack", "stack select",
                                   "memory", "return address"};
     llvm::errs() << "vm-stop " << what << ": " << kinds[lv.kind] << " "
@@ -2561,7 +3763,7 @@ private:
     DenseSet<Operation *> seen;
     if (lv.v)
       todo.push_back(lv.v);
-    for (unsigned i = 0; i < todo.size() && seen.size() < 60; ++i) {
+    for (unsigned i = 0; i < todo.size() && seen.size() < limit; ++i) {
       Operation *def = todo[i].getDefiningOp();
       if (!def) {
         llvm::errs() << "vm-stop   argument " << todo[i] << "\n";
@@ -2616,8 +3818,12 @@ private:
   std::optional<std::pair<uint64_t, SmallVector<LV>>> pendingCall;
   bool evalOp(Operation &op, DenseMap<Value, LV> &env, Frame &frame,
               unsigned depth) {
-    if (++stats.evaluated > opts.maxEvaluated)
+    if (++stats.evaluated > opts.maxEvaluated) {
+      // Perhaps a loop that is long before it has repeated often, or
+      // branches that join again: their paths multiply.
+      unrolled |= mostSplits >= 3 || splits >= 8;
       return fail("the evaluation budget ran out"), false;
+    }
     Location loc = op.getLoc();
     // KRAFTWERK_VM_TRACE=1: the addresses evaluated, with the call depth, to
     // compare with a run of the code.
@@ -2654,7 +3860,8 @@ private:
           return false;
         auto merged = mergeLV(addr.v, *vt, *vf, loc);
         if (!merged)
-          return fail("a conditional stack load with unmergeable values", &op),
+          return blame(addr),
+                 fail("a conditional stack load with unmergeable values", &op),
                  false;
         env[ld.getResult()] = *merged;
         return true;
@@ -2669,7 +3876,7 @@ private:
         return true;
       }
       if (addr.kind != LV::Val || containsUntracked(addr.v))
-        return traceValue("load address", addr),
+        return blame(addr), traceValue("load address", addr),
                fail("a load through an untracked address", &op), false;
       if (auto a = constOf(addr)) {
         uint64_t at = a->getZExtValue();
@@ -2678,6 +3885,9 @@ private:
           if (w == 8 && v->kind == LV::Val &&
               matchPattern(v->v, m_ConstantInt(&k)))
             lastFetch = {at, k.getZExtValue()};
+          if (w < arch->pointerBytes * 8u && v->kind == LV::Val &&
+              matchPattern(v->v, m_ConstantInt(&k)))
+            lastData = at;
           env[ld.getResult()] = *v;
           return true;
         }
@@ -2690,6 +3900,8 @@ private:
             !image.mappedBytes(atF, w / 8).empty()) {
           if (allowSplit && diamondDepth == 0 && depth == 0 && frame.entered) {
             pendingSplit = tv->cond;
+            pendingValue = addr.v;
+            pendingValues = *tv;
             return false;
           }
           auto vt = readGlobal(*mem.mem, atT, w / 8, ld.getType(), loc);
@@ -2703,7 +3915,7 @@ private:
         }
       }
       if (usesStackBits(addr.v))
-        return traceValue("load address", addr),
+        return blame(addr), traceValue("load address", addr),
                fail("a load through an untracked address", &op), false;
       if (diamondDepth > 0 && !mem.mem->pendingStores.empty())
         return false;
@@ -2723,19 +3935,34 @@ private:
          val = get(st.getValue());
       if (mem.kind != LV::Mem)
         return fail("a store to an untracked memory state", &op), false;
+      // One of two stack slots: each path stores to its own.
+      if (addr.kind == LV::StackSelect && addr.v && !containsUntracked(addr.v) &&
+          allowSplit && diamondDepth == 0 && depth == 0 && frame.entered) {
+        pendingSplit = addr.v;
+        pendingValue = Value();
+        return false;
+      }
       if (addr.kind != LV::Stack &&
           (val.kind == LV::Stack ||
            (val.kind == LV::Val && usesStackBits(val.v))))
-        return fail("a stack address escapes into memory", &op), false;
+        return traceValue("store address", addr), traceValue("stored value", val),
+               fail("a stack address escapes into memory", &op), false;
       if (addr.kind != LV::Stack &&
           (val.kind != LV::Val || containsUntracked(val.v)))
-        return fail("a store of an untracked value", &op), false;
+        return traceValue("stored value", val), traceValue("store address", addr),
+               fail("a store of an untracked value", &op), false;
       if (val.kind == LV::Mem)
         return fail("a store of a memory state", &op), false;
       unsigned w = st.getValue().getType().getIntOrFloatBitWidth();
       if (w % 8)
         return fail("a store that is not whole bytes", &op), false;
-      auto next = std::make_shared<Memory>(*mem.mem);
+      // The state before the store is usually not needed again: write in place.
+      if (auto it = env.find(st.getMem());
+          diamondDepth == 0 && it != env.end() && st.getMem().hasOneUse())
+        it->second = LV();
+      auto next = mem.mem.use_count() == 1
+                      ? std::const_pointer_cast<Memory>(mem.mem)
+                      : std::make_shared<Memory>(*mem.mem);
       if (addr.kind == LV::Stack && addr.scale == 1) {
         for (unsigned i = 0; i < w / 8; ++i)
           next->bytes[addr.off + i] =
@@ -2783,7 +4010,7 @@ private:
           next->unknownStore = true;
         }
       } else {
-        return traceValue("store address", addr),
+        return blame(addr), traceValue("store address", addr),
                fail("a store through an untracked address", &op), false;
       }
       env[st.getResult()] = LV::memory(next);
@@ -2819,8 +4046,8 @@ private:
         if (std::binary_search(funcs.begin(), funcs.end(), calleeAddr)) {
           std::string name =
               image.symbolAt(calleeAddr)
-                  .value_or(llvm::formatv("sub_{0:x}", calleeAddr).str());
-          ImportTarget localImp{tgtLV.v, std::move(name), calleeAddr};
+                  .value_or(llvm::formatv("sub_{0:x-}", calleeAddr).str());
+          ImportTarget localImp{tgtLV.v, std::move(name), calleeAddr, {}};
           SmallVector<LV> args;
           for (Value a : call.getArgs())
             args.push_back(get(a));
@@ -2940,6 +4167,10 @@ private:
     if (auto ins = dyn_cast<mach::InsertOp>(op)) {
       LV val = get(ins.getValue());
       LV dst = get(ins.getDest());
+      if (dst.kind == LV::Stack && dst.scale == 1 && val.kind == LV::Val &&
+          ins.getOffset() == 0)
+        if (auto off = alignedPart(val.v, dst.off))
+          return env[ins.getResult()] = LV::stack(*off), true;
       // The rest of a register that held a stack address: the address's bits.
       if (val.kind == LV::Stack)
         val = LV::val(stackBits(val.off, val.scale, loc));
@@ -2977,6 +4208,22 @@ private:
             return env[op.getResult(0)] = LV::retAddr(), true;
           }
         }
+      }
+    }
+
+    // One of two stack slots, moved by a constant.
+    if (isa<arith::AddIOp, arith::SubIOp>(op)) {
+      LV lhs = get(op.getOperand(0)), rhs = get(op.getOperand(1));
+      if (isa<arith::AddIOp>(op) && rhs.kind == LV::StackSelect)
+        std::swap(lhs, rhs);
+      if (auto c = constOf(rhs); c && lhs.kind == LV::StackSelect) {
+        uint64_t by = uint64_t(c->getSExtValue());
+        if (isa<arith::SubIOp>(op))
+          by = -by;
+        return env[op.getResult(0)] =
+                   LV::stackSelect(lhs.v, int64_t(uint64_t(lhs.off) + by),
+                                   int64_t(uint64_t(lhs.off2) + by)),
+               true;
       }
     }
 
@@ -3110,12 +4357,8 @@ private:
             lhs.scale == rhs.scale && lhs.off == rhs.off)
           return env[op.getResult(0)] = lhs, true;
         // Stack alignment: (entry_sp + off) & -align under ABI entry alignment.
-        unsigned align = opts.resolve.stack.entryAlign;
-        int64_t bias = opts.resolve.stack.entryBias;
-        if (!align && arch->arch == common::Arch::X86_64) {
-          align = 16;
-          bias = 8;
-        }
+        const unsigned align = entryAlignment().first;
+        const int64_t bias = entryAlignment().second;
         auto applyMask = [&](const LV &s, const APInt &mask) -> bool {
           if (mask.isZero()) {
             env[op.getResult(0)] = LV::val(constant(mask, loc));
@@ -3218,6 +4461,8 @@ private:
       }
       if (lv.kind == LV::Stack)
         lv = LV::val(stackBits(lv.off, lv.scale, loc));
+      if (lv.kind == LV::StackSelect && lv.v && !containsUntracked(lv.v))
+        lv = LV::val(passed(lv, loc));
       if (lv.kind != LV::Val)
         return fail("an operand that is not a value", &op), false;
       map.map(v, lv.v);
@@ -3256,24 +4501,19 @@ private:
       Value in = map.lookup(sl.getInput());
       unsigned off = sl.getOffset();
       unsigned w = sl.getType().getIntOrFloatBitWidth();
-      if (auto cat = in.getDefiningOp<mach::ConcatOp>()) {
-        unsigned pos = 0;
-        for (Value part : cat.getParts()) {
-          unsigned pw = part.getType().getIntOrFloatBitWidth();
-          if (off == pos && w == pw)
-            return env[sl.getResult()] = LV::val(part), true;
-          if (off >= pos && off + w <= pos + pw) {
-            APInt pk;
-            if (matchPattern(part, m_ConstantInt(&pk)))
-              return env[sl.getResult()] =
-                         LV::val(constant(pk.extractBits(w, off - pos), loc)),
-                     true;
-            return env[sl.getResult()] = LV::val(mach::SliceOp::create(
-                       b, loc, sl.getType(), part, off - pos)),
-                   true;
-          }
-          pos += pw;
-        }
+      // Through partial register writes to what is there.
+      Value from = partOf(in, off, w);
+      APInt pk;
+      if (matchPattern(from, m_ConstantInt(&pk)))
+        return env[sl.getResult()] =
+                   LV::val(constant(pk.extractBits(w, off), loc)),
+               true;
+      if (from != in || off != sl.getOffset()) {
+        if (from.getType() == sl.getType())
+          return env[sl.getResult()] = LV::val(from), true;
+        return env[sl.getResult()] = LV::val(mach::SliceOp::create(
+                   b, loc, sl.getType(), from, off)),
+               true;
       }
     }
 
@@ -3346,7 +4586,7 @@ private:
           APInt val = *bi.known ? mask : APInt(mask.getBitWidth(), 0);
           return env[op.getResult(0)] = LV::val(constant(val, loc)), true;
         }
-        if (bi.sym) {
+        if (bi.sym && !isBitItself(bi, x)) {
           Value bitVal = bi.sym;
           if (bi.inverted)
             bitVal = arith::XOrIOp::create(b, loc, bitVal,
@@ -3403,7 +4643,7 @@ private:
             APInt val = *bi.known ? APInt::getAllOnes(mask.getBitWidth()) : mask;
             return env[op.getResult(0)] = LV::val(constant(val, loc)), true;
           }
-          if (bi.sym) {
+          if (bi.sym && !isBitItself(bi, x)) {
             Value bitVal = bi.sym;
             if (bi.inverted)
               bitVal = arith::XOrIOp::create(b, loc, bitVal,
@@ -3474,7 +4714,11 @@ private:
     Operation *c = b.clone(op, map);
     for (unsigned round = 0; round < 8; ++round) {
       SmallVector<OpFoldResult> folded;
-      if (failed(c->fold(folded)) || folded.size() != c->getNumResults())
+      if (failed(c->fold(folded)))
+        break;
+      if (folded.empty())
+        continue; // changed in place (a constant moved to the right)
+      if (folded.size() != c->getNumResults())
         break;
       bool inPlace = false;
       for (auto [fr, r] : llvm::zip(folded, c->getResults()))
@@ -3510,6 +4754,28 @@ private:
     for (auto [orig, r] : llvm::zip(op.getResults(), c->getResults()))
       env[orig] = LV::val(r);
     return true;
+  }
+
+  /// Whether the byte of the stack at entry sp + `off`, of which `m` has
+  /// nothing, was not written since the function was entered.
+  bool neverWritten(const Memory &m, int64_t off) const {
+    return off < int64_t(arch->pointerBytes) && !m.externalCall &&
+           !m.stackEscaped;
+  }
+  /// A byte `m` has nothing of that readStack has a value for.
+  bool readable(const Memory &m, int64_t off) const {
+    return inMemory(m, off) || neverWritten(m, off);
+  }
+  /// Its value before any store to it.
+  std::map<int64_t, Value> unwrittenBytes;
+  Value unwritten(int64_t off, Location loc) {
+    Value &v = unwrittenBytes[off];
+    if (!v) {
+      OpBuilder::InsertionGuard g(b);
+      b.setInsertionPointToStart(entrySp.getParentBlock());
+      v = mach::UndefOp::create(b, loc, b.getI8Type());
+    }
+    return v;
   }
 
   /// `n` bytes of the stack at entry sp + `off`, rebuilt from the values
@@ -3551,10 +4817,11 @@ private:
           raw.push_back(Byte{bv, std::nullopt, 0, 0, 0, false});
           continue;
         }
-        // Unwritten padding/scratch byte in the current frame (e.g. copied by
-        // VMProtect's VCheckESP `rep movsb`): keep it untracked so dead copies
-        // succeed while any observable use still fails soundly.
-        raw.push_back(Byte{});
+        // Never written: whatever is there, the same each time it is read
+        // (until a callee may have written there).
+        raw.push_back(neverWritten(m, o) ? Byte{unwritten(o, loc), std::nullopt,
+                                                0, 0, 0, false}
+                                         : Byte{});
         continue;
       }
       raw.push_back(it->second);
@@ -3695,7 +4962,10 @@ private:
     return LV::val(mach::ConcatOp::create(b, loc, type, parts).getResult());
   }
 
+  std::set<uint64_t> calleesUsed;
   std::optional<func::FuncOp> liftCallee(uint64_t addr) {
+    if (calleesUsed.insert(addr).second)
+      ++stats.callees;
     if (auto it = lifted.find(addr); it != lifted.end())
       return it->second;
     x86::LiftOptions lo;
@@ -3710,31 +4980,12 @@ private:
     pm.addPass(createCSEPass());
     pm.addPass(createCanonicalizerPass());
     (void)pm.run(*f);
-    ++stats.callees;
     lifted[addr] = *f;
     return *f;
   }
 
-  /// Lifts a threaded-dispatch handler/fragment on demand, keeping `ret` as
-  /// `mach.jump_indirect {kraftwerk.ret}` so VM exit returns can dispatch to
-  /// imports, continuations, or the caller's return address.
   std::optional<func::FuncOp> liftFragment(uint64_t addr) {
-    if (auto it = fragments.find(addr); it != fragments.end())
-      return it->second;
-    x86::LiftOptions lo;
-    lo.stubUntranslatable = true;
-    lo.retProbes = true;
-    auto f = x86::liftFunction(
-        *callees, image, addr, llvm::formatv("frag_{0:x}", addr).str(), lo);
-    if (failed(f))
-      return std::nullopt;
-    PassManager pm(b.getContext(), func::FuncOp::getOperationName());
-    pm.addPass(createCanonicalizerPass());
-    pm.addPass(createCSEPass());
-    pm.addPass(createCanonicalizerPass());
-    (void)pm.run(*f);
-    fragments[addr] = *f;
-    return *f;
+    return liftFragmentOf(code, image, addr);
   }
 };
 
@@ -3781,7 +5032,8 @@ void eraseDeadTimeReads(func::FuncOp fn) {
 LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
                       const DevirtualizeOptions &options,
                       DevirtualizeStats &stats, const common::ArchInfo *arch,
-                      uint64_t entryAddr, bool assume, bool flat) {
+                      uint64_t entryAddr, bool assume, bool flat,
+                      LiftedCode &code, LoopPlan *plan, bool &unrolled) {
   OpBuilder mb(fn);
   auto out = func::FuncOp::create(mb, fn.getLoc(),
                                   (fn.getName() + ".devirt").str(),
@@ -3808,8 +5060,9 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
   }
   Evaluator ev(image, arch, options, stats, b,
                entry->getArgument(arch->spIdx),
-               entry->getArgument(arch->memIdx), assume, flat);
+               entry->getArgument(arch->memIdx), assume, flat, code, plan);
   bool ok = ev.runTop(fn, out, args, entryAddr);
+  unrolled = ev.unrolled;
   auto giveUp = [&](const std::string &why) {
     stats.failure = why;
     out.erase();
@@ -3835,6 +5088,98 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
   fn.getBody().takeBody(out.getBody());
   out.erase();
   return success();
+}
+
+/// What the evaluated function `fn` (at `addr`) does, for calls of it. Its
+/// calls of itself are taken to do the same: by induction over their depth.
+CallSummary summarize(func::FuncOp fn, uint64_t addr,
+                      const common::ArchInfo *arch) {
+  eraseDeadTimeReads(fn);
+  Value sp = fn.getArgument(arch->spIdx);
+  auto inFrame = [&](Value at) {
+    auto add = at.getDefiningOp<arith::AddIOp>();
+    APInt k;
+    return add && add.getLhs() == sp &&
+           matchPattern(add.getRhs(), m_ConstantInt(&k)) && k.isNegative();
+  };
+  auto ofItself = [&](Operation *op) -> mach::CallOp {
+    auto call = dyn_cast_or_null<mach::CallOp>(op);
+    APInt to;
+    return call && matchPattern(call.getTarget(), m_ConstantInt(&to)) &&
+                   to == addr
+               ? call
+               : mach::CallOp();
+  };
+  CallSummary out;
+  out.pure = true;
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i)
+    if (i != arch->spIdx && i != arch->memIdx)
+      out.preserved.insert(i);
+  fn.walk([&](Operation *op) {
+    if (isa<mach::CallOp>(op))
+      out.pure &= bool(ofItself(op));
+    else if (auto st = dyn_cast<mach::StoreOp>(op))
+      out.pure &= inFrame(st.getAddr());
+    else if (auto ld = dyn_cast<mach::LoadOp>(op))
+      out.pure &= inFrame(ld.getAddr());
+    else if (isa<mach::OpaqueOp>(op))
+      out.pure = false;
+    else if (auto ret = dyn_cast<func::ReturnOp>(op))
+      for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
+        Value v = ret.getOperand(i), arg = fn.getArgument(i);
+        auto call = ofItself(v.getDefiningOp());
+        if (v != arg && !(call && v == call.getResult(i) &&
+                          call.getArgs()[i] == arg))
+          out.preserved.erase(i);
+      }
+  });
+  for (BlockArgument a : fn.getArguments()) {
+    unsigned i = a.getArgNumber();
+    bool read = false;
+    for (OpOperand &use : a.getUses()) {
+      auto call = ofItself(use.getOwner());
+      bool handedOn = call && use.getOperandNumber() != 0 &&
+                      call.getArgs()[i] == a &&
+                      llvm::count(call->getOperands(), Value(a)) == 1;
+      // Callers keep what it preserves.
+      bool returned = isa<func::ReturnOp>(use.getOwner()) &&
+                      use.getOperandNumber() == i && out.preserved.count(i);
+      read |= !handedOn && !returned;
+    }
+    if (!read)
+      out.unread.insert(i);
+  }
+  return out;
+}
+
+/// Where functions may start, to find the one some virtual code belongs to:
+/// the known functions, and near `from` code after padding (the functions of
+/// a protected program often have nothing else that names them).
+std::vector<uint64_t> functionStarts(const BinaryImage &image, uint64_t from) {
+  constexpr uint64_t kNear = 0x10000;
+  constexpr unsigned kMost = 512;
+  std::vector<uint64_t> out;
+  auto near = [&](uint64_t at) { return at + kNear >= from && at < from + kNear; };
+  for (uint64_t at : image.functions())
+    if (near(at))
+      out.push_back(at);
+  for (uint64_t at = (from - std::min(from, kNear)) & ~uint64_t(15);
+       at < from + kNear; at += 16) {
+    auto bytes = image.mappedBytes(at - 1, 2);
+    if (bytes.size() != 2 || !image.isExecutable(at) || bytes[0] != 0xCC)
+      continue;
+    // call, jmp or push: the ways into a virtual machine
+    if (bytes[1] == 0xE8 || bytes[1] == 0xE9 || bytes[1] == 0x68)
+      out.push_back(at);
+  }
+  llvm::sort(out, [&](uint64_t a, uint64_t b) {
+    auto far = [&](uint64_t at) { return at > from ? at - from : from - at; };
+    return std::make_pair(far(a), a) < std::make_pair(far(b), b);
+  });
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  if (out.size() > kMost)
+    out.resize(kMost);
+  return out;
 }
 
 } // namespace
@@ -3873,16 +5218,196 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
   // the popped value says (virtual machines whose entry is a call that never
   // returns).
   DevirtualizeStats best;
+  LiftedCode code;
+  code.module = ModuleOp::create(UnknownLoc::get(ctx));
+  const bool trace = getenv("KRAFTWERK_VM_TRACE");
+  // Entry points of functions, by address (none: no virtual machine there).
+  std::map<uint64_t, std::optional<EntryPoint>> entries;
+  auto fragment = [&](uint64_t addr) -> std::optional<func::FuncOp> {
+    auto f = liftFragmentOf(code, image, addr);
+    if (!f)
+      return std::nullopt;
+    return cast<func::FuncOp>(
+        OpBuilder::atBlockEnd(tmpMod->getBody()).clone(*f->getOperation()));
+  };
+  auto entryPointOf = [&](uint64_t addr, bool assume) {
+    auto [it, fresh] = entries.try_emplace(addr);
+    if (!fresh)
+      return it->second;
+    DevirtualizeOptions few = options;
+    few.maxEvaluated = 20'000;
+    DevirtualizeStats probing;
+    LoopPlan plan;
+    plan.probe = true;
+    bool unrolled = false;
+    if (auto f = fragment(addr)) {
+      (void)attempt(*f, image, few, probing, arch, addr, assume, /*flat=*/true,
+                    code, &plan, unrolled);
+      it->second = plan.own;
+      f->erase();
+    }
+    return it->second;
+  };
+  // Loops are unrolled; where a branch on input data repeats they are kept.
+  // Recursive virtual code becomes calls, if a function starts with it.
+  std::function<bool(func::FuncOp, uint64_t, bool, bool, LoopPlan *,
+                     DevirtualizeStats &, unsigned)>
+      evaluate = [&](func::FuncOp f, uint64_t addr, bool assume, bool flat,
+                     LoopPlan *given, DevirtualizeStats &stats,
+                     unsigned depth) {
+        // `f` is kept until the result is known to hold.
+        func::FuncOp result;
+        auto once = [&](func::FuncOp from, LoopPlan *plan, bool &unrolled) {
+          stats = DevirtualizeStats();
+          if (result)
+            result.erase();
+          result = cast<func::FuncOp>(OpBuilder::atBlockEnd(tmpMod->getBody())
+                                          .clone(*from.getOperation()));
+          result.setName(f.getName());
+          return succeeded(attempt(result, image, options, stats, arch, addr,
+                                   assume, flat, code, plan, unrolled));
+        };
+        auto finish = [&](bool done) {
+          if (done) {
+            f.getBody().dropAllReferences();
+            f.getBody().getBlocks().clear();
+            f.getBody().takeBody(result.getBody());
+          }
+          result.erase();
+          return done;
+        };
+        bool unrolled = false;
+        if (!given) {
+          if (once(f, nullptr, unrolled))
+            return finish(true);
+          if (!unrolled)
+            return finish(false);
+        }
+        DevirtualizeStats first = stats;
+        // Program points are where jumps go to: the code without the tables
+        // and targets that were resolved before, which may have made blocks
+        // of one function of them.
+        std::optional<func::FuncOp> plain;
+        if (!given && (plain = fragment(addr)) &&
+            plain->getFunctionType() != f.getFunctionType()) {
+          plain->erase();
+          plain.reset();
+        }
+        func::FuncOp source = plain ? *plain : f;
+        llvm::scope_exit cleanup([&] {
+          if (plain)
+            plain->erase();
+        });
+        LoopPlan plan;
+        if (given)
+          plan = *given;
+        bool everything = false; // what calls of itself do: from everything
+                                 // down, instead of from nothing up
+        constexpr unsigned kMaxRounds = 64;
+        for (unsigned round = 0; round < kMaxRounds; ++round) {
+          plan.dirty = false;
+          plan.recursive.clear();
+          plan.calledItself = false;
+          bool done = once(source, &plan, unrolled);
+          if (trace)
+            llvm::errs() << "vm-loops " << llvm::utohexstr(addr) << " round "
+                         << round << ": " << plan.headers.size()
+                         << " headers, " << plan.control.size()
+                         << " with control values, " << plan.callees.size()
+                         << " callees, " << stats.evaluated << " ops"
+                         << (plan.dirty || done ? ""
+                                                : ", stopped: " + stats.failure)
+                         << "\n";
+          for (auto [blk, data] : plan.recursive) {
+            for (uint64_t at : functionStarts(image, entryAddr)) {
+              auto e = entryPointOf(at, assume);
+              if (!e || e->block != blk || e->data != data)
+                continue;
+              plan.callees.push_back({*e, {}, false, {}});
+              plan.dirty = true;
+              break;
+            }
+          }
+          bool bad = false;
+          for (LoopPlan::Callee &c : plan.callees) {
+            if (c.verified || plan.dirty)
+              continue;
+            // It must not depend on what differs at its virtual calls.
+            auto g = fragment(c.entry.function);
+            LoopPlan of;
+            of.ownLoss = c.loss;
+            DevirtualizeStats unused;
+            c.verified = g && depth < 3 &&
+                         evaluate(*g, c.entry.function, assume, true, &of,
+                                  unused, depth + 1);
+            if (c.verified) {
+              CallSummary now = summarize(*g, c.entry.function, arch);
+              if (!(now == c.summary)) {
+                c.summary = now;
+                plan.dirty = true;
+              }
+            }
+            if (g)
+              g->erase();
+            bad |= !c.verified;
+          }
+          if (bad) {
+            stats.failure = "a recursive function that does not devirtualize";
+            break;
+          }
+          if (done && !plan.dirty && plan.calledItself) {
+            CallSummary now = summarize(result, addr, arch);
+            CallSummary &was = plan.ownSummary;
+            bool holds = (now.pure || !was.pure) &&
+                         llvm::includes(now.unread, was.unread) &&
+                         llvm::includes(now.preserved, was.preserved);
+            if (everything) {
+              // Less, until what is assumed is what comes out.
+              if (!holds) {
+                now.pure &= was.pure;
+                llvm::set_intersect(now.unread, was.unread);
+                llvm::set_intersect(now.preserved, was.preserved);
+                was = now;
+                plan.dirty = true;
+              }
+            } else if (!holds) {
+              stats.failure = "a recursive function whose calls of itself are "
+                              "not understood";
+              break;
+            } else if (!(now == was)) {
+              was = now;
+              plan.dirty = true;
+            }
+          }
+          if (!done && !plan.dirty && plan.calledItself && !everything) {
+            // Code behind an inner call may need to know what the call keeps
+            // (the bytecode pointer): assume that it changes nothing first.
+            everything = true;
+            plan.ownSummary = CallSummary();
+            plan.ownSummary.pure = true;
+            for (unsigned i = 0; i < source.getNumArguments(); ++i)
+              if (i != arch->spIdx && i != arch->memIdx) {
+                plan.ownSummary.unread.insert(i);
+                plan.ownSummary.preserved.insert(i);
+              }
+            plan.dirty = true;
+          }
+          if (done && !plan.dirty)
+            return finish(true);
+          if (!plan.dirty)
+            break;
+        }
+        stats.evaluated = std::max(first.evaluated, stats.evaluated);
+        return finish(false);
+      };
   for (bool assume : {false, true}) {
     if (assume && !options.assumeInitialGlobals)
       break;
     for (bool flat : {false, true}) {
       if (flat && !arch->callPushBytes)
         break;
-      stats = DevirtualizeStats();
-      if (failed(attempt(workFn, image, options, stats, arch, entryAddr, assume,
-                         flat))) {
-        if (getenv("KRAFTWERK_VM_TRACE"))
+      if (!evaluate(workFn, entryAddr, assume, flat, nullptr, stats, 0)) {
+        if (trace)
           llvm::errs() << "vm-attempt assume=" << assume << " flat=" << flat
                        << " ops=" << stats.evaluated << " " << stats.failure
                        << "\n";

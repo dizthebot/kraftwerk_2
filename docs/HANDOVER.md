@@ -726,11 +726,25 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Virtual flags in memory, the newer VM version (2026-12-20)
+
+- All 26 functions of the newer version's samples devirtualize too (0 before), each checked with `kraftwerk-difftest`; numbers in `docs/evaluation/README.md`. What it took, all in `lib/VM/Devirtualize.cpp` (rules in docs/vm-dialect.md): stack alignment on the low byte (`and spl, -16`), bits followed through deep chains of partial register writes (`partOf`, `extractBit` with a memo, `kMaxBitDepth`), masks of a bit a fork has decided (`CondSubst::known`), known bits of loop arguments (`argKnown`, `Slots::open`), never-written stack bytes as `mach.undef` (`neverWritten`), handlers listed as functions, `push handler; ret` as dispatch. Budget 16M operations.
+- `containsUntracked` said "no" for anything more than 16 operations deep; it is exact now. Functions that devirtualized only because of that failed again until the cause was fixed, so do not cap such searches at an optimistic answer.
+- `LiftOptions::maxBlocks` caps a fragment at about 8 blocks (functions that took a minute take five seconds). Remaining cost: `LoopPlan` repeats the evaluation, 24 rounds of up to 6M operations for the largest function (two minutes). Starting a round from what did not change would help most.
+- Lifter bug found on the way: `pop m` with an rsp-based address uses the incremented rsp (`SemBuilder::popped`; test `Lift/pop-rsp.test`).
+- Tests: `Lift/vm-frame.test` with `Inputs/vm/frame.S`, a VM with registers and flags in a stack frame, one program per rule. Not covered by it: the masks of a decided bit (the hand-written chains are simple enough for `matchTwoValued`; only the private samples need it).
+
+## Virtual loops and recursion (2026-12-20)
+
+- `lib/VM/Devirtualize.cpp`: `LoopPlan` keeps virtual loops over input data as loops, `EntryPoint`/`virtualCall` turn recursive virtual code into `mach.call` (docs/vm-dialect.md). Both only after unrolling failed, on the code lifted without resolved tables (program points are where jumps go to). What a recursive function's calls of itself do (`CallSummary`) is assumed and read off the result: from "nothing known" up, or, if that fails, from "changes nothing" down until it holds.
+- All 26 functions of the older version's samples devirtualize.
+- `kraftwerk-difftest`: bridged calls return to an address of their own (a recursive callee passes its real one in inner calls, which ended the run early); `--max-insns=N` is the budget of a reference run. Devirtualized recursion needs `--bridge-calls`. Lift format 30. Test: `Lift/vm-loop.test`.
+
 ## Virtual branches on merged flags, bits of stack addresses (2026-12-20)
 
 - `lib/VM/Devirtualize.cpp`: `knownBits` follows zeros and ones (was: possible ones only), so a flag merge `(fa & m) + ~(~fb | m)` is seen as disjoint and a bytecode pointer picked by one flag bit forks. `stackBits`: parts of a stack address are expressions over their own symbol, and cancel in opaque values; `usesStackBits` refuses them as an address, in a store outside the stack and as a call argument.
 - `KRAFTWERK_VM_TRACE=1` also prints every attempt's reason, the expression that stopped it (`vm-stop`) and where a value became untracked (`vm-lost`). Lift format 29. Test: `Lift/vm-flag-branch.test`.
-- No unresolved handler jump or untracked address is left in the older version's samples; what is left there are virtual loops and recursion over input data. Next: keep such loops as loops (merge states at a virtual address seen before) instead of unrolling; then the newer version's stores through untracked addresses (cause not looked at yet).
+- No unresolved handler jump or untracked address is left in the older version's samples; what was left there, virtual loops and recursion, is the section above.
 
 ## VM entries through calls that never return (2026-12-20)
 

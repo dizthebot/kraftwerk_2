@@ -30,6 +30,12 @@ namespace kraftwerk::common {
 struct LiftOptions {
   /// Upper bound on decoded instructions per function.
   unsigned maxInstructions = 100000;
+  /// If set, only about so many blocks are lifted, those nearest to the entry
+  /// first; code beyond continues through mach.jump_indirect to its address.
+  /// For callers that lift code as they reach it (the devirtualizer): junk
+  /// branches can lead to thousands of blocks that never run. Calls are taken
+  /// to return, instead of looking through the callee.
+  unsigned maxBlocks = 0;
   /// Also emit `<name>.state(ptr)`, which loads the machine state from the
   /// architecture's C state struct, calls the lifted function and stores it
   /// back (x86: kraftwerk_x86_state).
