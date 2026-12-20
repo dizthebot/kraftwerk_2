@@ -1524,6 +1524,15 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
   }
   else if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
     img.peBase = coff->getImageBase();
+    uint16_t subsystem = 0;
+    if (const pe32plus_header *ph = coff->getPE32PlusHeader())
+      subsystem = ph->Subsystem;
+    else if (const pe32_header *ph = coff->getPE32Header())
+      subsystem = ph->Subsystem;
+    img.peProgram =
+        !(coff->getCharacteristics() & COFF::IMAGE_FILE_DLL) &&
+        (subsystem == COFF::IMAGE_SUBSYSTEM_WINDOWS_GUI ||
+         subsystem == COFF::IMAGE_SUBSYSTEM_WINDOWS_CUI);
     uint32_t hdrSize = 0;
     if (const auto *pe = coff->getPE32PlusHeader()) {
       img.entry = coff->getImageBase() + pe->AddressOfEntryPoint;

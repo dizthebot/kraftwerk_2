@@ -27,19 +27,22 @@ and once per protector.
 
 | Protector (selected build) | Functions | Gap-free | No unresolved jump | Size ~clean (≤1.2x) | Median size vs clean |
 |---|---|---|---|---|---|
-| Alcatraz | 153 | 153 | 111 | 42 | 3.97x |
-| Perses | 145 | 145 | 71 | 117 | 1.00x |
+| Alcatraz | 153 | 153 | 137 | 106 | 1.00x |
+| Perses | 145 | 145 | 130 | 95 | 1.07x |
 | es3n1n obfuscator | 137 | 82 | 127 | 112 | 1.00x |
 | binprotect | 119 | 108 | 99 | 35 | 7.65x |
 
 - **Alcatraz**: the mov obfuscation (`pushfw`, constant chain, `popfw`,
   opaque `cmp`/`jne` with an unbalanced dead side) is removed completely.
-  What remains is its control-flow flattening (state value, compare-chain
-  dispatcher, cases jump back), which `--resolve` does not undo yet. This
-  accounts for the unresolved jumps and the larger size.
+  Its control-flow flattening (state value, compare-chain dispatcher, cases
+  jump back) is undone by `--resolve` since 2026-12-20; before that, 42
+  functions were at the clean size and the median was 3.97x.
 - **Perses**: the computed jump into each function (`call $+5;
-  add [rsp], k; ret`) resolves. The rest are calls rewritten as
-  `push target; ret` where the target is an API address found at run time.
+  add [rsp], k; ret`) resolves, and since 2026-12-20 so do the calls
+  rewritten as `push next; push target; ret`. Their targets are import table
+  entries at a constant offset from the image base, which the code reads
+  from the PEB. The sizes measured before (117 functions at the clean size,
+  median 1.00x) were too small: those lifts ended at the first such call.
 - **es3n1n obfuscator**: removed; output matches the clean size. The
   reported gaps are junk `enter` instructions behind opaque predicates
   that Kraftwerk proves false; none reach the final output.
@@ -64,9 +67,7 @@ arithmetic, constants and crackme programs). Where it stops:
 
 ### Open work
 
-1. Control-flow unflattening by threading the state value per edge.
-2. `push target; ret` with a computed target lifted as an indirect call.
-3. VM entries reached by `call`, where the return address is the bytecode
+1. VM entries reached by `call`, where the return address is the bytecode
    key.
-4. Emulated file APIs that serve the image's own bytes.
-5. Function mapping for recompiled builds.
+2. Emulated file APIs that serve the image's own bytes.
+3. Function mapping for recompiled builds.

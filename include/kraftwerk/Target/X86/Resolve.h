@@ -66,6 +66,10 @@ struct ResolveOptions {
   /// Detect and fold pure constant-returning (and tiny pure leaf) callees
   /// during resolution so helper-computed dispatcher constants resolve.
   bool foldPureCalls = true;
+  /// Undo control-flow flattening: edges that enter a dispatcher with a
+  /// constant state go straight to the code the state selects (a copy of
+  /// the compare chain per edge, see Unflatten.h).
+  bool unflatten = true;
 };
 
 struct PureCallFoldOptions {
@@ -95,6 +99,8 @@ struct ResolveStats {
   unsigned constantTargets = 0; // indirect jumps with one constant target
   unsigned foldedBranches = 0;  // conditional branches proven constant
   unsigned revoked = 0;         // branch decisions taken back
+  unsigned threadedEdges = 0;   // edges led through a flattening dispatcher
+  unsigned pushedCalls = 0;     // jumps with a pushed return address
   unsigned provenBranches = 0;  // opaque predicates proven constant
   /// jump_indirect still reachable once the final lift is simplified
   /// (switch defaults over known targets and stubs of decided branches
@@ -106,6 +112,8 @@ struct ResolveStats {
   std::map<uint64_t, std::vector<uint64_t>> indirectTargets;
   std::map<uint64_t, uint64_t> branchTaken;
   std::set<uint64_t> branchProven;
+  /// Jumps that are calls with a pushed return address -> that address.
+  std::map<uint64_t, std::vector<uint64_t>> callJumps;
 };
 
 /// liftFunction with resolution of indirect jumps (jump tables, constant

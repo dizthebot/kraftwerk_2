@@ -1138,6 +1138,50 @@ static bool isDereferencedAsBasePointer(Value root) {
   return false;
 }
 
+/// `ld` reads PEB.ImageBaseAddress: [[gs:0x60] + 0x10] on Windows x64,
+/// [[fs:0x30] + 8] on x86. Protected code computes the addresses of its own
+/// functions from it. Nothing changes the field after the loader set it, so
+/// stores in between do not matter.
+static bool readsPebImageBase(mach::LoadOp ld, const common::ArchInfo &arch) {
+  const bool is64 = arch.arch == common::Arch::X86_64;
+  if (!is64 && arch.arch != common::Arch::X86_32)
+    return false;
+  const unsigned bits = is64 ? 64 : 32;
+  // v = base + k, through the zero extensions and truncations of 32-bit code.
+  auto split = [](Value v) {
+    uint64_t k = 0;
+    while (Operation *d = v.getDefiningOp()) {
+      APInt c;
+      if (isa<arith::AddIOp>(d) &&
+          matchPattern(d->getOperand(1), m_ConstantInt(&c))) {
+        k += c.getSExtValue();
+        v = d->getOperand(0);
+      } else if (isa<arith::ExtUIOp, arith::TruncIOp>(d)) {
+        v = d->getOperand(0);
+      } else if (auto sl = dyn_cast<mach::SliceOp>(d);
+                 sl && sl.getOffset() == 0) {
+        v = sl.getInput();
+      } else {
+        break;
+      }
+    }
+    return std::make_pair(v, k);
+  };
+  if (!ld.getType().isInteger(bits))
+    return false;
+  auto [peb, field] = split(ld.getAddr());
+  auto pebLoad = peb.getDefiningOp<mach::LoadOp>();
+  if (!pebLoad || field != (is64 ? 0x10u : 8u) ||
+      !pebLoad.getType().isInteger(bits))
+    return false;
+  auto [teb, slot] = split(pebLoad.getAddr());
+  auto arg = dyn_cast<BlockArgument>(teb);
+  return arg && slot == (is64 ? 0x60u : 0x30u) &&
+         arg.getOwner()->isEntryBlock() &&
+         arg.getArgNumber() < arch.numValues &&
+         arch.valueName(arg.getArgNumber()) == (is64 ? "gsbase" : "fsbase");
+}
+
 struct FoldImageLoadsPass
     : PassWrapper<FoldImageLoadsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldImageLoadsPass)
@@ -1173,6 +1217,7 @@ struct FoldImageLoadsPass
       call.erase();
     }
     DominanceInfo dom(getOperation());
+    const common::ArchInfo *arch = common::archOf(getOperation());
     // Iterate briefly because folding a constant pointer-base load exposes
     // chained pointer addresses and table bases for subsequent folds.
     for (int round = 0; round < 4; ++round) {
@@ -1180,6 +1225,16 @@ struct FoldImageLoadsPass
       SmallVector<mach::LoadOp> loads;
       getOperation().walk([&](mach::LoadOp ld) { loads.push_back(ld); });
       for (mach::LoadOp ld : loads) {
+        if (arch && image.isMainProgram() && readsPebImageBase(ld, *arch)) {
+          OpBuilder b(ld);
+          Value c = arith::ConstantOp::create(
+              b, ld.getLoc(), ld.getType(),
+              b.getIntegerAttr(ld.getType(), int64_t(image.imageBase())));
+          ld.getResult().replaceAllUsesWith(c);
+          ld.erase();
+          changed = true;
+          continue;
+        }
         if (auto addr = evalConstAddr(ld.getAddr())) {
           unsigned w = ld.getType().getIntOrFloatBitWidth();
           uint64_t a = addr->getZExtValue();

@@ -86,9 +86,35 @@ struct LiftOptions {
   /// whose targets are not all known: they stay unresolved
   /// mach.jump_indirect instead of becoming returns.
   std::set<uint64_t> retJumps;
+  /// Indirect jumps (and returns used as jumps) that are calls with a pushed
+  /// return address, `push next; push target; ret` or `push next; jmp reg`:
+  /// jump address -> the `next`s (several if call sites share the jump).
+  /// Lifted as a mach.call of the target that continues at `next`, under a
+  /// check that the slot at the stack pointer holds `next` (it folds when
+  /// the push is in sight; otherwise the jump stays a mach.jump_indirect on
+  /// the other side).
+  std::map<uint64_t, std::vector<uint64_t>> callJumps;
+  /// Those whose slot was proven to hold the pushed address: no check.
+  std::set<uint64_t> callJumpsProven;
+
+  /// An edge of the function: the address of the instruction that ends the
+  /// source block, and the successor (0: taken or only, 1: not taken).
+  using Edge = std::pair<uint64_t, unsigned>;
+  /// Edges that get their own copy of the blocks they lead through (a list
+  /// of block addresses; the first is the edge's destination). Where the
+  /// last copy leaves the path it joins the original code. Copies are exact
+  /// whatever the path is; the resolver picks paths whose branches are
+  /// constant when entered over the edge: the compare chain of a
+  /// control-flow flattening dispatcher behind `state = constant`.
+  std::map<Edge, std::vector<uint64_t>> edgePaths;
+  /// Instructions that select between two values (`cmovcc`, `csel`) lifted
+  /// as a branch with an edge per value (edges {address, 0} and {address,
+  /// 1}), so each can have a path of its own: `state = cond ? a : b`.
+  std::set<uint64_t> splitSelects;
 
   /// Optional outputs for the resolver.
   struct Info {
+    std::map<mlir::Block *, Edge> copies; // blocks of edgePaths
     std::map<mlir::Block *, uint64_t> blockAddrs; // first instruction
     std::set<uint64_t> condBranches;              // conditional branches
     std::set<uint64_t> indirectJumps;             // indirect jumps

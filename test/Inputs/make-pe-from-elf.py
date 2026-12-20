@@ -2,7 +2,8 @@
 # tests (no PE linker needed): every PT_LOAD becomes a section at the same
 # virtual address, and every function symbol (and MSVC vftable, ??_7...) is
 # exported by name.
-#   make-pe-from-elf.py IN.elf OUT.exe [--imports DLL:name,name,...]
+#   make-pe-from-elf.py IN.elf OUT.exe [--imports DLL:name,name,...] [--dll]
+# --dll marks the image as a DLL.
 # With --imports, the 8-byte slots of the array `__kraftwerk_iat` (one
 # more, zero, at its end) become that DLL's import address table: code that
 # calls through iat[k] calls the k-th name, as MSVC code calls through
@@ -132,7 +133,7 @@ headers[0:2] = b"MZ"
 struct.pack_into("<I", headers, 0x3C, 0x80)
 headers[0x80:0x84] = b"PE\x00\x00"
 struct.pack_into("<HHIIIHH", headers, 0x84, 0x8664, len(sections), 0, 0, 0,
-                 240, 0x22)
+                 240, 0x2022 if "--dll" in sys.argv else 0x22)
 opt = 0x98
 entry = (e_entry - base) if e_entry else (funcs[names[0]] - base if names else 0)
 struct.pack_into("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", headers, opt,

@@ -789,6 +789,12 @@ int main(int argc, char **argv) {
                << " constant branches (" << st.provenBranches
                << " proven opaque predicates, " << st.revoked << " revoked), "
                << st.unresolved << " unresolved jumps\n";
+        if (st.pushedCalls)
+          errs() << "  " << st.pushedCalls
+                 << " calls with a pushed return address\n";
+        if (st.threadedEdges)
+          errs() << "  " << st.threadedEdges
+                 << " edges led through a flattening dispatcher\n";
     } else if (failed(liftAny(*module, *image, addr, name, opts))) {
       return 1;
     }

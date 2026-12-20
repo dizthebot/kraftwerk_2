@@ -1,0 +1,24 @@
+# [[gs:0x60] + 0x10], PEB.ImageBaseAddress, is the image base of a user-mode
+# program (FoldImageLoads): a target computed from it is a constant. In a DLL
+# it is the base of some other image and stays unknown.
+# RUN: clang --target=x86_64-linux-gnu -c %S/../Inputs/peb-base.s -o %t.o
+# RUN: ld.lld -static -e 0 %t.o -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.dll --dll
+
+# RUN: kraftwerk-lift %t.exe --func=peb_call --resolve --abi=win64 --emit=mach -O | FileCheck %s --check-prefix=EXE
+# EXE: func.func @peb_call(
+# EXE-NOT: mach.load
+# EXE: mach.call %c{{[0-9]+}}_i64(
+# EXE-NOT: jump_indirect
+# EXE: return
+
+# RUN: kraftwerk-lift %t.dll --func=peb_call --resolve --abi=win64 --emit=mach -O | FileCheck %s --check-prefix=DLL
+# DLL: func.func @peb_call(
+# DLL: %[[T:.*]] = mach.load
+# DLL: mach.call %{{[0-9]+}}(
+
+# RUN: kraftwerk-lift %t.exe --func=peb_other --resolve --abi=win64 --emit=mach -O | FileCheck %s --check-prefix=OTHER
+# OTHER: func.func @peb_other(
+# OTHER-COUNT-2: mach.load
+# OTHER: return

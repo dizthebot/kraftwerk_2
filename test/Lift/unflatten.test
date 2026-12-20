@@ -1,0 +1,31 @@
+# Control-flow unflattening (ResolveOptions::unflatten): the edges into a
+# dispatcher that set a constant state lead straight to the state's block.
+# The state in a register with a different stack pointer per edge, in a
+# stack slot with a cmov choosing the next one, and behind a jump table. All
+# three are the same loop and lift to its three blocks.
+# RUN: clang -c %S/../Inputs/unflatten.s -o %t.o
+# RUN: ld.lld -static -e 0 %t.o -o %t
+
+# RUN: kraftwerk-lift %t --func=flat_reg --resolve --resolve-stats --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefixes=LOOP,EDGES
+# RUN: kraftwerk-lift %t --func=flat_mem --resolve --resolve-stats --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefixes=LOOP,EDGES
+# RUN: kraftwerk-lift %t --func=flat_table --resolve --resolve-stats --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefixes=LOOP,EDGES
+# EDGES: edges led through a flattening dispatcher
+# LOOP: func.func @flat_
+# LOOP: cf.br ^[[HEAD:bb[0-9]+]](
+# LOOP: ^[[HEAD]](
+# LOOP-COUNT-1: cf.cond_br
+# LOOP-NOT: {{cf\.cond_br|cf\.switch|jump_indirect}}
+# LOOP: {{^ *}}}
+
+# An ordinary loop that compares its counter is left alone.
+# RUN: kraftwerk-lift %t --func=counter --resolve --resolve-stats --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=PLAIN
+# PLAIN: counter: 1 iterations
+# PLAIN-NOT: flattening dispatcher
+# PLAIN: func.func @counter(
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --trials=100 --func=flat_reg --func=flat_mem --func=flat_table --func=counter | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --resolve --trials=100 --func=flat_reg --func=flat_mem --func=flat_table --func=counter | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS flat_reg (100 trials)
+# DIFF: PASS flat_mem (100 trials)
+# DIFF: PASS flat_table (100 trials)
+# DIFF: PASS counter (100 trials)

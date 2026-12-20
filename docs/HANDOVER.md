@@ -726,6 +726,16 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Pushed-return calls, unflattening (2026-12-20)
+
+- `push next; push target; ret` (also `jmp target`) with an unknown target lifts as `mach.call` continuing at `next`: `LiftOptions::callJumps` (address -> return addresses), learnt by `pushedReturns` in Resolve.cpp once nothing else resolves, or at once for a known function. Not proven (`callJumpsProven`): a check `[sp] == next` with the old `mach.jump_indirect` on the other side. A target entered with two or more different pushed return addresses is a subroutine. `--resolve-stats` prints the count.
+- Edge copies (`LiftOptions::edgePaths`, `Info::copies`): a chain of blocks lifted again for one incoming edge. Used for `ret` gadgets that several call sites share (`separateCallSites`) and for flattening dispatchers (`Unflatten.cpp`, `findDispatcherPaths`; `ResolveOptions::unflatten`, on by default). A cmov that chooses between two constant states is lifted as a branch (`splitSelects`). Limits: 1024 blocks per path, 30000 copies.
+- `[[gs:0x60]+0x10]` (x86: `[[fs:0x30]+8]`) folds to the image base in FoldImageLoads, for user-mode programs only (`BinaryImage::isMainProgram`; a DLL would read another image's base).
+- `popsCallerSlot`: where the stack pointer is not known after a call, a `ret` is a return only if the popped slot is the one at the stack pointer. A pushed target loaded from an address that depends on a call used to count as one, and the code after the call was lost.
+- Tests: `Lift/push-call.test`, `unflatten.test`, `peb-base.test` (`make-pe-from-elf.py --dll`). Results: `docs/evaluation/README.md`. The survey of FileCheck and of two unprotected C++ programs is unchanged, as is its time. Lift format 27.
+- Checking protected Windows functions with `kraftwerk-difftest` needs `--emulate-loader --emulate-stop-at=ENTRY`: without a TEB/PEB both sides run on garbage. Many functions there end in an API call after which nothing is compared ("0 compared"), so a PASS alone says little.
+- Open: one corpus function where two sites share a `ret` inside a longer gadget keeps an unresolved jump; nested or encoded states (state computed from the previous one with unknown input) are not followed.
+
 ## Release 0.5.0 (2026-12-17)
 
 - Version 0.5.0 (CMakeLists.txt, web/package.json, web/package-lock.json, which had stayed at 0.3.0); `packaging/release-notes.md` rewritten (RISC-V, local RE models and the OSS index, snapshots and Windows API naming, pseudo C, Studio). Tag `v0.5.0` after a green manual release run on main.

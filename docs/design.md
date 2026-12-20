@@ -39,6 +39,10 @@ Sub-registers are never separate storage: `EAX` is `mach.slice %rax[0:32]`.
 - Flags are lazy (`mach.flags {kind, operands}`).
 - Next-PC resolution is incremental abstract interpretation over `cfg` with memoized block summaries;
   the solver sees only the branch-condition slice.
+- Flattened control flow and shared `ret` gadgets are undone by copying blocks per edge (`LiftOptions::edgePaths`): the
+  copy is the same code entered from one place, so it is exact whatever the analysis that asked for it believed.
+- `push next; push target; ret` is a call only if the slot at the stack pointer is `next`: proven, or checked at run time
+  with the plain indirect jump as the other side.
 - No forward-progress assumption: exitless VM loops stay as cycles; the LLVM exporter never adds `mustprogress`.
 - Solver calls carry budgets, a shape-keyed verdict cache, and a reduced budget for shapes that came back unknown.
 - Deterministic iteration everywhere (no pointer-keyed ordering).

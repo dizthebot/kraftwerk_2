@@ -282,6 +282,9 @@ public:
   unsigned vtableCount() const;
   /// PE: the image base (RVAs are relative to it); else 0.
   uint64_t imageBase() const { return peBase; }
+  /// PE: a user-mode program (not a DLL, driver or object archive), the
+  /// image whose base the loader puts in PEB.ImageBaseAddress.
+  bool isMainProgram() const { return peProgram; }
   /// PE: raw header bytes mapped at imageBase() (SizeOfHeaders), else empty.
   llvm::ArrayRef<uint8_t> headerBytes() const { return peHeaders; }
 
@@ -325,6 +328,7 @@ private:
   bool hardFloat = false;
   std::optional<uint64_t> rvGp;
   uint64_t peBase = 0;
+  bool peProgram = false;
   std::vector<uint8_t> peHeaders;
   uint32_t peExceptionRVA = 0;
   uint32_t peExceptionSize = 0;

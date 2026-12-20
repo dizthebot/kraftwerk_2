@@ -15,6 +15,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -62,7 +63,27 @@ private:
     if (leaders.insert(addr).second || untakenOnly.erase(addr))
       work.push_back(addr);
   }
-  LogicalResult emitBlock(uint64_t leader, Block *block);
+  /// A copy of a block for one edge (LiftOptions::edgePaths) still to be
+  /// emitted. It has no arguments: its only predecessor passes `state`.
+  struct Copy {
+    LiftOptions::Edge edge;
+    const std::vector<uint64_t> *path = nullptr;
+    size_t pos = 0;
+    Block *block = nullptr;
+    SmallVector<Value> state;
+  };
+  /// Emits the code at `leader` into `block`; `copy` if it is a copy.
+  LogicalResult emitBlock(uint64_t leader, Block *block,
+                          const Copy *copy = nullptr);
+  /// Can a path go through the block at `addr`?
+  bool canCopy(uint64_t addr) const {
+    auto it = insns.find(addr);
+    return it != insns.end() && !it->second.ownBlock;
+  }
+  /// Where the edge (`from`, `succ`) to `dst` goes: the block, or a new copy
+  /// of it if the edge has a path. `args` becomes the operands to pass.
+  Block *edgeTo(uint64_t from, unsigned succ, uint64_t dst, const Copy *copy,
+                size_t pos, SmallVector<Value> &args);
   InFlightDiagnostic error(uint64_t addr, const Twine &msg) {
     return emitError(locFor(addr)) << llvm::formatv("{0:x}: ", addr).str()
                                    << msg;
@@ -81,6 +102,7 @@ private:
   std::set<uint64_t> trapStubs;     // undecodable addresses
   std::set<uint64_t> skipped;       // not decoded (stub unless decoded later)
   std::set<uint64_t> untakenOnly;   // leaders only as an untaken branch side
+  std::vector<Copy> copies;         // to be emitted
 };
 
 FrontEnd::Decoded FunctionLifter::decodeAt(uint64_t addr, InsnInfo &info,
@@ -164,6 +186,20 @@ bool FunctionLifter::returns(uint64_t entry, unsigned depth) {
   return result;
 }
 
+/// The condition of the selects among the operations of `block` after
+/// `before` (null: all), if there are any and they share it.
+static Value splitSelect(Block *block, Operation *before) {
+  Value cond;
+  for (auto it = before ? std::next(Block::iterator(before)) : block->begin();
+       it != block->end(); ++it)
+    if (auto sel = dyn_cast<arith::SelectOp>(*it)) {
+      if (cond && cond != sel.getCondition())
+        return {};
+      cond = sel.getCondition();
+    }
+  return cond;
+}
+
 LogicalResult FunctionLifter::discover(uint64_t entry) {
   SmallVector<uint64_t> work{entry};
   leaders.insert(entry);
@@ -193,11 +229,14 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
         leaders.insert(addr);
         leaders.insert(in.next());
       }
+      if (opts.splitSelects.count(addr))
+        leaders.insert(in.next());
       bool isJcc = in.flow == Flow::CondJump;
       // A return may be a jump (LiftOptions::retProbes): its known targets
       // are code of this function.
       bool retJump = in.flow == Flow::Return &&
-                     (opts.retProbes || opts.indirectTargets.count(addr));
+                     (opts.retProbes || opts.indirectTargets.count(addr) ||
+                      opts.callJumps.count(addr));
       bool indirectJmp = in.isIndirectJump() || retJump;
       if (opts.info && isJcc)
         opts.info->condBranches.insert(addr);
@@ -228,6 +267,10 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
             it != opts.indirectTargets.end())
           for (uint64_t t : it->second)
             addLeader(t, work);
+      if (indirectJmp)
+        if (auto it = opts.callJumps.find(addr); it != opts.callJumps.end())
+          for (uint64_t next : it->second)
+            addLeader(next, work);
       if (in.isTerminator()) {
         if (isJcc)
           addLeader(in.next(), work);
@@ -297,12 +340,55 @@ FailureOr<func::FuncOp> FunctionLifter::lift(uint64_t entry, StringRef name) {
     if (failed(emitBlock(leader, blk)))
       return failure();
   }
+  while (!copies.empty()) {
+    Copy c = std::move(copies.back());
+    copies.pop_back();
+    fn.getBody().push_back(c.block);
+    if (opts.info) {
+      opts.info->blockAddrs[c.block] = (*c.path)[c.pos];
+      opts.info->copies[c.block] = c.edge;
+    }
+    if (failed(emitBlock((*c.path)[c.pos], c.block, &c)))
+      return failure();
+  }
   return fn;
 }
 
-LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
+Block *FunctionLifter::edgeTo(uint64_t from, unsigned succ, uint64_t dst,
+                              const Copy *copy, size_t pos,
+                              SmallVector<Value> &args) {
+  Copy next;
+  if (copy) {
+    if (pos + 1 < copy->path->size() && (*copy->path)[pos + 1] == dst) {
+      next.edge = copy->edge;
+      next.path = copy->path;
+      next.pos = pos + 1;
+    }
+  } else if (auto it = opts.edgePaths.find({from, succ});
+             it != opts.edgePaths.end() && !it->second.empty() &&
+             it->second.front() == dst) {
+    next.edge = it->first;
+    next.path = &it->second;
+    next.pos = 0;
+  } else {
+    return blockFor(dst);
+  }
+  if (!next.path || !canCopy(dst))
+    return blockFor(dst);
+  next.block = new Block();
+  next.state = std::move(args);
+  args.clear();
+  copies.push_back(next);
+  return next.block;
+}
+
+LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block,
+                                        const Copy *copy) {
   b.setInsertionPointToEnd(block);
   SmallVector<Value> state(block->getArguments());
+  if (copy)
+    state = copy->state;
+  size_t pos = copy ? copy->pos : 0;
 
   uint64_t addr = leader;
   while (true) {
@@ -310,6 +396,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
     Location loc = locFor(addr);
     Terminator t;
     std::string err;
+    Operation *before = block->empty() ? nullptr : &block->back();
     FrontEnd::Status st = fe.lift(*this, in, state, t, err);
     switch (st) {
     case FrontEnd::Status::Error:
@@ -346,6 +433,37 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
     case FrontEnd::Status::Ok:
       break;
     }
+
+    if (st == FrontEnd::Status::Ok && t.kind == Terminator::None &&
+        opts.splitSelects.count(addr))
+      if (Value cond = splitSelect(block, before)) {
+        // One edge per value; each gets its own copy of what the
+        // instruction computed from the select.
+        SmallVector<Operation *> ops;
+        for (auto it = before ? std::next(Block::iterator(before))
+                              : block->begin();
+             it != block->end(); ++it)
+          ops.push_back(&*it);
+        SmallVector<Value> out[2];
+        for (unsigned side = 0; side < 2; ++side) {
+          IRMapping map;
+          for (Operation *op : ops) {
+            if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+              map.map(sel.getResult(),
+                      map.lookupOrDefault(side ? sel.getFalseValue()
+                                               : sel.getTrueValue()));
+              continue;
+            }
+            b.clone(*op, map);
+          }
+          for (Value v : state)
+            out[side].push_back(map.lookupOrDefault(v));
+        }
+        Block *x = edgeTo(addr, 0, in.next(), copy, pos, out[0]);
+        Block *y = edgeTo(addr, 1, in.next(), copy, pos, out[1]);
+        cf::CondBranchOp::create(b, loc, cond, x, out[0], y, out[1]);
+        return success();
+      }
 
     ValueRange args = state;
     auto constTarget = [&](Value v) -> std::optional<uint64_t> {
@@ -388,17 +506,64 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       b.setInsertionPointToEnd(other);
       fallback();
     };
+    // A jump with a pushed return address (LiftOptions::callJumps): a call
+    // of `target` that continues there. True if that is all;
+    // otherwise the builder is left where the jump itself goes.
+    auto callPushed = [&](Value target) -> bool {
+      auto it = opts.callJumps.find(addr);
+      const ArchInfo &arch = fe.arch();
+      if (it == opts.callJumps.end() || !arch.callPushBytes)
+        return false;
+      Type slotTy = b.getIntegerType(8 * arch.callPushBytes);
+      Value slot;
+      for (auto [i, pushedAddr] : llvm::enumerate(it->second)) {
+        Block *next = blockFor(pushedAddr);
+        if (!next)
+          continue;
+        auto emitCall = [&] {
+          auto call =
+              mach::CallOp::create(b, loc, args.getTypes(), target, args);
+          cf::BranchOp::create(b, loc, next, call.getResults());
+        };
+        if (i + 1 == it->second.size() && opts.callJumpsProven.count(addr)) {
+          emitCall();
+          return true;
+        }
+        if (!slot)
+          slot = mach::LoadOp::create(b, loc, slotTy, state[arch.memIdx],
+                                      state[arch.spIdx]);
+        Value pushed = arith::ConstantOp::create(
+            b, loc, slotTy, b.getIntegerAttr(slotTy, int64_t(pushedAddr)));
+        Value isCall = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                             slot, pushed);
+        Block *callBlk = new Block(), *jumpBlk = new Block();
+        Region *region = block->getParent();
+        region->getBlocks().insertAfter(
+            Region::iterator(b.getInsertionBlock()), callBlk);
+        region->getBlocks().insertAfter(Region::iterator(callBlk), jumpBlk);
+        cf::CondBranchOp::create(b, loc, isCall, callBlk, ValueRange{},
+                                 jumpBlk, ValueRange{});
+        b.setInsertionPointToEnd(callBlk);
+        emitCall();
+        b.setInsertionPointToEnd(jumpBlk);
+      }
+      return false;
+    };
     switch (t.kind) {
     case Terminator::None:
       break;
     case Terminator::Jump: {
       auto target = constTarget(t.target);
-      if (Block *dst = target ? blockFor(*target) : nullptr) {
-        cf::BranchOp::create(b, loc, dst, args);
+      if (target && blockFor(*target)) {
+        SmallVector<Value> pass(args);
+        Block *dst = edgeTo(addr, 0, *target, copy, pos, pass);
+        cf::BranchOp::create(b, loc, dst, pass);
         return success();
       }
       auto known = opts.indirectTargets.find(addr);
       if (known == opts.indirectTargets.end() || known->second.empty()) {
+        if (callPushed(t.target))
+          return success();
         mach::JumpIndirectOp::create(b, loc, t.target, args);
         return success();
       }
@@ -431,6 +596,8 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       cf::SwitchOp::create(b, loc, t.target, other, ValueRange{}, cases, dests,
                            operands);
       b.setInsertionPointToEnd(other);
+      if (callPushed(t.target))
+        return success();
       mach::JumpIndirectOp::create(b, loc, t.target, args);
       return success();
     }
@@ -449,16 +616,22 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       Block *fall = blockFor(in.next());
       if (!dst || !fall)
         return error(addr, "conditional branch target not discovered");
-      cf::CondBranchOp::create(b, loc, t.cond, dst, args, fall, args);
+      SmallVector<Value> passDst(args), passFall(args);
+      dst = edgeTo(addr, 0, *target, copy, pos, passDst);
+      fall = edgeTo(addr, 1, in.next(), copy, pos, passFall);
+      cf::CondBranchOp::create(b, loc, t.cond, dst, passDst, fall, passFall);
       return success();
     }
     case Terminator::Return: {
       // A return, or a jump through the popped address (retProbes).
       auto exit = [&] {
+        if (t.target && callPushed(t.target))
+          return;
         if (opts.retProbes && t.target) {
           auto j = mach::JumpIndirectOp::create(b, loc, t.target, args);
           j->setAttr("kraftwerk.ret", b.getUnitAttr());
-        } else if (t.target && opts.retJumps.count(addr)) {
+        } else if (t.target && (opts.retJumps.count(addr) ||
+                                opts.callJumps.count(addr))) {
           mach::JumpIndirectOp::create(b, loc, t.target, args);
         } else {
           func::ReturnOp::create(b, loc, args);
@@ -499,8 +672,16 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       return success();
     }
     addr = in.next();
+    if (copy && leaders.count(addr) && canCopy(addr)) {
+      // A copy runs on through leaders found since its path was made.
+      if (pos + 1 < copy->path->size() && (*copy->path)[pos + 1] == addr)
+        ++pos;
+      continue;
+    }
     if (leaders.count(addr)) {
-      cf::BranchOp::create(b, loc, blocks.at(addr), args);
+      SmallVector<Value> pass(args);
+      Block *dst = edgeTo(in.addr, 0, addr, copy, pos, pass);
+      cf::BranchOp::create(b, loc, dst, pass);
       return success();
     }
     if (!insns.count(addr))

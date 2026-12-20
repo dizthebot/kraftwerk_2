@@ -15,11 +15,17 @@
 //   over arith, refined on the branch edges) and the table in a read-only
 //   segment, gets every executable entry.
 //
+// - a jump to an unknown or a function's address with a code address of the
+//   image pushed as the return address (`push next; push target; ret`) is a
+//   call that continues at `next` (LiftOptions::callJumps).
+//
 // The lifter turns known targets into cf.switch with a mach.jump_indirect
 // default, so incomplete or over-approximated target sets are never wrong.
 // Iteration stops when nothing new is learnt.
 //
 //===----------------------------------------------------------------------===//
+
+#include "Unflatten.h"
 
 #include "kraftwerk/Target/X86/Resolve.h"
 #include "kraftwerk/Target/X86/ImageMemory.h"
@@ -172,12 +178,41 @@ bool dependsOnCall(Value v) {
   return false;
 }
 
+/// `v` without the constants added to it.
+Value stripOffset(Value v) {
+  APInt c;
+  while (Operation *d = v.getDefiningOp()) {
+    if (!isa<arith::AddIOp, arith::SubIOp>(d) ||
+        !matchPattern(d->getOperand(1), m_ConstantInt(&c)))
+      break;
+    v = d->getOperand(0);
+  }
+  return v;
+}
+
+/// The sum of the constants stripOffset takes off `v`.
+int64_t offsetOf(Value v) {
+  int64_t sum = 0;
+  APInt c;
+  while (Operation *d = v.getDefiningOp()) {
+    if (!isa<arith::AddIOp, arith::SubIOp>(d) ||
+        !matchPattern(d->getOperand(1), m_ConstantInt(&c)))
+      break;
+    sum = isa<arith::AddIOp>(d) ? sum + c.getSExtValue()
+                                : sum - c.getSExtValue();
+    v = d->getOperand(0);
+  }
+  return sum;
+}
+
 /// A return (not a jump through `ret`): it pops the caller's return address
 /// from the untouched slot at the entry stack pointer, or, where the stack
 /// pointer is not known (after a call in an exact lift), may do so. A
 /// computed target, a slot at another stack offset or a table entry is a
-/// jump.
-bool popsCallerSlot(Value target, unsigned spIdx) {
+/// jump. `sp` is the stack pointer after a `ret` that pops its target (null
+/// where returns do not pop): a slot elsewhere, such as the import table
+/// entry that `push [entry]; ret` forwards, is not the popped one.
+bool popsCallerSlot(Value target, unsigned spIdx, Value sp) {
   if (auto ext = target.getDefiningOp<arith::ExtUIOp>()) // 32-bit
     target = ext.getIn();
   auto ld = target.getDefiningOp<mach::LoadOp>();
@@ -186,7 +221,9 @@ bool popsCallerSlot(Value target, unsigned spIdx) {
   llvm::DenseSet<Value> seen;
   if (auto offs = stackOffsets(ld.getAddr(), spIdx, seen))
     return *offs == std::set<int64_t>{0};
-  return dependsOnCall(ld.getAddr());
+  if (!dependsOnCall(ld.getAddr()))
+    return false;
+  return !sp || stripOffset(ld.getAddr()) == stripOffset(sp);
 }
 
 std::optional<int64_t> constOf(Value v) {
@@ -3516,6 +3553,13 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   bool converged = false;
   // Jumps whose target set was exact in the last iteration (ValueSets).
   std::set<uint64_t> complete;
+  // Code entered by jumps with a return address pushed: target -> jump ->
+  // return addresses. Entered with two different ones it is a subroutine,
+  // and the jumps are calls.
+  std::map<uint64_t, std::map<uint64_t, std::vector<uint64_t>>> enteredWith;
+  std::set<uint64_t> subroutines;
+  // Calls with a pushed return address whose slot holds it for sure.
+  std::set<uint64_t> callProven;
   auto pureCache = std::make_shared<PureCalleeCache>();
   PureCallFoldOptions pureOpts;
   pureOpts.convention = resolve.stack.convention;
@@ -3580,7 +3624,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     {
       std::map<uint64_t, Block *> blockAt;
       for (auto &[blk, a] : info.blockAddrs)
-        blockAt[a] = blk;
+        if (!info.copies.count(blk))
+          blockAt[a] = blk;
       for (Block &blk : fn->getBody())
         if (auto br = dyn_cast<cf::CondBranchOp>(blk.getTerminator()))
           if (auto a = addrOf(br->getLoc()); a && opts.branchProven.count(*a))
@@ -3615,6 +3660,197 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     // Returns that are jumps on this lift (decided per lift like complete
     // target sets: an early lift may not know a call's stack effect yet).
     std::set<uint64_t> retJumpsNow;
+    // Jumps to unknown targets with a code address of this image as the
+    // pushed return address; calls once nothing else is learnt.
+    std::map<uint64_t, std::vector<uint64_t>> callCandidates;
+    std::set<uint64_t> callProvenNow, callOpenNow, incompleteNow;
+    auto addCall = [&](uint64_t at, ArrayRef<uint64_t> nexts) {
+      if (nexts.empty())
+        return false;
+      auto &known = opts.callJumps[at];
+      bool added = false;
+      for (uint64_t next : nexts)
+        if (!llvm::is_contained(known, next)) {
+          known.push_back(next);
+          added = true;
+          ++st.pushedCalls;
+        }
+      changed |= added;
+      return added;
+    };
+    const common::ArchInfo *archInfo = common::archOf(*fn);
+    // The constant code addresses in the slot at the stack pointer when `jmp`
+    // leaves (`push next; push target; ret`); empty if it can be anything
+    // else.
+    auto pushedReturns = [&](mach::JumpIndirectOp jmp, bool *proven = nullptr) {
+      std::vector<uint64_t> next;
+      if (!archInfo || !archInfo->callPushBytes)
+        return next;
+      // The store that filled the slot, past stores next to it: also where
+      // the stack pointer is only known relative to what a call left.
+      Value sp = jmp.getState()[archInfo->spIdx];
+      Value mem = jmp.getState()[archInfo->memIdx];
+      int64_t size = archInfo->callPushBytes;
+      while (auto store = mem.getDefiningOp<mach::StoreOp>()) {
+        auto width = dyn_cast<IntegerType>(store.getValue().getType());
+        if (!width || stripOffset(store.getAddr()) != stripOffset(sp))
+          break;
+        int64_t off = offsetOf(store.getAddr()) - offsetOf(sp);
+        if (off == 0 && int64_t(width.getWidth()) == 8 * size) {
+          auto k = constOf(store.getValue());
+          if (!k || !image.isExecutable(uint64_t(*k)))
+            break;
+          next.push_back(uint64_t(*k));
+          if (proven)
+            *proven = true;
+          return next;
+        }
+        if (off < size && off + int64_t(width.getWidth() + 7) / 8 > 0)
+          break;
+        mem = store.getMem();
+      }
+      OpBuilder b(jmp);
+      Value slot = mach::LoadOp::create(
+          b, jmp.getLoc(), b.getIntegerType(8 * archInfo->callPushBytes),
+          jmp.getState()[archInfo->memIdx], jmp.getState()[archInfo->spIdx]);
+      auto set = vs.of(slot);
+      if (!set)
+        return next;
+      for (const APInt &k : *set) {
+        if (!image.isExecutable(k.getZExtValue()))
+          return std::vector<uint64_t>();
+        next.push_back(k.getZExtValue());
+      }
+      if (proven)
+        *proven = !vs.isApprox(slot);
+      return next;
+    };
+    auto isFunctionStart = [&](uint64_t a) {
+      return a == entry || subroutines.count(a) ||
+             image.importThunks().count(a) ||
+             std::binary_search(image.functions().begin(),
+                                image.functions().end(), a);
+    };
+    // Branches with copies (LiftOptions::edgePaths) have no single decision:
+    // a copy's condition is constant for its edge only.
+    std::set<uint64_t> copied;
+    for (auto &[blk, edge] : info.copies)
+      if (auto at = addrOf(blk->getTerminator()->getLoc()))
+        copied.insert(*at);
+    // Call sites that share a jump (one `ret` for every `push next; push
+    // target`): a copy of the jump for each of them. Likewise a shared `ret`
+    // that jumps to a different constant address from each.
+    auto separateCallSites = [&]() {
+      bool any = false;
+      for (Block *blk : liveOrder) {
+        Operation *end = blk->getTerminator();
+        auto self = info.blockAddrs.find(blk);
+        // The state the jump leaves with; for one that became a call since,
+        // what the call behind the check gets.
+        SmallVector<Value> state;
+        Value popped;
+        if (auto jmp = dyn_cast<mach::JumpIndirectOp>(end)) {
+          state = llvm::to_vector(jmp.getState());
+          if (isRetProbe(jmp))
+            popped = jmp.getTarget();
+        } else if (auto br = dyn_cast<cf::CondBranchOp>(end)) {
+          auto at = addrOf(br->getLoc());
+          if (at && opts.callJumps.count(*at))
+            for (auto call : br.getTrueDest()->getOps<mach::CallOp>())
+              if (call->getLoc() == br->getLoc()) {
+                state = llvm::to_vector(call.getArgs());
+                break;
+              }
+        }
+        if (state.empty() || !archInfo || !archInfo->callPushBytes ||
+            self == info.blockAddrs.end() || info.copies.count(blk) ||
+            info.stubs.count(self->second) || blk->isEntryBlock())
+          continue;
+        // The slot's address and memory, computed in this block from what
+        // an edge passes.
+        llvm::SetVector<Operation *> slice;
+        SmallVector<Value> work{state[archInfo->memIdx],
+                                state[archInfo->spIdx]};
+        if (popped)
+          work.push_back(popped);
+        bool pure = true;
+        while (!work.empty() && pure) {
+          Operation *d = work.pop_back_val().getDefiningOp();
+          if (!d || d->getBlock() != blk || !slice.insert(d))
+            continue;
+          pure = isPure(d) && !d->getNumRegions() && slice.size() < 256;
+          llvm::append_range(work, d->getOperands());
+        }
+        if (!pure)
+          continue;
+        struct Site {
+          LiftOptions::Edge edge;
+          Block *from;
+        };
+        SmallVector<Site> sites;
+        std::set<std::pair<uint64_t, uint64_t>> kinds; // next, target
+        unsigned edges = 0;
+        for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+          Block *from = *it;
+          if (!live.contains(from))
+            continue;
+          ++edges;
+          Operation *term = from->getTerminator();
+          auto at = addrOf(term->getLoc());
+          if (!at || !isa<cf::BranchOp, cf::CondBranchOp>(term) ||
+              from->isEntryBlock() || !info.blockAddrs.count(from))
+            continue;
+          auto so = cast<BranchOpInterface>(term).getSuccessorOperands(
+              it.getSuccessorIndex());
+          IRMapping map;
+          for (BlockArgument arg : blk->getArguments())
+            if (Value in = so[arg.getArgNumber()])
+              map.map(arg, in);
+          OpBuilder b(term);
+          for (Operation &op : blk->without_terminator())
+            if (slice.contains(&op))
+              b.clone(op, map);
+          Value slot = mach::LoadOp::create(
+              b, term->getLoc(), b.getIntegerType(8 * archInfo->callPushBytes),
+              map.lookupOrDefault(state[archInfo->memIdx]),
+              map.lookupOrDefault(state[archInfo->spIdx]));
+          auto codeAddress = [&](Value v) -> uint64_t {
+            auto set = vs.of(v);
+            if (!set || set->size() != 1 ||
+                !image.isExecutable(set->front().getZExtValue()))
+              return 0;
+            return set->front().getZExtValue();
+          };
+          uint64_t next = codeAddress(slot), target = 0;
+          if (popped)
+            target = codeAddress(map.lookupOrDefault(popped));
+          if (!next && !target)
+            continue;
+          sites.push_back({{*at, it.getSuccessorIndex()}, from});
+          kinds.insert({next, target});
+        }
+        if (sites.empty() || (kinds.size() < 2 && sites.size() == edges))
+          continue;
+        for (const Site &s : sites) {
+          if (auto copy = info.copies.find(s.from); copy != info.copies.end()) {
+            auto &path = opts.edgePaths[copy->second];
+            if (!path.empty() && path.back() == info.blockAddrs.at(s.from)) {
+              path.push_back(self->second);
+              any = true;
+            }
+            continue;
+          }
+          any |= opts.edgePaths
+                     .try_emplace(s.edge, std::vector<uint64_t>{self->second})
+                     .second;
+        }
+      }
+      return any;
+    };
+    if (separateCallSites()) {
+      changed = true;
+      liveOrder.clear();
+    }
     for (Block *blk : liveOrder) {
       Operation *term = blk->getTerminator();
       auto at = addrOf(term->getLoc());
@@ -3624,7 +3860,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       if (auto br = dyn_cast<cf::CondBranchOp>(term)) {
         Block *only = constantSuccessor(br);
         if (!only || !info.condBranches.count(*at) ||
-            opts.branchTaken.count(*at) || revokedBranches.count(*at))
+            opts.branchTaken.count(*at) || revokedBranches.count(*at) ||
+            copied.count(*at))
           continue;
         auto dst = info.blockAddrs.find(only);
         if (dst == info.blockAddrs.end())
@@ -3652,9 +3889,43 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       }
       if (!info.indirectJumps.count(*at))
         continue;
+      // Already a call with a pushed return address whose check does not
+      // fold: without a proof the other side stays an unresolved jump.
+      if (auto call = opts.callJumps.find(*at); call != opts.callJumps.end()) {
+        bool proven = false;
+        std::vector<uint64_t> nexts = pushedReturns(jmp, &proven);
+        if (llvm::any_of(nexts, [&](uint64_t n) {
+              return !llvm::is_contained(call->second, n);
+            }))
+          addCall(*at, nexts);
+        if (!nexts.empty()) {
+          if (!proven)
+            callOpenNow.insert(*at);
+          else
+            callProvenNow.insert(*at);
+          if (proven != isRetProbe(jmp))
+            leftReachable += proven ? -1 : 1;
+          incompleteNow.insert(*at);
+          continue;
+        }
+        callOpenNow.insert(*at);
+      }
       bool isTable = false, isComplete = false;
       std::vector<uint64_t> targets = resolver.targetsOf(
           jmp.getTarget(), blk, ra, isTable, *at, &vs, &isComplete);
+      // `push next; push function; ret` is a call of the function, not a
+      // jump into code of this one.
+      if (!targets.empty() && llvm::all_of(targets, isFunctionStart))
+        if (auto nexts = pushedReturns(jmp); !nexts.empty()) {
+          incompleteNow.insert(*at);
+          if (addCall(*at, nexts))
+            continue;
+        }
+      if (targets.size() == 1)
+        if (auto nexts = pushedReturns(jmp); nexts.size() == 1)
+          if (auto &known = enteredWith[targets[0]][*at];
+              !llvm::is_contained(known, nexts[0]))
+            known.push_back(nexts[0]);
       // Nothing else: what the computable paths give (the jump keeps its
       // fallback, so a partial set is never wrong).
       if (targets.empty() && usePartial)
@@ -3672,7 +3943,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       if (isRetProbe(jmp) && !isComplete) {
         bool callerReturn = false;
         if (const common::ArchInfo *ai = common::archOf(*fn))
-          callerReturn = popsCallerSlot(jmp.getTarget(), ai->spIdx);
+          callerReturn = popsCallerSlot(
+              jmp.getTarget(), ai->spIdx,
+              ai->callPushBytes ? jmp.getState()[ai->spIdx] : Value());
         if (getenv("KRAFTWERK_RESOLVE_TARGETS"))
           llvm::errs() << "ret 0x" << llvm::utohexstr(*at)
                        << (callerReturn ? ": returns to the caller\n"
@@ -3681,7 +3954,13 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           retJumpsNow.insert(*at);
           ++leftReachable;
         }
+        if (targets.empty() && !callerReturn)
+          llvm::append_range(callCandidates[*at], pushedReturns(jmp));
+      } else if (targets.empty()) {
+        llvm::append_range(callCandidates[*at], pushedReturns(jmp));
       }
+      if (!isComplete)
+        incompleteNow.insert(*at);
       if (resolve.stopTargets && !targets.empty()) {
         size_t before = targets.size();
         llvm::erase_if(targets, [&](uint64_t t) { return resolve.stopTargets->count(t) != 0; });
@@ -3725,6 +4004,28 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           ++st.constantTargets;
       }
     }
+    for (auto &[target, jumps] : enteredWith) {
+      std::set<uint64_t> nexts;
+      for (auto &[at, n] : jumps)
+        nexts.insert(n.begin(), n.end());
+      if (nexts.size() < 2 || !subroutines.insert(target).second)
+        continue;
+      for (auto &[at, n] : jumps) {
+        if (auto it = opts.indirectTargets.find(at);
+            it != opts.indirectTargets.end()) {
+          llvm::erase(it->second, target);
+          if (it->second.empty())
+            opts.indirectTargets.erase(it);
+        }
+        addCall(at, n);
+      }
+      changed = true;
+    }
+    if (resolve.unflatten)
+      if (unsigned n = findDispatcherPaths(*fn, image, info, live, opts)) {
+        st.threadedEdges += n;
+        changed = true;
+      }
     if (getenv("KRAFTWERK_VSA_DEBUG"))
       llvm::errs() << "iteration " << iter << ": " << completeNow.size()
                    << " exact target sets\n";
@@ -3745,7 +4046,16 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           d(tSimplify, tAnalyze),
           d(tAnalyze, std::chrono::steady_clock::now()));
     }
+    // Per address: every copy of the instruction must agree.
+    for (uint64_t at : incompleteNow)
+      completeNow.erase(at);
+    // A check that folded in this lift left no jump behind.
+    for (auto &[at, nexts] : opts.callJumps)
+      callProvenNow.insert(at);
+    for (uint64_t at : callOpenNow)
+      callProvenNow.erase(at);
     complete = std::move(completeNow);
+    callProven = std::move(callProvenNow);
     opts.retJumps = std::move(retJumpsNow); // only the final lift uses it
     // Opaque predicates: conditions that do not fold but are constant for
     // all inputs. The prover sees a copy with mach ops expanded into arith;
@@ -3759,6 +4069,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
               at && info.condBranches.count(*at) &&
               (!opts.branchTaken.count(*at) || opts.branchProven.count(*at)) &&
               !revokedBranches.count(*at) && !constantSuccessor(br) &&
+              (!copied.count(*at) || opts.branchProven.count(*at)) &&
               br.getTrueDest() != br.getFalseDest())
             cands.push_back({*at, br}); // new, or a proof to check again
       if (!cands.empty()) {
@@ -3861,6 +4172,16 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         }
       }
     }
+    // Nothing else is learnt: what is still unresolved and returns to a
+    // pushed address is a call through a computed pointer.
+    if (!changed)
+      for (auto &[at, nexts] : callCandidates)
+        if (addCall(at, nexts) && getenv("KRAFTWERK_RESOLVE_TARGETS")) {
+          llvm::errs() << "call 0x" << llvm::utohexstr(at) << ", returns to";
+          for (uint64_t next : nexts)
+            llvm::errs() << " " << llvm::utohexstr(next);
+          llvm::errs() << "\n";
+        }
     if (changed && iter + 1 == resolve.maxIterations)
       if (const char *dump = getenv("KRAFTWERK_RESOLVE_DUMP")) {
         std::error_code ec;
@@ -3982,8 +4303,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   // Final lift with everything learnt. Exact target sets were proven on
   // the last iteration's lift, which is the final one only at a fixpoint.
   opts.emitStateWrapper = options.emitStateWrapper;
-  if (converged)
+  if (converged) {
     opts.indirectComplete = complete;
+    opts.callJumpsProven = callProven;
+  }
   auto fn = liftForArch(module, image, entry, name, opts);
   if (succeeded(fn)) {
     // Counted on the simplified copy of the last iteration, which is the
@@ -4003,5 +4326,6 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   st.indirectTargets = opts.indirectTargets;
   st.branchTaken = opts.branchTaken;
   st.branchProven = opts.branchProven;
+  st.callJumps = opts.callJumps;
   return fn;
 }

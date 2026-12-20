@@ -1,0 +1,59 @@
+# `push next; push target; ret` is a call (LiftOptions::callJumps): with an
+# unknown target, with a known function, through `jmp`, with one `ret` for
+# several call sites (a copy of it per site), and of a subroutine without a
+# symbol that two sites enter with different return addresses.
+# RUN: clang -c %S/../Inputs/push-call.s -o %t.o
+# RUN: ld.lld -static -e 0 %t.o -o %t
+
+# RUN: kraftwerk-lift %t --func=one --resolve --resolve-stats --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=ONE
+# ONE: func.func @one(
+# ONE: %[[T:.*]] = mach.load %{{.*}} : i64
+# ONE: %[[R:.*]]:57 = mach.call %[[T]](
+# ONE: arith.addi %[[R]]#0, %c1_i64
+# ONE-NOT: mach.jump_indirect
+# ONE: return
+# RUN: kraftwerk-lift %t --func=one --resolve --resolve-stats --abi=sysv 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+# STATS: one: {{.*}} 0 unresolved jumps
+# STATS-NEXT: 1 calls with a pushed return address
+
+# RUN: kraftwerk-lift %t --func=jmpcall --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=JMP
+# JMP: mach.call
+# JMP: %c2_i64
+# JMP-NOT: mach.jump_indirect
+
+# RUN: kraftwerk-lift %t --func=known --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=KNOWN
+# KNOWN: mach.call %c{{[0-9]+}}_i64(
+# KNOWN-NOT: mach.jump_indirect
+
+# RUN: kraftwerk-lift %t --func=shared --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=TWO
+# RUN: kraftwerk-lift %t --func=leaf --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=TWO
+# TWO: func.func
+# TWO-NOT: cf.
+# TWO: mach.call
+# TWO-NOT: cf.
+# TWO: mach.call
+# TWO-NOT: {{cf\.|mach.call|jump_indirect}}
+# TWO: return
+
+# The target's address depends on an earlier call: still no return.
+# RUN: kraftwerk-lift %t --func=viacall --resolve --abi=sysv --emit=mach -O | FileCheck %s --check-prefix=VIA
+# VIA: func.func @viacall(
+# VIA: mach.call
+# VIA: mach.call
+# VIA: %c9_i64
+# VIA-NOT: jump_indirect
+# VIA: return
+
+# Without a convention nothing folds across the first call, but the slots
+# are proven.
+# RUN: kraftwerk-lift %t --survey --resolve --func=one --func=known | FileCheck %s --check-prefix=SURVEY
+# SURVEY: 0 unresolved
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=100 --func=one --func=jmpcall --func=known --func=shared --func=leaf --func=viacall | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --resolve --bridge-calls --trials=100 --func=one --func=jmpcall --func=known --func=shared --func=leaf --func=viacall | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS one (100 trials)
+# DIFF: PASS jmpcall (100 trials)
+# DIFF: PASS known (100 trials)
+# DIFF: PASS shared (100 trials)
+# DIFF: PASS leaf (100 trials)
+# DIFF: PASS viacall (100 trials)
