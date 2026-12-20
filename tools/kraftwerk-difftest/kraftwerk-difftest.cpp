@@ -1476,6 +1476,7 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
       return createStringError("--abi needs sysv or win64");
     kraftwerk::x86::PromoteStackOptions po;
     po.convention = *conv;
+    po.image = &image;
     if (sysv32) {
       po.entryAlign = 16;
       po.entryBias = 12;

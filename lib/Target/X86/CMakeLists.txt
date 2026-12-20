@@ -9,6 +9,7 @@ add_mlir_library(KraftwerkX86
   Lifter.cpp
   MachineState.cpp
   PromoteStack.cpp
+  SavedChanges.cpp
   PruneState.cpp
   Resolve.cpp
   SemBuilder.cpp

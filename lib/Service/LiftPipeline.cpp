@@ -5043,6 +5043,27 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       continue;
     llvm::Value *target = c->getArgOperand(0);
     auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
+    // Callee-saved registers the callee is seen to change (markSavedChanges):
+    // their values after the call are not known.
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target)) {
+      auto changed = x86::savedChangesOf(image, k->getZExtValue(), conv);
+      llvm::SmallVector<llvm::ExtractValueInst *> lost;
+      for (llvm::User *u : c->users())
+        if (auto *ev = llvm::cast<llvm::ExtractValueInst>(u);
+            llvm::is_contained(changed, ev->getIndices()[0]))
+          lost.push_back(ev);
+      if (!lost.empty()) {
+        llvm::IRBuilder<> b(c->getNextNode());
+        std::string callee = image.symbolAt(k->getZExtValue()).value_or("call");
+        for (llvm::ExtractValueInst *ev : lost) {
+          llvm::Value *r = clobberedAfterCall(b, ev, archI, callee);
+          if (!r)
+            r = b.CreateFreeze(llvm::PoisonValue::get(ev->getType()));
+          ev->replaceAllUsesWith(r);
+          ev->eraseFromParent();
+        }
+      }
+    }
     std::string name;
     std::optional<CallSummary> s;
     if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target)) {
@@ -6191,6 +6212,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     x86::PromoteStackOptions po;
     po.convention = *conv;
     po.stackArgBytes = 64;
+    po.image = &image;
     if (image.arch() == BinaryImage::Arch::X86_32 && !image.isPE()) {
       po.entryAlign = 16;
       po.entryBias = 12;

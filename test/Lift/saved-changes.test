@@ -1,0 +1,15 @@
+# With a convention, calls keep the callee-saved registers, unless the callee
+# is seen to change one (markSavedChanges).
+# RUN: clang -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/saved-changes.s -o %t
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"moved","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=MOVED
+# MOVED: uint64_t moved()
+# MOVED: rbx_after = rbx_after_set_rbx();
+# MOVED: return rbx_after + 1;
+# RUN: kraftwerk-lift %t --func=moved --resolve --abi=sysv --emit=mach | FileCheck %s --check-prefix=MARK
+# MARK: mach.call {{.*}}kraftwerk.changes = array<i32: 3>
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"kept","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=KEPT
+# KEPT: ret = keeps(rdi, rsi);
+# KEPT: return ret + rdi;
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=50 --func=moved --func=kept 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS moved (50 trials)
+# DIFF: PASS kept (50 trials)

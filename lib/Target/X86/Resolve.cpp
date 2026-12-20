@@ -3043,8 +3043,12 @@ struct FoldPureCallsPass
           continue;
         bool preserved =
             i < info.preservedArgs.size() && info.preservedArgs.test(i);
+        auto changes =
+            call->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.changes");
         bool saved = opts.convention != Convention::None &&
-                     ci.calleeSaved.test(i);
+                     ci.calleeSaved.test(i) &&
+                     !(changes &&
+                       llvm::is_contained(changes.asArrayRef(), int32_t(i)));
         if (preserved || saved) {
           call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
         } else if (info.kind == PureCalleeInfo::FullConst &&
@@ -3133,9 +3137,13 @@ void addSimplify(OpPassManager &pm, const BinaryImage &image,
   }
   pm.addNestedPass<func::FuncOp>(createFoldImageLoadsPass(image));
   // With a calling convention, callee-saved registers survive calls (a
-  // table index kept in rbx/rbp across a call stays bounded).
-  if (stack.convention != Convention::None)
+  // table index kept in rbx/rbp across a call stays bounded), unless the
+  // callee is seen to change them.
+  if (stack.convention != Convention::None) {
+    pm.addNestedPass<func::FuncOp>(
+        createMarkSavedChangesPass(image, stack.convention));
     pm.addNestedPass<func::FuncOp>(createPruneStatePass(stack.convention));
+  }
   for (int round = 0; round < 2; ++round) {
     pm.addNestedPass<func::FuncOp>(createPromoteStackPass(stack));
     canon();

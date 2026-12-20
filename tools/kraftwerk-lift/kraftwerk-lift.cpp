@@ -840,6 +840,7 @@ int main(int argc, char **argv) {
     kraftwerk::x86::PromoteStackOptions po;
     po.convention = *conv;
     po.stackArgBytes = stackArgBytes;
+    po.image = &*image;
     if (image->arch() == kraftwerk::BinaryImage::Arch::X86_32 &&
         !image->isPE()) {
       po.entryAlign = 16;

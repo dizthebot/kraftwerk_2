@@ -1773,9 +1773,14 @@ struct PromoteStackPass
       align = 16;
       bias = 0;
     }
-    PromoteStackOptions o{*conv, stackArgBytes, onResult,
-                          align, bias,          callPops,
-                          proveStackOffset};
+    PromoteStackOptions o;
+    o.convention = *conv;
+    o.stackArgBytes = stackArgBytes;
+    o.onResult = onResult;
+    o.entryAlign = align;
+    o.entryBias = bias;
+    o.callPops = callPops;
+    o.proveStackOffset = proveStackOffset;
     Promoter(getOperation(), o).run();
   }
 };
@@ -1802,6 +1807,9 @@ void kraftwerk::x86::addAbiPipeline(OpPassManager &pm,
                                 const PromoteStackOptions &options) {
   pm.addPass(createCanonicalizerPass());
   pm.addPass(createCSEPass());
+  if (options.image)
+    pm.addNestedPass<func::FuncOp>(
+        createMarkSavedChangesPass(*options.image, options.convention));
   pm.addNestedPass<func::FuncOp>(createPruneStatePass(options.convention));
   addPromoteStackPipeline(pm, options);
   // Tail calls through function tables show once the stack is promoted

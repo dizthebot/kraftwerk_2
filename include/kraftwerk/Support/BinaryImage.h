@@ -344,6 +344,18 @@ private:
   mutable std::shared_ptr<VtableCache> vtables =
       std::make_shared<VtableCache>();
   mutable std::map<uint64_t, bool> codeModes;
+
+public:
+  /// Facts about functions of the image that lifts of their callers reuse
+  /// (x86::markSavedChanges): by address and calling convention.
+  struct CalleeFacts {
+    std::mutex mu;
+    std::map<std::pair<uint64_t, int>, std::vector<unsigned>> savedChanged;
+  };
+  CalleeFacts &calleeFacts() const { return *facts; }
+
+private:
+  mutable std::shared_ptr<CalleeFacts> facts = std::make_shared<CalleeFacts>();
   std::map<uint64_t, char> mapping;
   /// Writable sections the dynamic linker fills once and protects (RELRO:
   /// .got, .data.rel.ro); read-only for folding.

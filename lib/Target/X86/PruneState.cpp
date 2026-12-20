@@ -303,7 +303,10 @@ struct PruneStatePass
 
     fn.walk([&](mach::CallOp call) {
       bool presRet = call->hasAttr("kraftwerk.preserves_ret");
+      auto changes = call->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.changes");
       for (unsigned i = 0; i < n; ++i) {
+        if (changes && llvm::is_contained(changes.asArrayRef(), int32_t(i)))
+          continue; // the callee does not keep it
         if ((info.calleeSaved[i] || (presRet && info.returned[i])) &&
             i != arch->spIdx && i != arch->memIdx) {
           call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
@@ -329,6 +332,11 @@ struct PruneStatePass
         for (unsigned i = 0; i < n; ++i)
           if (needed.contains(call.getResult(i)))
             live.set(i);
+        // What it does with a register it changes is not known.
+        if (auto changes =
+                call->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.changes"))
+          for (int32_t i : changes.asArrayRef())
+            live.set(unsigned(i));
         undefize(call, call.getArgs().getBeginOperandIndex(), live);
       } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
         Value t = jmp.getTarget();

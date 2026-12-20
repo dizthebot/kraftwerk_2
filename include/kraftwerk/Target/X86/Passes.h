@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace kraftwerk {
 class BinaryImage;
@@ -43,6 +44,9 @@ struct PromoteStackOptions {
   /// (after the Win64 home space). It may write only the home space. Only
   /// used with a convention.
   unsigned stackArgBytes = 64;
+  /// The image the functions are of: calls to its functions that do not
+  /// keep callee-saved registers are found (markSavedChanges).
+  const BinaryImage *image = nullptr;
   /// Called once per function and run with the function's name, the
   /// outcome ("promoted" or why not) and the number of promoted slots
   /// (statistics for surveys).
@@ -95,6 +99,22 @@ void addAbiPipeline(mlir::OpPassManager &pm,
 /// Adds canonicalize/CSE and two rounds of x86-promote-stack to `pm`: the
 /// second round sees the branches the first one made foldable (e.g. a stack
 /// protector check whose failure call kept a store alive).
+/// Marks calls to functions of `image` that are seen to return with a
+/// register `convention` calls callee-saved changed (some protectors move a
+/// function's own instructions into helpers it calls): `kraftwerk.changes`
+/// lists them, and x86-prune-state does not carry them across such calls.
+void markSavedChanges(mlir::Operation *root, const BinaryImage &image,
+                      Convention convention);
+
+/// The callee-saved registers markSavedChanges found the function at `entry`
+/// to change (only what it found already: nothing is lifted).
+std::vector<unsigned> savedChangesOf(const BinaryImage &image, uint64_t entry,
+                                     Convention convention);
+
+/// markSavedChanges as a pass.
+std::unique_ptr<mlir::Pass> createMarkSavedChangesPass(const BinaryImage &image,
+                                                       Convention convention);
+
 void addPromoteStackPipeline(mlir::OpPassManager &pm,
                              const PromoteStackOptions &options);
 
