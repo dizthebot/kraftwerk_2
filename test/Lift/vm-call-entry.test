@@ -1,0 +1,31 @@
+# VMs entered by a call that never returns (the return address is the
+# bytecode pointer or a key). The devirtualizer evaluates calls as a push and
+# a jump when a callee does not return to its call ("flat"): the final `ret`
+# then ends the whole function instead of going on behind the call, where
+# there is no code. Unused rdtsc junk is dropped.
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/call-entry.S -o %t
+
+# RUN: kraftwerk-lift %t --func=vm_mix --resolve --devirtualize --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=MIX
+# MIX: vm_mix: devirtualized 5 virtual instructions in 1 run(s)
+# MIX-NOT: rdtsc
+# MIX-COUNT-5: vm.insn
+# MIX-NOT: {{mach.call|jump_indirect|rdtsc|vm.insn}}
+# MIX: vm.exit {insns = 5
+# MIX: return
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_mix","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=MIXC
+# MIXC: return (rsi + rdi) ^ 0x55;
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_twice","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TWICEC
+# TWICEC: return ((rdi << 1) + rsi) ^ 0x33;
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --trials=200 --func=vm_mix --func=vm_twice --func=around 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: vm_mix: devirtualized, 5 virtual instructions
+# DIFF: vm_twice: devirtualized, 7 virtual instructions
+# DIFF: around: devirtualized, 5 virtual instructions
+# DIFF: PASS vm_mix (200 trials)
+# DIFF: PASS vm_twice (200 trials)
+# DIFF: PASS around (200 trials)
+
+# A virtual loop whose count is an input cannot be unrolled: refused soon.
+# RUN: kraftwerk-lift %t --func=vm_loop --resolve --devirtualize --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=LOOP
+# LOOP: vm_loop: not devirtualized: a virtual loop or recursion that depends on input data

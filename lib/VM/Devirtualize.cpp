@@ -158,9 +158,10 @@ class Evaluator {
 public:
   Evaluator(const BinaryImage &image, const common::ArchInfo *arch,
             const DevirtualizeOptions &opts, DevirtualizeStats &stats,
-            OpBuilder &b, Value entrySp, Value entryMem, bool assume)
+            OpBuilder &b, Value entrySp, Value entryMem, bool assume,
+            bool flat)
       : image(image), arch(arch), opts(opts), stats(stats), b(b),
-        entrySp(entrySp), entryMem(entryMem), assume(assume),
+        entrySp(entrySp), entryMem(entryMem), assume(assume), flat(flat),
         callees(ModuleOp::create(b.getUnknownLoc())) {
     for (const auto &seg : image.segments())
       if (seg.name == ".loader_heap")
@@ -193,11 +194,26 @@ public:
 
     constexpr unsigned kMaxSplits = 64;
     unsigned splits = 0;
+    // How often each virtual branch split (its code and the bytecode last
+    // fetched). One that keeps doing so is a loop or a recursion whose count
+    // is up to the inputs: unrolling it does not end.
+    constexpr unsigned kMaxSiteSplits = 16;
+    std::map<std::pair<uint64_t, uint64_t>, unsigned> siteSplits;
+    auto keepsSplitting = [&](Location loc) {
+      auto at = addrOf(loc);
+      if (!at || !lastFetch ||
+          ++siteSplits[{*at, lastFetch->first}] <= kMaxSiteSplits)
+        return false;
+      failAt("a virtual loop or recursion that depends on input data", loc);
+      return true;
+    };
 
     auto forkOnCond = [&](Location loc, Value cond, Task &cur,
                           unsigned resumeOpIdx, Block *trueSrc,
                           const SmallVector<LV> *trueArgs, Block *falseSrc,
                           const SmallVector<LV> *falseArgs) -> bool {
+      if (keepsSplitting(loc))
+        return false;
       if (++splits > kMaxSplits) {
         failAt("too many virtual branches", loc);
         return false;
@@ -237,7 +253,7 @@ public:
       lastFetch = task.fetch;
 
       while (true) {
-        bool splitTriggered = false;
+        bool splitTriggered = false, entered = false;
         unsigned opIdx = 0;
         for (Operation &op : task.blk->without_terminator()) {
           if (opIdx < task.startOpIdx) {
@@ -246,6 +262,28 @@ public:
           }
           pendingSplit = Value();
           if (!evalOp(op, task.env, task.frame, /*depth=*/0)) {
+            if (pendingCall) {
+              // Flat calls: the callee's code goes on in this frame.
+              auto [target, state] = std::move(*pendingCall);
+              pendingCall.reset();
+              auto frag = liftFragment(target);
+              if (!frag) {
+                failAt(llvm::formatv("a call to {0:x} that cannot be lifted",
+                                     target)
+                           .str(),
+                       op.getLoc());
+                allowSplit = false;
+                return false;
+              }
+              task.env.clear();
+              task.blk = &frag->front();
+              for (auto [arg, lv] :
+                   llvm::zip(task.blk->getArguments(), state))
+                task.env[arg] = lv;
+              task.startOpIdx = 0;
+              entered = true;
+              break;
+            }
             if (pendingSplit) {
               task.fetch = lastFetch;
               if (!forkOnCond(op.getLoc(), pendingSplit, task, opIdx, task.blk,
@@ -263,6 +301,8 @@ public:
         }
         if (splitTriggered)
           break;
+        if (entered)
+          continue;
 
         task.fetch = lastFetch;
         Operation *term = task.blk->getTerminator();
@@ -325,6 +365,10 @@ public:
                   if (auto tv = matchTwoValued(merged->target.v, merged->loc);
                       tv && tv->cond && !containsUntracked(tv->cond) &&
                       tv->cTrue != tv->cFalse) {
+                    if (keepsSplitting(merged->loc)) {
+                      allowSplit = false;
+                      return false;
+                    }
                     if (++splits > kMaxSplits) {
                       failAt("too many virtual branches", merged->loc);
                       allowSplit = false;
@@ -500,6 +544,22 @@ public:
     for (auto [arg, lv] : llvm::zip(blk->getArguments(), args))
       env[arg] = lv;
     Frame frame{entry, false, 0};
+    // Where the call that led here wants to be returned to. Virtual machines
+    // enter through calls that never return: the return address is their
+    // key, and the last `ret` goes to the caller of it all.
+    std::optional<uint64_t> next;
+    if (arch->callPushBytes)
+      if (auto a = poppedAddress(args, 0))
+        next = *a;
+    auto returns = [&](ArrayRef<LV> state, Location loc) {
+      if (!arch->callPushBytes || !next)
+        return true;
+      auto popped = poppedAddress(state, -popBytes(loc));
+      if (popped && *popped == *next)
+        return true;
+      failAt("a callee that does not return to its caller", loc);
+      return false;
+    };
     while (true) {
       for (Operation &op : blk->without_terminator())
         if (!evalOp(op, env, frame, depth))
@@ -509,6 +569,8 @@ public:
         SmallVector<LV> out;
         for (Value v : ret.getOperands())
           out.push_back(env.lookup(v));
+        if (!returns(out, term->getLoc()))
+          return std::nullopt;
         if (frame.entered)
           emitVMExit(term->getLoc(), frame);
         return out;
@@ -548,6 +610,8 @@ public:
             next = merged->blk;
             nextVals = std::move(merged->vals);
           } else if (merged->kind == DiamondMerge::Return) {
+            if (!returns(merged->vals, merged->loc))
+              return std::nullopt;
             if (frame.entered)
               emitVMExit(merged->loc, frame);
             return merged->vals;
@@ -558,8 +622,11 @@ public:
                                              frame, env, blk);
             if (jumped == JumpOutcome::Failed)
               return std::nullopt;
-            if (jumped == JumpOutcome::Returned)
-              return merged->vals;
+            if (jumped == JumpOutcome::Returned) {
+              failAt("a callee that does not return to its caller",
+                     merged->loc);
+              return std::nullopt;
+            }
             continue;
           }
         }
@@ -594,8 +661,11 @@ public:
                                          frame, env, blk);
         if (jumped == JumpOutcome::Failed)
           return std::nullopt;
-        if (jumped == JumpOutcome::Returned)
-          return stateVals;
+        if (jumped == JumpOutcome::Returned) {
+          // To the caller of the whole function, past the call that led here.
+          failAt("a callee that does not return to its caller", jmp.getLoc());
+          return std::nullopt;
+        }
         continue;
       } else {
         return fail(("a terminator it does not evaluate: " +
@@ -625,6 +695,40 @@ public:
   }
 
 private:
+  /// The bytes the `ret` at `loc` takes off the stack.
+  int64_t popBytes(Location loc) const {
+    int64_t n = arch->callPushBytes;
+    auto at = addrOf(loc);
+    if (!at)
+      return n;
+    ArrayRef<uint8_t> code = image.bytesAt(*at);
+    while (!code.empty() && (code[0] == 0xf2 || code[0] == 0xf3)) // bnd, rep
+      code = code.drop_front();
+    if (code.size() >= 3 && code[0] == 0xc2)
+      n += code[1] | code[2] << 8;
+    return n;
+  }
+
+  /// The constant in the stack slot at sp + `delta`, if there is one.
+  std::optional<uint64_t> poppedAddress(ArrayRef<LV> state,
+                                        int64_t delta) const {
+    const LV &sp = state[arch->spIdx], &mem = state[arch->memIdx];
+    if (sp.kind != LV::Stack || sp.scale != 1 || mem.kind != LV::Mem)
+      return std::nullopt;
+    uint64_t address = 0;
+    for (unsigned i = 0; i < arch->callPushBytes; ++i) {
+      auto it = mem.mem->bytes.find(sp.off + delta + i);
+      APInt k;
+      if (it == mem.mem->bytes.end() || it->second.retAddr ||
+          it->second.stackOff || !it->second.v ||
+          !matchPattern(it->second.v, m_ConstantInt(&k)) ||
+          k.getBitWidth() < 8 * (it->second.idx + 1))
+        return std::nullopt;
+      address |= k.extractBitsAsZExtValue(8, 8 * it->second.idx) << (8 * i);
+    }
+    return address;
+  }
+
   struct Frame {
     uint64_t entry;
     bool entered;
@@ -653,6 +757,7 @@ private:
   Value entryMem;
   Value retAddrSym; // lazy load of [entry_sp] if the VM inspects *retAddr
   bool assume; // writable bytes not yet written hold their image value
+  bool flat; // calls as push and jump, every `ret` as a jump
   unsigned assumedRdtsc = 0;
   std::set<uint32_t> assumedCpuid;
   std::set<std::string> assumedNoBreakpoints;
@@ -1463,7 +1568,7 @@ private:
       }
       if (!isRet && lastFetch)
         noteDispatch(loc, *c, frame);
-      else if (isRet && frame.entered)
+      else if (isRet && frame.entered && !flat)
         emitVMExit(loc, frame);
       auto frag = liftFragment(dst);
       if (!frag) {
@@ -2393,11 +2498,24 @@ private:
     return std::nullopt;
   }
 
+  uint64_t lastTraced = 0;
+  // Flat mode: the call evalOp stopped at (target, state), for runTop.
+  std::optional<std::pair<uint64_t, SmallVector<LV>>> pendingCall;
   bool evalOp(Operation &op, DenseMap<Value, LV> &env, Frame &frame,
               unsigned depth) {
     if (++stats.evaluated > opts.maxEvaluated)
       return fail("the evaluation budget ran out"), false;
     Location loc = op.getLoc();
+    // KRAFTWERK_VM_TRACE=1: the addresses evaluated, with the call depth, to
+    // compare with a run of the code.
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    if (trace)
+      if (auto at = addrOf(loc);
+          at && *at != lastTraced && !isa<arith::ConstantOp>(op)) {
+        lastTraced = *at;
+        llvm::errs() << "vm " << depth << " " << llvm::utohexstr(*at)
+                     << (isa<mach::CallOp>(op) ? " call\n" : "\n");
+      }
     auto get = [&](Value v) { return env.lookup(v); };
 
     if (auto ld = dyn_cast<mach::LoadOp>(op)) {
@@ -2593,6 +2711,13 @@ private:
             env[r] = lv;
           return true;
         }
+      }
+      if (flat && depth == 0) {
+        SmallVector<LV> state;
+        for (Value a : call.getArgs())
+          state.push_back(get(a));
+        pendingCall = {calleeAddr, std::move(state)};
+        return false;
       }
       if (depth + 1 > opts.maxDepth)
         return fail("calls nested too deep", &op), false;
@@ -3485,10 +3610,29 @@ struct StripVMPass : PassWrapper<StripVMPass, OperationPass<>> {
 
 namespace {
 
+/// Erases `rdtsc` whose result nothing uses (junk between handlers, seeds
+/// of decisions that turned out constant): reading the counter changes no
+/// state.
+void eraseDeadTimeReads(func::FuncOp fn) {
+  for (bool changed = true; changed;) {
+    changed = false;
+    PassManager pm(fn.getContext(), func::FuncOp::getOperationName());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    (void)pm.run(fn);
+    fn.walk([&](mach::OpaqueOp op) {
+      if (op.getKind() == "rdtsc" && op->use_empty()) {
+        op->erase();
+        changed = true;
+      }
+    });
+  }
+}
+
 LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
                       const DevirtualizeOptions &options,
                       DevirtualizeStats &stats, const common::ArchInfo *arch,
-                      uint64_t entryAddr, bool assume) {
+                      uint64_t entryAddr, bool assume, bool flat) {
   OpBuilder mb(fn);
   auto out = func::FuncOp::create(mb, fn.getLoc(),
                                   (fn.getName() + ".devirt").str(),
@@ -3515,7 +3659,7 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
   }
   Evaluator ev(image, arch, options, stats, b,
                entry->getArgument(arch->spIdx),
-               entry->getArgument(arch->memIdx), assume);
+               entry->getArgument(arch->memIdx), assume, flat);
   bool ok = ev.runTop(fn, out, args, entryAddr);
   auto giveUp = [&](const std::string &why) {
     stats.failure = why;
@@ -3574,41 +3718,45 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
   }
 
   // Exact first; then, if allowed, with writable memory read before it is
-  // written holding its initial value (stated in stats.assumptions).
-  stats = DevirtualizeStats();
-  LogicalResult exactResult =
-      attempt(workFn, image, options, stats, arch, entryAddr, false);
-  if (succeeded(exactResult)) {
-    fn.getBody().dropAllReferences();
-    fn.getBody().getBlocks().clear();
-    fn.getBody().takeBody(workFn.getBody());
-    return success();
-  }
-  if (!options.assumeInitialGlobals)
-    return exactResult;
-  DevirtualizeStats exact = stats;
-  stats = DevirtualizeStats();
-  if (succeeded(attempt(workFn, image, options, stats, arch, entryAddr, true))) {
-    fn.getBody().dropAllReferences();
-    fn.getBody().getBlocks().clear();
-    fn.getBody().takeBody(workFn.getBody());
-    if (!stats.assumptions.empty() || !stats.envAssumptions.empty()) {
-      // Recorded on the function too, for anyone reading the IR.
-      SmallVector<Attribute> as;
-      for (const auto &r : assumedRanges(stats))
-        as.push_back(StringAttr::get(ctx, r));
-      for (const auto &e : stats.envAssumptions)
-        as.push_back(StringAttr::get(ctx, e));
-      fn->setAttr("kraftwerk.vm.assumes", ArrayAttr::get(ctx, as));
+  // written holding its initial value (stated in stats.assumptions). Each with
+  // calls evaluated as calls, through their resolved lifts, and then flat: a
+  // call only pushes its return address and jumps, and every `ret` goes where
+  // the popped value says (virtual machines whose entry is a call that never
+  // returns).
+  DevirtualizeStats best;
+  for (bool assume : {false, true}) {
+    if (assume && !options.assumeInitialGlobals)
+      break;
+    for (bool flat : {false, true}) {
+      if (flat && !arch->callPushBytes)
+        break;
+      stats = DevirtualizeStats();
+      if (failed(attempt(workFn, image, options, stats, arch, entryAddr, assume,
+                         flat))) {
+        // All failed: the reason of whichever got furthest.
+        if (!stats.assumptions.empty() || !stats.envAssumptions.empty())
+          stats.failure += " (assuming initial memory / environment)";
+        if (best.failure.empty() || stats.evaluated > best.evaluated)
+          best = stats;
+        continue;
+      }
+      fn.getBody().dropAllReferences();
+      fn.getBody().getBlocks().clear();
+      fn.getBody().takeBody(workFn.getBody());
+      eraseDeadTimeReads(fn);
+      if (!stats.assumptions.empty() || !stats.envAssumptions.empty()) {
+        // Recorded on the function too, for anyone reading the IR.
+        SmallVector<Attribute> as;
+        for (const auto &r : assumedRanges(stats))
+          as.push_back(StringAttr::get(ctx, r));
+        for (const auto &e : stats.envAssumptions)
+          as.push_back(StringAttr::get(ctx, e));
+        fn->setAttr("kraftwerk.vm.assumes", ArrayAttr::get(ctx, as));
+      }
+      return success();
     }
-    return success();
   }
-  // Both failed: the reason of whichever got further.
-  if (stats.assumptions.empty() && stats.envAssumptions.empty() &&
-      stats.evaluated <= exact.evaluated)
-    stats = exact;
-  else
-    stats.failure += " (assuming initial memory / environment)";
+  stats = best;
   if (stats.insns || stats.interpreters)
     stats.failure += llvm::formatv(" [after {0} insns in {1} run(s), {2} ops]",
                                    stats.insns, stats.interpreters,

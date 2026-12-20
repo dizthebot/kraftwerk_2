@@ -30,6 +30,15 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   emitted after it. Anything inexact refuses with a reason (branch on input
   data, stack address escaping to non-stack memory, unwritten stack bytes,
   indirect calls, budget).
+- Calls: first evaluated as calls, through the callee's resolved lift; a
+  callee that does not pop the address its call pushed is refused. Then
+  "flat": a call is a push and a jump, and every `ret` goes where the popped
+  value says. That follows VMs whose entry is a `call` that never returns
+  (its return address is the bytecode pointer or key) and whose last `ret`
+  goes to the caller of the whole function. Branches on input data fork at
+  any depth there. A virtual branch that forks more than 16 times is an
+  input-dependent loop or recursion and is refused. `KRAFTWERK_VM_TRACE=1`
+  prints the addresses evaluated, to compare with an emulator's trace.
 - Writable globals: stores to constant addresses outside the stack are
   emitted (the side effect stays) and remembered byte by byte, so bytecode a
   run-once initializer decrypted into a global reads back as constants. If

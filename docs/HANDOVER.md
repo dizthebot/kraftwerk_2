@@ -726,6 +726,12 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## VM entries through calls that never return (2026-12-20)
+
+- `lib/VM/Devirtualize.cpp`: callee returns are checked against the pushed address, and a second, "flat" evaluation treats calls as push and jump (docs/vm-dialect.md, "Calls"). Before, the evaluator ran whole virtual programs correctly and then went on behind the entry `call`, into padding. Unused `rdtsc` is dropped from the result. Lift format 28. Test: `Lift/vm-call-entry.test`.
+- First functions of a commercial VM devirtualized, each checked with `kraftwerk-difftest --devirtualize`; numbers and what stops the rest in `docs/evaluation/README.md`. Next: the unresolved handler jumps (cause not looked at yet; virtual branches on input data are the first thing to check), then the newer version's stores through untracked addresses.
+- `corpus-private/obfuscator-results/scripts/eval.py` uses the `build-full` tools whatever `$KW` says.
+
 ## Pushed-return calls, unflattening (2026-12-20)
 
 - `push next; push target; ret` (also `jmp target`) with an unknown target lifts as `mach.call` continuing at `next`: `LiftOptions::callJumps` (address -> return addresses), learnt by `pushedReturns` in Resolve.cpp once nothing else resolves, or at once for a known function. Not proven (`callJumpsProven`): a check `[sp] == next` with the old `mach.jump_indirect` on the other side. A target entered with two or more different pushed return addresses is a subroutine. `--resolve-stats` prints the count.
