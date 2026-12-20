@@ -69,6 +69,7 @@ void SemBuilder::begin(uint64_t pc, const ZydisDecodedInstruction &i,
   loc = l;
   next = state;
   opCache.clear();
+  popped = false;
   term = Terminator();
   err.clear();
   pendingCall = Value();
@@ -203,7 +204,8 @@ Value SemBuilder::addrOf(unsigned i) {
       fail("unsupported base register");
       return cst(0, 64);
     }
-    addTerm(zext(64, slice(state.gpr[r.idx], 0, r.width)));
+    const auto &gprs = popped && r.idx == unsigned(Reg::RSP) ? next.gpr : state.gpr;
+    addTerm(zext(64, slice(gprs[r.idx], 0, r.width)));
   }
   if (o.mem.index != ZYDIS_REGISTER_NONE) {
     RegRef r = mapReg(o.mem.index);
@@ -631,6 +633,8 @@ Value SemBuilder::pop(unsigned opIdx) {
   Value sp = next.gpr[unsigned(Reg::RSP)];
   Value v = load(w, sp);
   next.gpr[unsigned(Reg::RSP)] = add(sp, cst(w / 8, 64));
+  // `pop [rsp + 8]`: the address is that of the incremented rsp.
+  popped = true;
   return v;
 }
 void SemBuilder::jump(Value target) {

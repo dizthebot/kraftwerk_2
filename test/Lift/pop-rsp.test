@@ -1,0 +1,12 @@
+# `pop m` computes an address based on rsp after the increment.
+# RUN: clang -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/pop-rsp.S -o %t
+# RUN: kraftwerk-lift %t --func=pop_mem --resolve --abi=sysv --emit=llvm | FileCheck %s --check-prefix=MEM
+# MEM: define {{.*}}@pop_mem(
+# MEM: i64 770
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --trials=50 --func=pop_mem --func=pop_index --func=pop_top --func=pop_word --func=pop_rsp | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --trials=50 --reference=host --func=pop_mem --func=pop_index --func=pop_top --func=pop_word --func=pop_rsp | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS pop_mem (50 trials)
+# DIFF: PASS pop_index (50 trials)
+# DIFF: PASS pop_top (50 trials)
+# DIFF: PASS pop_word (50 trials)
+# DIFF: PASS pop_rsp (50 trials)

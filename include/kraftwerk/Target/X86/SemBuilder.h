@@ -209,6 +209,7 @@ private:
   const ZydisDecodedOperand *ops = nullptr;
   uint64_t curPc = 0;
   llvm::SmallDenseMap<unsigned, Value, 4> opCache;
+  bool popped = false; // memory operands are based on the new rsp
   Terminator term;
   mlir::Value pendingCall;
   bool remap = false; // legacy semantic, vvvv source (see numOps)
