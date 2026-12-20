@@ -37,6 +37,7 @@
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Emu/WinEnvironment.h"
+#include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #include "kraftwerk/Target/X86/Resolve.h"
 #ifdef KRAFTWERK_HAVE_SIMBA
@@ -227,13 +228,16 @@ struct Region {
 
 // Reaching an unresolved jump means the lift is incomplete on this path,
 // not wrong: during a trial, leave the lifted code and report it.
+// The same way out serves a call that does not come back (an API the Windows
+// environment does not have), with another value.
 static jmp_buf *unresolvedExit = nullptr;
 static uint64_t unresolvedTarget = 0;
+enum { kExitUnresolved = 1, kExitStopped = 2 };
 
 extern "C" void kraftwerkJumpIndirect(uint64_t target) {
   if (unresolvedExit) {
     unresolvedTarget = target;
-    longjmp(*unresolvedExit, 1);
+    longjmp(*unresolvedExit, kExitUnresolved);
   }
   errs() << "lifted code reached an unresolved jump to 0x"
          << utohexstr(target) << "\n";
@@ -478,6 +482,9 @@ public:
         uc, base, [this](uint64_t a, uint64_t s) { return mapBoth(a, s); });
     env->adoptThunks(thunks);
     env->onStop = [this](const std::string &why) { envStop = why; };
+    env->onCall = [this](const std::string &name) {
+      apiCalls.push_back(describeCall(name));
+    };
     if (!emulateArgs.empty())
       env->commandLine += " " + emulateArgs;
     if (Error e = env->setup())
@@ -491,7 +498,75 @@ public:
       regions.push_back(std::move(r));
     }
     windows = true;
+    env->mark();
     return true;
+  }
+
+  /// An API call as both runs must make it: the name, and what its
+  /// prototype says it takes (only the bits of each type: the rest of a
+  /// register holds anything). Strings, and const buffers followed by their
+  /// size, are compared by content, too.
+  std::string describeCall(const std::string &name) {
+    std::string s = name;
+    auto p = service::PrototypeDB::forLibrary("windows-x64").function(name);
+    if (!p || p->hiddenReturn)
+      return s;
+    uint64_t rsp = 0;
+    uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
+    auto argument = [&](size_t i) -> std::optional<uint64_t> {
+      static const int regs[] = {UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8,
+                                 UC_X86_REG_R9};
+      const service::CType &t = p->params[i].second;
+      if (t.cls != service::CType::Int || !t.size || t.size > 8)
+        return std::nullopt;
+      uint64_t v = 0;
+      if (i < 4)
+        uc_reg_read(uc, regs[i], &v);
+      else if (uc_mem_read(uc, rsp + 8 + 8 * i, &v, 8) != UC_ERR_OK)
+        return std::nullopt;
+      return t.size == 8 ? v : v & ((1ull << (8 * t.size)) - 1);
+    };
+    for (size_t i = 0; i < p->params.size(); ++i) {
+      s += i ? ", " : "(";
+      auto v = argument(i);
+      if (!v) {
+        s += "?";
+        continue;
+      }
+      s += formatv("{0:x}", *v).str();
+      const service::CType &t = p->params[i].second;
+      StringRef type = t.spelling;
+      if (!t.pointer || *v < 0x10000)
+        continue;
+      size_t unit = 0, count = 0;
+      if (type.contains("CWSTR"))
+        unit = 2;
+      else if (type.contains("CSTR"))
+        unit = 1;
+      else if ((type.contains("LPCVOID") || type.contains("const void")) &&
+               i + 1 < p->params.size() && !p->params[i + 1].second.pointer)
+        if (auto n = argument(i + 1))
+          count = std::min<uint64_t>(*n, 4096);
+      if (!unit && !count)
+        continue;
+      std::string bytes;
+      for (size_t k = 0; k < (unit ? 1024 * unit : count); k += unit ? unit : 1) {
+        char c[2] = {};
+        if (uc_mem_read(uc, *v + k, c, unit ? unit : 1) != UC_ERR_OK)
+          break;
+        if (unit && !c[0] && !c[1])
+          break;
+        bytes.append(c, unit ? unit : 1);
+      }
+      s += " \"" + printable(bytes) + "\"";
+    }
+    return s + (p->params.empty() ? "()" : ")");
+  }
+  static std::string printable(StringRef bytes) {
+    std::string s;
+    raw_string_ostream os(s);
+    os.write_escaped(bytes);
+    return s;
   }
 
   /// Snapshot mode: the program's memory outside the image (stack, heap,
@@ -524,6 +599,7 @@ public:
     st.seg[0] = run.registers.fsBase;
     st.seg[1] = run.registers.gsBase;
     snapshot = st;
+    env->mark();
     return true;
   }
 
@@ -558,6 +634,10 @@ public:
     uint64_t pc = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &pc);
     std::memcpy(reinterpret_cast<void *>(rsp), &retAddr, 8);
+    // The reference ended in an API, too: nothing to come back from.
+    if (bridgeError.empty() && e == UC_ERR_OK && !envStop.empty() &&
+        !referenceStop.empty() && unresolvedExit)
+      longjmp(*unresolvedExit, kExitStopped);
     if (bridgeError.empty() &&
         (e != UC_ERR_OK || !envStop.empty() || pc != until))
       bridgeError = formatv("call to {0:x}: {1}", target,
@@ -664,7 +744,8 @@ public:
 
   /// Result of one trial: Ok, Mismatch (see error()), or Skipped when the
   /// hardware run faulted (e.g. #DE).
-  enum Outcome { Ok, Mismatch, Skipped, Incomplete };
+  /// Stopped: both ended in the same API, and agreed up to there.
+  enum Outcome { Ok, Mismatch, Skipped, Incomplete, Stopped };
 
   Outcome trial(uint64_t entry, void (*lifted)(void *),
                 ArrayRef<std::string> argKinds, unsigned n,
@@ -693,6 +774,11 @@ public:
         std::memset(in.xmm[i], 0, 16);
       in.gpr[8] = 0x37f;
     }
+    // A snapshot's registers, with the arguments asked for.
+    if (snapshot)
+      in = *snapshot;
+    // What the arguments point to, written into the scratch buffer below.
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> pointees;
     for (size_t i = 0; !mode32 && i < argKinds.size() && i < 6; ++i) {
       static const Reg kWinArgRegs[] = {Reg::RCX, Reg::RDX, Reg::R8, Reg::R9};
       if (abi == "win64" && i >= 4)
@@ -703,18 +789,39 @@ public:
         r = rng() % 64;
       else if (argKinds[i] == "ptr")
         r = scratch + kScratchSize / 2 + 8 * (rng() % 64);
+      else if (argKinds[i] == "ptrs" || argKinds[i] == "str") {
+        // A pointer to 32 pointers to random bytes, or to a text.
+        r = scratch + kScratchSize / 2 + 0x1000 * (i + 1);
+        std::vector<uint8_t> bytes;
+        if (argKinds[i] == "str") {
+          for (unsigned n = rng() % 40; n; --n)
+            bytes.push_back(0x20 + rng() % 0x5f);
+          bytes.push_back(0);
+        } else {
+          bytes.resize(32 * 8);
+          for (unsigned k = 0; k < 32; ++k) {
+            uint64_t to = scratch + 8 * (rng() % 512);
+            std::memcpy(&bytes[8 * k], &to, 8);
+          }
+        }
+        pointees.push_back({r - scratch, std::move(bytes)});
+      }
       else if (StringRef(argKinds[i]).starts_with("0x"))
         StringRef(argKinds[i]).drop_front(2).getAsInteger(16, r); // a fixed value
+      else if (snapshot)
+        r = rng();
     }
     // Segment bases point into the scratch buffer (fs:[disp8] etc.).
-    for (unsigned i = 0; i < kNumSegs; ++i)
+    for (unsigned i = 0; !snapshot && i < kNumSegs; ++i)
       in.seg[i] = scratch + kScratchSize / 4 + 0x1000 * i;
-    if (windows) {
+    if (windows && !snapshot) {
       in.seg[0] = 0;                    // fs is unused on x64 Windows
       in.seg[1] = WinEnvironment::kTeb; // gs: the TEB
     }
     uint64_t sp = (stack + kStackSize / 2) & ~uint64_t(15);
     sp -= mode32 ? 4 : 8; // as after the call instruction
+    if (snapshot)
+      sp = in.gpr[unsigned(Reg::RSP)];
     in.gpr[unsigned(Reg::RSP)] = sp;
     // cdecl: arguments in the slots above the return address (written
     // into the scratch image of the stack below, before both runs).
@@ -730,18 +837,17 @@ public:
           StringRef(argKinds[i]).drop_front(2).getAsInteger(16, v);
         stackArgs.push_back({sp + 4 + 4 * i, v});
       }
-    if (snapshot) {
-      in = *snapshot;
-      sp = in.gpr[unsigned(Reg::RSP)];
-    }
     std::vector<uint8_t> scratchInit(kScratchSize);
     for (auto &byte : scratchInit)
       byte = rng();
+    for (const auto &[at, bytes] : pointees)
+      std::copy(bytes.begin(), bytes.end(), scratchInit.begin() + at);
     if (customize)
       customize(in, scratch + kScratchSize / 2, scratchInit);
 
     // Hardware run.
     resetMemory(scratchInit);
+    referenceStop.clear();
     uint64_t ret = kReturnAddr;
     // The return address (and i386 stack arguments) at the entry rsp.
     auto placeFrame = [&] {
@@ -829,8 +935,16 @@ public:
       if (e == UC_ERR_EXCEPTION)
         return Skipped;
       // Random inputs crash real programs easily (bad pointers, APIs the
-      // environment does not provide): such trials say nothing.
-      if (windows && (e != UC_ERR_OK || !envStop.empty())) {
+      // environment does not provide): a crash says nothing. A run that ends
+      // in an API (one the environment lacks, or the exit) is compared there.
+      if (windows && e == UC_ERR_OK)
+        referenceStop = envStop;
+      uint64_t pcAfter = 0;
+      uc_reg_read(uc, mode32 ? UC_X86_REG_EIP : UC_X86_REG_RIP, &pcAfter);
+      bool unfinished = referenceStop.empty() && pcAfter != kReturnAddr;
+      if (windows && unfinished && e == UC_ERR_OK)
+        envStop = "still running (instruction budget)";
+      if (windows && unfinished) {
         if (skipsShown < showSkips) {
           ++skipsShown;
           uint64_t pc = 0;
@@ -843,12 +957,10 @@ public:
       }
       if (e != UC_ERR_OK)
         return mismatch("unicorn: " + std::string(uc_strerror(e)));
-      uint64_t pcAfter = 0;
-      uc_reg_read(uc, mode32 ? UC_X86_REG_EIP : UC_X86_REG_RIP, &pcAfter);
       // A fault on the instruction itself (#DE from div) leaves rip there.
       if (pcAfter == entry)
         return Skipped;
-      if (pcAfter != kReturnAddr)
+      if (pcAfter != kReturnAddr && referenceStop.empty())
         return mismatch("unicorn stopped at 0x" + utohexstr(pcAfter) +
                         " (instruction budget?)");
       for (unsigned i = 0; i < kNumGPRs; ++i) {
@@ -892,6 +1004,14 @@ public:
       uc_mem_read(uc, scratch, hwScratch.data(), kScratchSize);
     }
 
+    // What the run allocated, and the API calls it made.
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> hwHeap;
+    std::vector<std::string> hwCalls = std::move(apiCalls);
+    if (windows)
+      for (auto [at, size] : env->heapSinceMark()) {
+        hwHeap.push_back({at, std::vector<uint8_t>(size)});
+        uc_mem_read(uc, at, hwHeap.back().second.data(), size);
+      }
     std::vector<std::vector<uint8_t>> hwRegions;
     if (windows)
       for (const Region &r : regions) {
@@ -909,8 +1029,28 @@ public:
     State out = in;
     bridgeError.clear();
     jmp_buf exit;
-    if (setjmp(exit)) {
+    struct sigaction sa {}, oldSegv{}, oldBus{};
+    sa.sa_handler = onX86LiftedFault;
+    sigaction(SIGSEGV, &sa, &oldSegv);
+    sigaction(SIGBUS, &sa, &oldBus);
+    auto left = [&] { // the lifted code
+      x86LiftedFaultArmed = 0;
+      sigaction(SIGSEGV, &oldSegv, nullptr);
+      sigaction(SIGBUS, &oldBus, nullptr);
       unresolvedExit = nullptr;
+    };
+    int how = setjmp(exit);
+    if (how)
+      left();
+    if (how == kExitStopped) {
+      if (envStop != referenceStop)
+        return mismatch(formatv("trial {0}: ends at '{1}', the reference at "
+                                "'{2}'", n, envStop, referenceStop)
+                            .str());
+      return compareEffects(n, sp, hwCalls, hwHeap, hwStack, hwScratch,
+                            hwRegions);
+    }
+    if (how == kExitUnresolved) {
       err = formatv("trial {0}: reached an unresolved jump to {1:x}", n,
                     unresolvedTarget)
                 .str();
@@ -920,26 +1060,25 @@ public:
     // A native fault in the lifted code (an access the reference made in
     // Unicorn-only memory, or a lifting error) is a mismatch, not a crash.
     if (int sig = sigsetjmp(x86LiftedFault, 1)) {
-      unresolvedExit = nullptr;
+      left();
       return mismatch(formatv("trial {0}: the lifted code faulted (signal "
                               "{1}); the reference did not",
                               n, sig)
                           .str());
     }
-    struct sigaction sa {}, oldSegv{}, oldBus{};
-    sa.sa_handler = onX86LiftedFault;
-    sigaction(SIGSEGV, &sa, &oldSegv);
-    sigaction(SIGBUS, &sa, &oldBus);
     x86LiftedFaultArmed = 1;
     lifted(&out);
-    x86LiftedFaultArmed = 0;
-    sigaction(SIGSEGV, &oldSegv, nullptr);
-    sigaction(SIGBUS, &oldBus, nullptr);
-    unresolvedExit = nullptr;
+    left();
     if (!bridgeError.empty())
       return mismatch(formatv("trial {0}: {1} (the hardware run passed)", n,
                               bridgeError)
                           .str());
+    if (!referenceStop.empty())
+      return mismatch(formatv("trial {0}: returned, the reference ended at "
+                              "'{1}'", n, referenceStop)
+                          .str());
+    if (auto d = effectsDiff(hwCalls, hwHeap); !d.empty())
+      return mismatch(formatv("trial {0}: {1}", n, d).str());
 
     // With --abi, only the registers the convention defines at return.
     // The table is written out here, independently of the lifter's
@@ -1042,12 +1181,60 @@ public:
       if ((!promoteStack.empty() || !abi.empty()) && hrsp > regions[i].addr &&
           hrsp <= regions[i].addr + regions[i].size)
         from = hrsp - regions[i].addr;
-      if (auto d = firstDiff(regions[i].addr, hwRegions[i], from))
+      auto d = firstDiff(regions[i].addr, hwRegions[i], from);
+      if (d && *d >= homeLo && *d < homeHi) // a snapshot's stack
+        d = firstDiff(regions[i].addr, hwRegions[i], homeHi - regions[i].addr);
+      if (d)
         return mismatch(
             formatv("trial {0}: memory differs at {1:x}", n, *d).str());
     }
     return Ok;
   }
+
+  /// The first difference in the API calls made and the memory allocated.
+  std::string
+  effectsDiff(ArrayRef<std::string> calls,
+              ArrayRef<std::pair<uint64_t, std::vector<uint8_t>>> heap) {
+    for (size_t i = 0; i < std::max(calls.size(), apiCalls.size()); ++i) {
+      std::string l = i < apiCalls.size() ? apiCalls[i] : "none";
+      std::string h = i < calls.size() ? calls[i] : "none";
+      if (l != h)
+        return formatv("API call {0} lifted={1} hw={2}", i + 1, l, h).str();
+    }
+    for (const auto &[at, bytes] : heap)
+      if (auto d = firstDiff(at, bytes))
+        return formatv("allocated memory differs at {0:x}", *d).str();
+    return "";
+  }
+
+  /// Both runs ended in an API that does not come back: what the program
+  /// did up to there. The function's own frame may hold anything (its dead
+  /// slots are not stored); it starts below the home space at entry.
+  Outcome
+  compareEffects(unsigned n, uint64_t sp, ArrayRef<std::string> calls,
+                 ArrayRef<std::pair<uint64_t, std::vector<uint8_t>>> heap,
+                 const std::vector<uint8_t> &hwStack,
+                 const std::vector<uint8_t> &hwScratch,
+                 ArrayRef<std::vector<uint8_t>> hwRegions) {
+    std::string d = effectsDiff(calls, heap);
+    auto memory = [&](uint64_t addr, const std::vector<uint8_t> &hw) {
+      size_t from = sp >= addr && sp < addr + hw.size()
+                        ? std::min<size_t>(sp + 40 - addr, hw.size())
+                        : 0;
+      if (auto at = d.empty() ? firstDiff(addr, hw, from) : std::nullopt)
+        d = formatv("memory differs at {0:x}", *at).str();
+    };
+    memory(stack, hwStack);
+    memory(scratch, hwScratch);
+    for (size_t i = 0; i < hwRegions.size(); ++i)
+      memory(regions[i].addr, hwRegions[i]);
+    if (!d.empty())
+      return mismatch(
+          formatv("trial {0}: at '{1}': {2}", n, referenceStop, d).str());
+    return Stopped;
+  }
+  /// Where the last reference run ended, if not by returning.
+  const std::string &stoppedAt() const { return referenceStop; }
 
   const std::string &error() const { return err; }
   /// Run the reference on this CPU instead of in Unicorn.
@@ -1112,6 +1299,9 @@ private:
   }
 
   void resetMemory(const std::vector<uint8_t> &scratchInit) {
+    if (env)
+      env->rewind();
+    apiCalls.clear();
     for (const Region &r : regions) {
       if (!r.emulatorOnly)
         std::memcpy(reinterpret_cast<void *>(r.addr), r.initial.data(), r.size);
@@ -1145,7 +1335,8 @@ private:
   std::string err;
   std::unique_ptr<WinEnvironment> env;
   bool windows = false;
-  std::string envStop, bridgeError;
+  std::string envStop, bridgeError, referenceStop;
+  std::vector<std::string> apiCalls; // of the current run
   unsigned skipsShown = 0;
   std::optional<State> snapshot;
 
@@ -2602,9 +2793,41 @@ int main(int argc, char **argv) {
     bool ok = true;
     unsigned compared = 0, incomplete = 0;
     std::string incompleteWhy;
+    // In the Windows environment a reference run that crashes says nothing,
+    // and random arguments mostly crash: without given kinds, look for ones
+    // the function can work with. (A snapshot taken at the function itself
+    // has its real arguments.)
+    bool findKinds = emulateLoaderOpt && kinds.empty() &&
+                     emulateStopAt != *addr;
+    std::mt19937 pick(1);
+    auto attempt = [&](unsigned k) -> std::vector<std::string> {
+      static const char *const all[] = {"any", "small", "ptr", "ptrs", "str"};
+      if (k == 0)
+        return kinds; // what worked last
+      if (k <= 3)
+        return std::vector<std::string>(4, all[k + 1]);
+      std::vector<std::string> v;
+      for (unsigned i = 0; i < 4; ++i)
+        v.push_back(all[pick() % std::size(all)]);
+      return v;
+    };
+    if (findKinds)
+      kinds.assign(4, "any");
+    unsigned stopped = 0;
+    std::string stoppedWhere;
     for (unsigned t = 0; t < trials && ok; ++t) {
       auto r = harness.trial(*addr, fn, kinds, t, nullptr, 0, nanLane);
+      for (unsigned k = 1; findKinds && r == Harness::Skipped && k < 24; ++k) {
+        auto tried = attempt(k);
+        r = harness.trial(*addr, fn, tried, t, nullptr, 0, nanLane);
+        if (r != Harness::Skipped)
+          kinds = tried;
+      }
+      // None: the following trials would not find any, either.
+      findKinds &= r != Harness::Skipped;
       ok = r != Harness::Mismatch;
+      if (r == Harness::Stopped && !stopped++)
+        stoppedWhere = harness.stoppedAt();
       compared += r == Harness::Ok;
       if (r == Harness::Incomplete && !incomplete++)
         incompleteWhy = harness.error();
@@ -2613,6 +2836,8 @@ int main(int argc, char **argv) {
       outs() << "PASS " << name << " (" << trials << " trials";
       if (compared != trials)
         outs() << ", " << compared << " compared";
+      if (stopped)
+        outs() << ", " << stopped << " compared up to: " << stoppedWhere;
       if (incomplete)
         outs() << ", " << incomplete << " incomplete: " << incompleteWhy;
       outs() << ")\n";

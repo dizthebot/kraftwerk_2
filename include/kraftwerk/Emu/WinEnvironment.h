@@ -60,12 +60,24 @@ public:
   /// point returns; emulation has been stopped.
   std::function<void(const std::string &reason)> onStop;
 
+  /// Called before an API ("dll!name") is emulated: the registers and the
+  /// stack are the caller's, rsp at the return address.
+  std::function<void(const std::string &name)> onCall;
+
   /// New heap allocations start above `end` (memory restored from a
   /// snapshot already occupies the heap range below it).
   void reserveHeapUpTo(uint64_t end) {
     heapTop = std::max(heapTop, (end + 2 * kPage) & ~(kPage - 1));
     heapChunkLeft = 0;
   }
+
+  /// Runs that start alike (the difftest's two sides): mark() notes the heap,
+  /// the TLS slots and the page protections, rewind() goes back to them and
+  /// clears what was allocated since.
+  void mark();
+  void rewind();
+  /// What the heap has been given since mark(): address and size.
+  std::vector<std::pair<uint64_t, uint64_t>> heapSinceMark() const;
 
   /// What GetCommandLine returns.
   std::string commandLine = "prog.exe";
@@ -80,6 +92,8 @@ private:
   uint64_t moduleHandle(std::string name);
   uint64_t ensureSyntheticModule(const std::string &dllLower);
   uint64_t heapAlloc(uint64_t size);
+  /// `size` more bytes at the top of the heap (0: none), mapped before or now.
+  uint64_t heapGrow(uint64_t size);
   /// A NUL-terminated copy of `text` (two NULs at the end) on the heap.
   uint64_t staticString(const std::string &text, bool wide);
   std::string readString(uint64_t a, bool wide);
@@ -101,8 +115,15 @@ private:
   uint64_t heapTop = kHeapBase;
   uint64_t heapNext = 0, heapChunkLeft = 0;
   std::map<uint64_t, uint64_t> heapSizes;
+  std::map<uint64_t, uint64_t> heapMapped; // address -> size
   std::map<uint64_t, uint64_t> tls;
   uint64_t nextTls = 1;
+  struct Mark {
+    uint64_t heapTop = kHeapBase;
+    std::map<uint64_t, uint64_t> heapSizes, tls;
+    uint64_t nextTls = 1;
+    std::map<uint64_t, uint32_t> pageProtection;
+  } marked;
 };
 
 } // namespace kraftwerk

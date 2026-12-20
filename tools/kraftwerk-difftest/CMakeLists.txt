@@ -15,6 +15,7 @@ target_link_libraries(kraftwerk-difftest PRIVATE
   KraftwerkAArch64
   KraftwerkEmu
   KraftwerkMachToLLVM
+  KraftwerkService
   MLIRBuiltinToLLVMIRTranslation
   MLIRExecutionEngine
   MLIRLLVMToLLVMIRTranslation

@@ -350,16 +350,56 @@ void WinEnvironment::adoptThunks(const std::map<uint64_t, std::string> &t) {
   }
 }
 
+uint64_t WinEnvironment::heapGrow(uint64_t size) {
+  // Mapped in a run before this one: again, if it is large enough.
+  for (auto it = heapMapped.find(heapTop); it != heapMapped.end();
+       it = heapMapped.find(heapTop)) {
+    uint64_t at = heapTop;
+    heapTop += it->second + kPage;
+    if (it->second >= size)
+      return at;
+  }
+  if (!map(heapTop, size))
+    return 0;
+  uint64_t at = heapTop;
+  heapMapped[at] = size;
+  heapTop += size + kPage;
+  return at;
+}
+
+void WinEnvironment::mark() {
+  heapChunkLeft = 0; // what comes next gets a chunk of its own
+  marked = {heapTop, heapSizes, tls, nextTls, pageProtection};
+}
+
+void WinEnvironment::rewind() {
+  for (auto [at, size] : heapSinceMark()) {
+    std::vector<uint8_t> zeros(size);
+    uc_mem_write(uc, at, zeros.data(), size);
+  }
+  heapChunkLeft = 0;
+  heapTop = marked.heapTop;
+  heapSizes = marked.heapSizes;
+  tls = marked.tls;
+  nextTls = marked.nextTls;
+  pageProtection = marked.pageProtection;
+  apiLog.clear();
+}
+
+std::vector<std::pair<uint64_t, uint64_t>>
+WinEnvironment::heapSinceMark() const {
+  return {heapMapped.lower_bound(marked.heapTop), heapMapped.end()};
+}
+
 uint64_t WinEnvironment::heapAlloc(uint64_t size) {
   uint64_t rounded = (std::max<uint64_t>(size, 1) + 15) & ~15ull;
   if (heapChunkLeft < rounded) {
     uint64_t chunk = std::max<uint64_t>(rounded, 0x100000);
     chunk = (chunk + kPage - 1) & ~(kPage - 1);
-    if (!map(heapTop, chunk))
+    heapNext = heapGrow(chunk);
+    if (!heapNext)
       return 0;
-    heapNext = heapTop;
     heapChunkLeft = chunk;
-    heapTop += chunk + kPage;
   }
   uint64_t at = heapNext;
   heapNext += rounded;
@@ -407,6 +447,8 @@ void WinEnvironment::api(uint64_t addr) {
   }
   ++apiCalls;
   const std::string full = it->second;
+  if (onCall)
+    onCall(full);
   StringRef fn = StringRef(full).rsplit('!').second;
   if (fn.empty())
     fn = full;
@@ -520,13 +562,13 @@ void WinEnvironment::api(uint64_t addr) {
     log += formatv("({0:x}, {1:x}, {2:x})", a1, a2, a3).str();
   } else if (fn == "VirtualAlloc") {
     uint64_t size = (a2 + kPage - 1) & ~(kPage - 1);
-    uint64_t at = a1 ? (a1 & ~(kPage - 1)) : heapTop;
-    if (!map(at, size) && !a1) {
+    uint64_t at = a1 ? (a1 & ~(kPage - 1)) : heapGrow(size);
+    if (!at) {
       stop("VirtualAlloc failed");
       return;
     }
-    if (!a1)
-      heapTop += size + kPage;
+    if (a1)
+      map(at, size); // unless it is mapped already
     ret = at;
     log += formatv("({0:x}, {1:x}) = {2:x}", a1, a2, at).str();
   } else if (fn == "VirtualFree" || fn == "CloseHandle" ||
@@ -1014,7 +1056,8 @@ void WinEnvironment::api(uint64_t addr) {
         uc_mem_write(uc, dst + 2 * i, &out[i], 2);
     ret = out.size();
   } else if (fn == "ExitProcess" || fn == "TerminateProcess") {
-    apiLog.push_back(log);
+    uint64_t code = uint32_t(fn == "ExitProcess" ? a1 : a2);
+    apiLog.push_back(log + formatv("({0:x})", code).str());
     stop("the program exited (" + fn.str() + ")");
     return;
   } else {
