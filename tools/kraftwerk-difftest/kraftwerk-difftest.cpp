@@ -36,6 +36,7 @@
 #include "kraftwerk/Support/BinaryImage.h"
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
+#include "kraftwerk/Emu/WideReturns.h"
 #include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Target/X86/Passes.h"
@@ -437,6 +438,8 @@ public:
     // A CPU with BMI1/LZCNT/POPCNT, so tzcnt/lzcnt are not bsf/bsr.
     if (uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL) != UC_ERR_OK)
       return fail("cannot select the unicorn CPU model");
+    if (!wideReturns.attach(uc, mode32))
+      return fail("cannot add a unicorn hook");
     for (const auto &seg : image.segments()) {
       uint64_t lo = seg.addr & ~(kPage - 1);
       uint64_t hi = (seg.addr + seg.bytes.size() + kPage - 1) & ~(kPage - 1);
@@ -631,6 +634,7 @@ public:
     const uint64_t until = kReturnAddr;
     std::memcpy(reinterpret_cast<void *>(rsp), &until, 8);
     uc_err e = uc_emu_start(uc, target, until, 0, maxInsns);
+    wideReturns.finish();
     uint64_t pc = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &pc);
     std::memcpy(reinterpret_cast<void *>(rsp), &retAddr, 8);
@@ -691,6 +695,7 @@ public:
     uint32_t retAddr = *reinterpret_cast<uint32_t *>(esp);
     envStop.clear();
     uc_err e = uc_emu_start(uc, target, retAddr, 0, maxInsns);
+    wideReturns.finish();
     uint64_t pc = 0;
     uc_reg_read(uc, UC_X86_REG_EIP, &pc);
     if (bridgeError.empty() &&
@@ -929,6 +934,7 @@ public:
               traceOut.get(), 1, 0);
       }
       uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, maxInsns);
+      wideReturns.finish();
       if (traceHook)
         uc_hook_del(uc, traceHook);
       traceOut.reset();
@@ -1333,6 +1339,7 @@ private:
   std::vector<Region> regions;
   uint64_t stack = 0, scratch = 0;
   std::string err;
+  WideReturns wideReturns;
   std::unique_ptr<WinEnvironment> env;
   bool windows = false;
   std::string envStop, bridgeError, referenceStop;

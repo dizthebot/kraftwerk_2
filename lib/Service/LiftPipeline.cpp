@@ -1080,8 +1080,6 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       llvm::errs() << "sig-unknown " << fn.getSymName() << " " << why << "\n";
     }
     bool incompleteSummary = s && !s->complete;
-    if (incompleteSummary && !allowIncomplete)
-      s.reset();
     if (key || !label.empty()) {
       std::string how = (s && s->complete)
                             ? s->prototype(conv) + " (" + s->source + ")"
@@ -1091,6 +1089,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
                                   : std::string("unknown: all argument registers");
       sig.callees[key] = (label.empty() ? "" : label + ": ") + how;
     }
+    if (incompleteSummary && !allowIncomplete)
+      s.reset();
     return s;
   };
 

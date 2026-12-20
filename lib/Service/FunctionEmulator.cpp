@@ -2,6 +2,7 @@
 
 #include "kraftwerk/Service/FunctionEmulator.h"
 
+#include "kraftwerk/Emu/WideReturns.h"
 #include "kraftwerk/Emu/WinEnvironment.h"
 
 #include "llvm/Support/FormatVariadic.h"
@@ -38,6 +39,7 @@ struct Runner {
   const BinaryImage &image;
   const EmulateRequest &req;
   uc_engine *uc = nullptr;
+  WideReturns wideReturns;
   std::unique_ptr<WinEnvironment> env;
   EmulateResult res;
   std::map<uint64_t, uint64_t> writes; // addr -> end, merged later
@@ -170,6 +172,7 @@ struct Runner {
         return llvm::createStringError("unknown register " + name);
     }
 
+    wideReturns.attach(uc);
     uc_hook h;
     uc_hook_add(uc, &h, UC_HOOK_BLOCK, (void *)&Runner::onBlock, this, 1, 0);
     uc_hook_add(uc, &h, UC_HOOK_MEM_WRITE, (void *)&Runner::onWrite, this, 1,
@@ -265,6 +268,7 @@ service::emulateFunction(const BinaryImage &image, const EmulateRequest &req) {
   if (llvm::Error e = r.setup())
     return std::move(e);
   uc_err err = uc_emu_start(r.uc, req.addr, req.stopAt, 0, req.maxInstructions);
+  r.wideReturns.finish();
   if (r.res.stopReason.empty()) {
     uint64_t rip = r.reg(UC_X86_REG_RIP);
     if (req.stopAt && rip == req.stopAt)

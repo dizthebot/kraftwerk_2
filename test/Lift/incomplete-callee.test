@@ -1,0 +1,6 @@
+# The C view of a function that calls one whose lift is incomplete (this
+# crashed: the callee's summary was read after it was dropped).
+# RUN: clang -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/incomplete-callee.s -o %t
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"outer","view":"c","abi":"sysv","resolve":true}' | FileCheck %s
+# CHECK: uint64_t outer(
+# CHECK: helper(

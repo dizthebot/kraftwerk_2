@@ -733,7 +733,9 @@ unpacking, Studio view.
 - What is left, 22 functions: loads or jumps through context slots forgotten after a store through an unknown address, store addresses neither rule nor prover recognizes, and time (crc32 and the xorshift: minutes; the cost is in junk kept as decisions). `KRAFTWERK_VM_TRACE=1` shows where each stops.
 - A proof can be ahead of the folding: if a jump target is proved constant, a later branch on the same fact must be decided too, or the impossible side is evaluated and runs into garbage. Equal operands therefore fold by value number everywhere (evaluation, `CondSubst`, `simplerStep`).
 - Tests: `Lift/vm-context.test` with `Inputs/vm/context.S`, one program per rule.
-- Found, not fixed: Unicorn sign-extends the operand of `ret imm16`, CPUs zero-extend it. `kraftwerk-difftest` reports an rsp 0x10000 apart for operands of 0x8000 and more, and the lifted code is right. Three functions of one protector's builds fail for this. Three more fail there ("faulted", an invalid write) and one times out; not looked into.
+- Unicorn sign-extends the operand of `ret imm16`, CPUs zero-extend it (rsp 0x10000 apart for operands of 0x8000 and more, which some protectors use). `WideReturns` (`lib/Emu`) corrects it in the checker, the loader emulator and the function emulator; attach it to every new x86 emulator. Test: `Lift/wide-return.test`.
+- `--abi` trusts every call to keep the callee-saved registers. One protector moves instructions of the function (`mov rbx, rcx`) into helpers reached by calls, so its functions lift wrongly with `--abi` and correctly without: in a sweep, compare such failures without `--abi` first. Open: not trusting calls to local functions that are seen to change such registers, or that do not lift completely.
+- The C view crashed on functions that call an incompletely lifted one (`calleeSummary` in LiftPipeline.cpp read a summary after dropping it). Test: `Lift/incomplete-callee.test`.
 
 ## Virtual flags in memory, the newer VM version (2026-12-20)
 

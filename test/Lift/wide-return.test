@@ -1,0 +1,13 @@
+# `ret imm16` zero-extends its operand; the emulator the lifted code is
+# compared with does not and is corrected (WideReturns).
+# RUN: clang -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/wide-return.s -o %t
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=20 --func=wide --func=narrow --func=through --func=caller 2>&1 | FileCheck %s
+# CHECK: PASS wide (20 trials)
+# CHECK: PASS narrow (20 trials)
+# CHECK: PASS through (20 trials)
+# CHECK: PASS caller (20 trials)
+
+# RUN: kraftwerk-lift %t --func=through --resolve -O --abi=sysv --emit=mach | FileCheck %s --check-prefix=THROUGH
+# THROUGH: %[[SP:.*]] = arith.addi %arg4, %c-32760_i64
+# THROUGH: %[[K:.*]] = arith.subi %arg4, %[[SP]]
+# THROUGH: return %[[K]],

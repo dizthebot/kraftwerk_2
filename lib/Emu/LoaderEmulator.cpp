@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Emu/LoaderEmulator.h"
+#include "kraftwerk/Emu/WideReturns.h"
 #include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
@@ -42,6 +43,7 @@ struct Emulator {
   const BinaryImage &image;
   const EmulateOptions &opts;
   uc_engine *uc = nullptr;
+  WideReturns wideReturns;
   std::unique_ptr<WinEnvironment> env;
   LoaderRun run;
   std::set<unsigned> executedSegments;
@@ -119,6 +121,7 @@ struct Emulator {
       uc_mem_write(uc, slot, &t, 8);
     }
 
+    wideReturns.attach(uc);
     uc_hook h;
     uc_hook_add(uc, &h, UC_HOOK_BLOCK, (void *)&Emulator::onBlock, this, 1,
                 0);
@@ -268,6 +271,7 @@ Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &image,
     return std::move(err);
   uc_err err = uc_emu_start(e.uc, image.entryPoint(), opts.stopAt, 0,
                             opts.maxInstructions);
+  e.wideReturns.finish();
   if (e.run.stopReason.empty()) {
     if (opts.stopAt && e.reg(UC_X86_REG_RIP) == opts.stopAt) {
       e.run.stopReason = formatv("reached {0:x}", opts.stopAt).str();

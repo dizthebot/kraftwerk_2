@@ -1,8 +1,9 @@
-set(LLVM_OPTIONAL_SOURCES LoaderEmulator.cpp LoaderRun.cpp WinEnvironment.cpp NoUnicorn.cpp)
+set(LLVM_OPTIONAL_SOURCES LoaderEmulator.cpp LoaderRun.cpp WideReturns.cpp WinEnvironment.cpp NoUnicorn.cpp)
 if(KRAFTWERK_HAVE_UNICORN)
   add_mlir_library(KraftwerkEmu
     LoaderEmulator.cpp
     LoaderRun.cpp
+    WideReturns.cpp
     WinEnvironment.cpp
 
     LINK_LIBS PUBLIC
