@@ -54,14 +54,14 @@
 # calls through A32 PLT entries named after their imports.
 # RUN: clang --target=armv7a-linux-androideabi21 -mthumb -mfloat-abi=soft -O2 -fPIC -shared -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/abi/tail.c -o %t.abi.so
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"tablecall","view":"c"}' | FileCheck %s --check-prefix=ATAIL
-# ATAIL: C signature: i32 tablecall(r0, r1, r2, r3)
-# ATAIL: uint32_t ret = (*(void (*)())(uint64_t)(t2 & 0xfffffffe))(t1, 7,
+# ATAIL: C signature: i32 tablecall(r0){{$}}
+# ATAIL: uint32_t ret = (*(uint32_t (*)(uint64_t, uint64_t, uint64_t))(uint64_t)(t2 & 0xfffffffe))(t1, 7,
 # ATAIL: 0 unresolved jumps
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"checked","view":"c"}' | FileCheck %s --check-prefix=ANORET
 # ANORET: abort();
 # ANORET: 0 unresolved jumps, 0 stubs
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"divs","view":"c"}' | FileCheck %s --check-prefix=AEABI
-# AEABI: uint32_t ret = __aeabi_idiv(r0, r1);
+# AEABI: int ret = __aeabi_idiv(r0, r1);
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"l64","view":"c"}' | FileCheck %s --check-prefix=LDIV
 # LDIV: C signature: i64 l64(r0, r1, r2, r3)
 # LDIV: __aeabi_ldivmod(((uint64_t)r1 << 32) | (uint64_t)r0, ((uint64_t)r3 << 32) | (uint64_t)r2)
@@ -73,7 +73,7 @@
 
 # Records returned through a pointer in r0 (ldiv_t is 8 bytes on ARM).
 # RUN: kraftwerk-server %t.abi.so --tool=lift --tool-args='{"addr":"useldiv","view":"c"}' | FileCheck %s --check-prefix=REC
-# REC: ldiv(t{{[0-9]+}}, r0, r1);
+# REC: ldiv(buf_{{[0-9a-f]+}}, r0, r1);
 
 # Hard float (AAPCS-VFP, chosen from the ELF header's EF_ARM_ABI_FLOAT_HARD):
 # exact against Unicorn with the VFP result registers compared, and typed C
@@ -97,4 +97,4 @@
 # RUN: kraftwerk-server %t.proto.so --tool=lift --tool-args='{"addr":"_Z3mixixii","view":"c"}' | FileCheck %s --check-prefix=PROTO
 # PROTO: C signature: i32 _Z3mixixii(r0, r2, int, int)
 # PROTO: uint32_t mix(int r0, long long r2, int arg1, int arg2) {
-# PROTO-NEXT: return fshl32((uint32_t)(r2 >> 32), (uint32_t)r2, 29) + (uint32_t)r0 + arg2 * arg1;
+# PROTO-NEXT: return fshl32((uint32_t)(r2 >> 32), (uint32_t)r2, 29) + r0 + arg2 * arg1;
