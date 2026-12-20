@@ -1,0 +1,299 @@
+// A virtual machine whose context is a writable global, not on the stack:
+// the virtual registers, the spilled stack pointer and flags live there.
+.intel_syntax noprefix
+
+.section .rodata
+.balign 8
+handlers:
+  .quad h_x, h_y, h_add, h_exit, h_slot, h_ones, h_wide, h_copy, h_paths
+  .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same
+code_plain:  .byte 0, 1, 2, 3            // x + y
+code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
+code_ones:   .byte 0, 1, 5, 2, 3
+code_wide:   .byte 0, 1, 6, 2, 3
+code_copy:   .byte 0, 1, 7, 2, 3
+code_paths:  .byte 0, 1, 8, 2, 3
+code_hidden: .byte 0, 1, 9, 2, 3
+code_narrow: .byte 0, 1, 10, 2, 3
+code_many:   .byte 0, 1, 11, 2, 3
+code_same:   .byte 0, 1, 12, 13, 14, 2, 3
+
+.bss
+.balign 16
+context:
+  .zero 256
+.set c_sp, 0          // rsp at entry
+.set c_vsp, 8         // the virtual stack pointer, an address in the frame
+.set c_x, 16
+.set c_y, 24
+.set c_slots, 32      // 4 slots
+.set c_flag, 96
+.set c_junk, 104
+
+.text
+.macro program name, code
+.globl \name
+.type \name, @function
+\name:
+  lea r10, [rip + context]
+  mov qword ptr [r10 + c_sp], rsp
+  mov qword ptr [r10 + c_x], rdi
+  mov qword ptr [r10 + c_y], rsi
+  mov qword ptr [r10 + c_junk], rdx
+  sub rsp, 128
+  lea rax, [rsp + 128]
+  mov qword ptr [r10 + c_vsp], rax
+  lea r11, [rip + \code]
+  jmp dispatch
+.endm
+program ctx_plain, code_plain
+program ctx_slot, code_slot
+program ctx_ones, code_ones
+program ctx_wide, code_wide
+program ctx_copy, code_copy
+program ctx_paths, code_paths
+program ctx_hidden, code_hidden
+program ctx_narrow, code_narrow
+program ctx_many, code_many
+program ctx_same, code_same
+
+// After the virtual machine: a function finds the frame by the context and
+// writes to it.
+.globl ctx_escape
+.type ctx_escape, @function
+ctx_escape:
+  push rsi
+  lea rax, [rip + 1f]
+  push rax
+  lea r10, [rip + context]
+  mov qword ptr [r10 + c_sp], rsp
+  mov qword ptr [r10 + c_x], rdi
+  mov qword ptr [r10 + c_y], rsi
+  sub rsp, 128
+  lea rax, [rsp + 128]
+  mov qword ptr [r10 + c_vsp], rax
+  lea r11, [rip + code_plain]
+  jmp dispatch
+1:
+  call poke
+  pop rax
+  ret
+.size ctx_escape, . - ctx_escape
+.globl poke
+.type poke, @function
+poke:
+  mov rax, qword ptr [rip + context + c_sp]
+  add qword ptr [rax + 8], 5
+  ret
+.size poke, . - poke
+
+dispatch:
+  movzx eax, byte ptr [r11]
+  inc r11
+  lea rdx, [rip + handlers]
+  jmp qword ptr [rdx + 8 * rax]
+
+.macro vpush reg
+  mov r9, qword ptr [r10 + c_vsp]
+  sub r9, 8
+  mov qword ptr [r9], \reg
+  mov qword ptr [r10 + c_vsp], r9
+.endm
+.macro vpop reg
+  mov r9, qword ptr [r10 + c_vsp]
+  mov \reg, qword ptr [r9]
+  add r9, 8
+  mov qword ptr [r10 + c_vsp], r9
+.endm
+
+h_x:
+  mov rax, qword ptr [r10 + c_x]
+  vpush rax
+  jmp dispatch
+h_y:
+  mov rax, qword ptr [r10 + c_y]
+  vpush rax
+  jmp dispatch
+h_add:
+  vpop rax
+  vpop rcx
+  add rax, rcx
+  vpush rax
+  jmp dispatch
+h_exit:
+  vpop rax
+  mov rsp, qword ptr [r10 + c_sp]
+  ret
+
+// Junk chooses the slot: written there, read back from there.
+h_slot:
+  vpop rax
+  mov rcx, qword ptr [r10 + c_junk]
+  mov r8d, 8
+  xor edx, edx
+  test cl, 4
+  cmovne rdx, r8
+  mov r8d, 16
+  test cl, 2
+  cmovne rdx, r8
+  mov qword ptr [r10 + rdx + c_slots], rax
+  mov r8, qword ptr [r10 + rdx + c_slots]
+  vpush r8
+  jmp dispatch
+
+// A flag of -1, 0 or 1 set in branches says which slot has the value.
+h_ones:
+  vpop rax
+  mov byte ptr [r10 + c_flag], 0
+  test byte ptr [r10 + c_junk], 1
+  je 1f
+  mov byte ptr [r10 + c_flag], -1
+  jmp 2f
+1:
+  test byte ptr [r10 + c_junk], 8
+  je 2f
+  mov byte ptr [r10 + c_flag], 1
+2:
+  cmp byte ptr [r10 + c_flag], -1
+  jne 3f
+  mov qword ptr [r10 + c_slots], rax
+  jmp 4f
+3:
+  mov qword ptr [r10 + c_slots + 8], rax
+4:
+  xor ecx, ecx
+  cmp byte ptr [r10 + c_flag], -1
+  je 5f
+  mov rcx, qword ptr [r10 + c_slots + 8]
+  jmp 6f
+5:
+  mov rcx, qword ptr [r10 + c_slots]
+6:
+  vpush rcx
+  jmp dispatch
+
+// An address in the frame goes to one of two slots.
+h_wide:
+  mov rax, qword ptr [r10 + c_vsp]
+  test byte ptr [r10 + c_junk], 16
+  je 1f
+  mov qword ptr [r10 + c_slots], rax
+  mov qword ptr [r10 + c_slots + 8], 0
+  jmp 2f
+1:
+  mov qword ptr [r10 + c_slots], rax
+  mov qword ptr [r10 + c_slots + 8], 1
+2:
+  mov rax, qword ptr [r10 + c_slots]
+  mov rcx, qword ptr [rax]
+  mov qword ptr [rax], rcx
+  jmp dispatch
+
+// The virtual stack moves down by a copy from its end.
+h_copy:
+  mov rsi, qword ptr [r10 + c_vsp]
+  lea rdi, [rsi - 32]
+  mov qword ptr [r10 + c_vsp], rdi
+  add rsi, 15
+  add rdi, 15
+  mov ecx, 16
+  std
+  rep movsb
+  cld
+  jmp dispatch
+
+// Two ways through code in pieces that jump to each other.
+h_paths:
+  mov rcx, qword ptr [r10 + c_junk]
+  test cl, 32
+  je 1f
+  xor ecx, 0x1234
+  lea rax, [rip + piece_a]
+  jmp rax
+1:
+  add ecx, 0x77
+  lea rax, [rip + piece_b]
+  jmp rax
+.balign 16
+piece_a:
+  mov dword ptr [r10 + c_slots], ecx
+  lea rax, [rip + piece_c]
+  push rax
+  ret
+.balign 16
+piece_b:
+  rol ecx, 3
+  mov dword ptr [r10 + c_slots], ecx
+  lea rax, [rip + piece_d]
+  jmp rax
+.balign 16
+piece_c:
+  xor ecx, ecx
+  lea rax, [rip + dispatch]
+  jmp rax
+.balign 16
+piece_d:
+  lea rax, [rip + piece_c]
+  jmp rax
+
+// The address of the top as the sum of what it shares with junk and not.
+h_hidden:
+  mov rax, qword ptr [r10 + c_vsp]
+  mov rcx, qword ptr [r10 + c_junk]
+  mov rdx, rax
+  xor rdx, rcx
+  and rcx, rax
+  lea rdx, [rdx + 2 * rcx]
+  sub rdx, qword ptr [r10 + c_junk]
+  mov rcx, qword ptr [rdx]
+  not rcx
+  not rcx
+  mov qword ptr [rdx], rcx
+  jmp dispatch
+
+// A byte of a stack address in the context; its low bits are fixed.
+h_narrow:
+  mov rax, qword ptr [r10 + c_sp]
+  mov byte ptr [r10 + c_flag], al
+  movzx ecx, byte ptr [r10 + c_flag]
+  and ecx, 7
+  add r11, rcx
+  jmp dispatch
+
+// Many more branches than a piece of lifted code has blocks.
+h_many:
+  mov dword ptr [r10 + c_flag], 0
+  mov r8, qword ptr [r10 + c_junk]
+.rept 120
+  ror r8, 1
+  test r8b, 1
+  je 1f
+  inc dword ptr [r10 + c_flag]
+1:
+.endr
+  mov ecx, dword ptr [r10 + c_flag]
+  mov dword ptr [r10 + c_slots], ecx
+  jmp dispatch
+
+// x - x is never anything but 0, also with x computed twice (in handlers of
+// their own) and the difference written with complements.
+h_one:
+  mov rax, qword ptr [r10 + c_x]
+  shr rax, 8
+  mov qword ptr [r10 + c_slots], rax
+  jmp dispatch
+h_two:
+  mov rax, qword ptr [r10 + c_x]
+  shr rax, 8
+  mov qword ptr [r10 + c_slots + 8], rax
+  jmp dispatch
+h_same:
+  mov edx, dword ptr [r10 + c_slots]
+  not edx
+  add edx, dword ptr [r10 + c_slots + 8]
+  not edx
+  test edx, edx
+  jne 1f
+  jmp dispatch
+1:
+  ud2

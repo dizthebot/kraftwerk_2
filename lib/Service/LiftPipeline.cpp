@@ -6132,6 +6132,8 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     if (conv)
       dvo.resolve.stack.convention = *conv;
 #ifdef KRAFTWERK_HAVE_SIMBA
+    // Addresses and jump targets behind obfuscated arithmetic.
+    dvo.resolve.proveConstantValue = mba::proveConstantValue;
     if (req.mba)
       dvo.resolve.proveCondition = mba::proveConstantCondition;
 #endif

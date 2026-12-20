@@ -806,6 +806,8 @@ int main(int argc, char **argv) {
       if (auto c = kraftwerk::common::parseConvention(conv))
         dvo.resolve.stack.convention = *c;
 #ifdef KRAFTWERK_HAVE_SIMBA
+      // Addresses and jump targets behind obfuscated arithmetic.
+      dvo.resolve.proveConstantValue = kraftwerk::mba::proveConstantValue;
       if (mbaSimplify)
         dvo.resolve.proveCondition = kraftwerk::mba::proveConstantCondition;
 #endif

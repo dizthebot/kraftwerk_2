@@ -118,6 +118,9 @@ public:
                      mode32 ? ZYDIS_STACK_WIDTH_32 : ZYDIS_STACK_WIDTH_64);
     ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
   }
+  /// LiftOptions::stringsDown.
+  std::optional<bool> stringsDown;
+
   X86FrontEnd(const BinaryImage &image)
       : X86FrontEnd(image.arch() == BinaryImage::Arch::X86_32) {
     img = &image;
@@ -134,6 +137,22 @@ public:
   void emitStateWrapper(ModuleOp module, func::FuncOp fn) override;
 
 private:
+  /// Makes one string instruction, just lifted, count down: its semantics
+  /// add the width of an element to rsi and rdi.
+  void countDown(const Insn &in, OpBuilder &b, Location loc,
+                 MachineState &state, Value oldSi, Value oldDi) {
+    if (!stringsDown.value_or(false) ||
+        in.insn.meta.category != ZYDIS_CATEGORY_STRINGOP)
+      return;
+    for (auto [reg, old] : {std::pair(Reg::RSI, oldSi), {Reg::RDI, oldDi}}) {
+      Value &now = state.gpr[unsigned(reg)];
+      if (now == old)
+        continue;
+      Value step = arith::SubIOp::create(b, loc, now, old);
+      now = arith::SubIOp::create(b, loc, old, step);
+    }
+  }
+
   Status emitRepString(common::LiftContext &ctx, const Insn &in,
                        MachineState &state, SemBuilder &sb, std::string &err);
 
@@ -318,6 +337,8 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
   sb.mode32 = mode32;
   if (in.isRepString())
     return emitRepString(ctx, in, state, sb, err);
+  const Value oldSi = state.gpr[unsigned(Reg::RSI)],
+              oldDi = state.gpr[unsigned(Reg::RDI)];
   sb.begin(addr, in.insn, in.ops, loc);
   bool sysInt = in.insn.mnemonic == ZYDIS_MNEMONIC_INT && !in.isFastFail();
   // `call $+5`: a push of the return address, not a call (i386 PIC's
@@ -422,7 +443,33 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
     flat.assign(out.begin(), out.end());
     return Status::Ok;
   }
-  if (mode32 && SemBuilder::isX87(in.insn.mnemonic)) {
+  std::optional<bool> newDown; // an instruction that sets the direction
+  if (stringsDown) {
+    switch (in.insn.mnemonic) {
+    case ZYDIS_MNEMONIC_STD:
+      newDown = true;
+      break;
+    case ZYDIS_MNEMONIC_CLD:
+    case ZYDIS_MNEMONIC_POPF:
+    case ZYDIS_MNEMONIC_POPFD:
+    case ZYDIS_MNEMONIC_POPFQ:
+      newDown = false; // the flags pushed are those with it clear, see below
+      break;
+    case ZYDIS_MNEMONIC_PUSHF:
+    case ZYDIS_MNEMONIC_PUSHFD:
+    case ZYDIS_MNEMONIC_PUSHFQ:
+      if (*stringsDown)
+        return Status::NoSemantics; // pushes it as clear
+      break;
+    default:
+      break;
+    }
+    if (newDown == stringsDown)
+      newDown.reset();
+  }
+  if (in.insn.mnemonic == ZYDIS_MNEMONIC_STD && stringsDown) {
+    // nothing but the direction
+  } else if (mode32 && SemBuilder::isX87(in.insn.mnemonic)) {
     if (!sb.x87())
       return Status::NoSemantics;
   } else if (sysInt || unsupportedEvex(in) ||
@@ -442,9 +489,17 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
     err = sb.error();
     return Status::Failed;
   }
+  countDown(in, b, loc, state, oldSi, oldDi);
   term = sb.terminator();
   auto out = state.flatten();
   flat.assign(out.begin(), out.end());
+  if (newDown) {
+    Value next = arith::ConstantOp::create(
+        b, loc, b.getI64Type(), b.getI64IntegerAttr(int64_t(in.next())));
+    auto jump = mach::JumpIndirectOp::create(b, loc, next, flat);
+    jump->setAttr("kraftwerk.down", b.getBoolAttr(*newDown));
+    return Status::Done;
+  }
   return Status::Ok;
 }
 
@@ -481,6 +536,8 @@ X86FrontEnd::emitRepString(common::LiftContext &ctx, const Insn &in,
 
   b.setInsertionPointToEnd(body);
   state = MachineState::fromRange(body->getArguments());
+  const Value oldSi = state.gpr[unsigned(Reg::RSI)],
+              oldDi = state.gpr[unsigned(Reg::RDI)];
   sb.begin(in.addr, in.insn, in.ops, loc);
   if (!liftInstruction(sb, in.insn.mnemonic)) {
     err = "no semantics for '" + in.text + "'";
@@ -490,6 +547,7 @@ X86FrontEnd::emitRepString(common::LiftContext &ctx, const Insn &in,
     err = "cannot lift '" + in.text + "': " + sb.error();
     return Status::Error;
   }
+  countDown(in, b, loc, state, oldSi, oldDi);
   Value one = arith::ConstantOp::create(b, loc, i64, b.getI64IntegerAttr(1));
   Value rcx = arith::SubIOp::create(b, loc, state.gpr[rcxIdx], one);
   state.gpr[rcxIdx] = rcx;
@@ -584,6 +642,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunction(ModuleOp module,
                                                  StringRef name,
                                                  const LiftOptions &options) {
   X86FrontEnd fe(image);
+  fe.stringsDown = options.stringsDown;
   auto fn = common::liftFunction(fe, module, image, entry, name, options);
   if (succeeded(fn)) {
     fn->walk([&](mach::CallOp call) {

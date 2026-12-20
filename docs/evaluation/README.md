@@ -59,11 +59,13 @@ valid and malformed serials. The two that call the recursive `mix`, and `mix`
 itself, rest on one stated assumption: that the virtual machine behaves the
 same deeper in the stack. Most take a few seconds; the slowest (3.12.0) are
 `expected_serial` with about 50 s and `check_license` with about two minutes.
-No function of the other builds devirtualizes yet. Where they stop:
+Of the Code Virtualizer builds, 56 of 78 functions devirtualize (Tiger 20,
+Dolphin 20, Fish 16 of 26 each), with the same check on random inputs and no
+mismatch. Where the rest stops:
 
 | Protector | Where it stops |
 |---|---|
-| Code Virtualizer (Tiger, Fish, Dolphin) | "a stack address escapes into memory" (the VM context keeps stack pointers in memory) |
+| Code Virtualizer (Tiger, Fish, Dolphin) | loads, stores and jumps through slots of the VM context that are no longer known after a store through an unknown address (mostly the crackme); crc32 and the xorshift run out of time |
 | Enigma Protector | VM is in packed sections. `--emulate-loader` runs the unpacker through 5910 Windows API calls, then stops where it opens its own executable (needs emulated file APIs serving the image) |
 
 ### Not evaluated
@@ -74,6 +76,7 @@ No function of the other builds devirtualizes yet. Where they stop:
 
 ### Open work
 
-1. Stack pointers in the VM context (the first row of the table above).
+1. The remaining VM context accesses and the time junk costs (the first row of
+   the table above).
 2. Emulated file APIs that serve the image's own bytes.
 3. Function mapping for recompiled builds.

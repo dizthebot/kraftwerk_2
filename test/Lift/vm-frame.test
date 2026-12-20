@@ -29,7 +29,7 @@
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_min","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=MIN
 # MIN: return (rsi + 1 + smin64(rdi, rsi)) * 3;
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_once","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ONCE
-# ONCE: return (int64_t)rdi < 0xa ? rsi : rdi;
+# ONCE: return (int64_t)rdi > 9 ? rdi : rsi;
 
 # Both of it in a loop: registers first written inside it are its variables.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_last","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LAST

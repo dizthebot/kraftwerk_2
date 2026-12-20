@@ -87,6 +87,17 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   through an unknown address ends both the remembered bytes and the
   assumptions. With `--snapshot` the image is a dump, so "initial" means the
   dumped state.
+- A context in a writable global: a stack address stored at a constant address
+  is remembered as one, so a virtual stack pointer kept there is followed like
+  one in a register. A function called later may find the frame through it: the
+  frame counts as escaped then. Both sides of a branch may store (what differs
+  is merged per slot), and an address that is one of a few slots reads or
+  writes each of them. A load or store whose address is none of that is proved
+  to be a constant, or a constant above the stack pointer, or refused.
+- Selects are ordered decision diagrams: conditions come in one order on every
+  path and equal sides are one value. What is the same whichever way junk
+  decided is recognized by that. Diagrams that get too large are left as plain
+  selects.
 - `vm.insn` marks dispatches through a table indexed by a fetched byte.
   `opcode` is that byte as fetched (before decoding, for encrypted
   bytecode). A handler the compiler moved out of the table into a compare

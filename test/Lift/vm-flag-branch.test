@@ -16,9 +16,9 @@
 # DIFF: PASS vm_either (200 trials)
 # DIFF: PASS vm_junk (200 trials)
 
-# A pointer into the frame put together from halves would write a slot the
-# evaluation tracks; a half in a global could come back as a pointer.
+# A pointer into the frame put together from halves is still one; a half in a
+# global that is not read again does no harm.
 # RUN: kraftwerk-lift %t --func=vm_alias --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=ALIAS
-# ALIAS: vm_alias: not devirtualized: a store through an untracked address
+# ALIAS: vm_alias: devirtualized
 # RUN: kraftwerk-lift %t --func=vm_leak --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=LEAK
-# LEAK: vm_leak: not devirtualized: a stack address escapes into memory
+# LEAK: vm_leak: devirtualized

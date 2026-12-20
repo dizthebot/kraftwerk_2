@@ -49,6 +49,11 @@ public:
 
 private:
   LogicalResult discover(uint64_t entry);
+  /// With LiftOptions::maxBlocks: looks further, and then discovers the code
+  /// up to the first point behind so many blocks where all paths join.
+  LogicalResult discoverPiece(uint64_t entry);
+  unsigned blockLimit = 0;        // 0: none
+  std::optional<uint64_t> cutAt;  // not followed
   /// False if no return is reachable from `entry` (following direct
   /// branches, and calls that return). Indirect jumps count as returning.
   bool returns(uint64_t entry, unsigned depth = 0);
@@ -227,15 +232,81 @@ static Value splitSelect(Block *block, Operation *before) {
   return cond;
 }
 
+LogicalResult FunctionLifter::discoverPiece(uint64_t entry) {
+  constexpr unsigned kLookAhead = 8;
+  auto restart = [&] {
+    insns.clear();
+    leaders.clear();
+    noReturnCalls.clear();
+    trapStubs.clear();
+    skipped.clear();
+    beyond.clear();
+    untakenOnly.clear();
+  };
+  blockLimit = opts.maxBlocks * kLookAhead;
+  if (failed(discover(entry)))
+    return failure();
+
+  std::map<uint64_t, SmallVector<uint64_t, 2>> successors;
+  for (uint64_t leader : leaders) {
+    auto &out = successors[leader];
+    for (auto it = insns.find(leader); it != insns.end();) {
+      const InsnInfo &in = it->second;
+      if (in.isTerminator()) {
+        if (auto t = in.directTarget())
+          out.push_back(*t);
+        if (in.flow == InsnInfo::Flow::CondJump)
+          out.push_back(in.next());
+        break;
+      }
+      if (leaders.count(in.next())) {
+        out.push_back(in.next());
+        break;
+      }
+      it = insns.find(in.next());
+    }
+  }
+  // The blocks on the way to `join` (none: all); nullopt if some path leads
+  // out of what was looked at.
+  auto before = [&](std::optional<uint64_t> join) -> std::optional<size_t> {
+    std::set<uint64_t> seen{entry};
+    SmallVector<uint64_t> work{entry};
+    while (!work.empty()) {
+      uint64_t at = work.pop_back_val();
+      if (beyond.count(at))
+        return std::nullopt;
+      for (uint64_t next : successors[at])
+        if (next != join && seen.insert(next).second)
+          work.push_back(next);
+    }
+    return seen.size();
+  };
+  std::optional<size_t> all = before(std::nullopt), best;
+  for (auto &[at, next] : successors) {
+    if (at == entry || beyond.count(at))
+      continue;
+    auto n = before(at);
+    if (n && *n >= opts.maxBlocks && (!all || *n < *all) && (!best || *n < *best)) {
+      best = n;
+      cutAt = at;
+    }
+  }
+  if (!best && all)
+    return success();
+  restart();
+  blockLimit = best ? 0 : opts.maxBlocks;
+  return discover(entry);
+}
+
 LogicalResult FunctionLifter::discover(uint64_t entry) {
   SmallVector<uint64_t> work{entry};
   leaders.insert(entry);
   unsigned walked = 0;
   while (!work.empty()) {
-    uint64_t addr = opts.maxBlocks ? work.front() : work.back();
-    if (opts.maxBlocks) {
+    uint64_t addr = blockLimit ? work.front() : work.back();
+    if (blockLimit) {
       work.erase(work.begin());
-      if (walked++ >= opts.maxBlocks && !insns.count(addr)) {
+      if (walked++ >= blockLimit && !insns.count(addr)) {
         skipped.insert(addr);
         beyond[addr] = entry;
         continue;
@@ -246,6 +317,12 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
     while (true) {
       if (insns.count(addr) || trapStubs.count(addr))
         break;
+      if (cutAt == addr) {
+        leaders.insert(addr);
+        skipped.insert(addr);
+        beyond[addr] = entry;
+        break;
+      }
       if (insns.size() >= opts.maxInstructions)
         return error(addr, "instruction limit reached");
       InsnInfo info;
@@ -344,11 +421,14 @@ void FunctionLifter::emitStub(uint64_t addr, Block *block) {
   }
   Value target = arith::ConstantOp::create(b, loc, b.getI64Type(),
                                            b.getI64IntegerAttr(int64_t(addr)));
-  mach::JumpIndirectOp::create(b, loc, target, block->getArguments());
+  auto jump =
+      mach::JumpIndirectOp::create(b, loc, target, block->getArguments());
+  if (cut != beyond.end())
+    jump->setAttr("kraftwerk.cut", b.getUnitAttr());
 }
 
 FailureOr<func::FuncOp> FunctionLifter::lift(uint64_t entry, StringRef name) {
-  if (failed(discover(entry)))
+  if (failed(opts.maxBlocks ? discoverPiece(entry) : discover(entry)))
     return failure();
 
   MLIRContext *ctx = module.getContext();

@@ -1,0 +1,77 @@
+# A virtual machine that keeps its context in a writable global: registers, the
+# spilled stack pointer, flags. What is stored there is followed like the frame.
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/context.S -o %t
+
+# The virtual stack pointer comes out of the context.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_plain","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PLAIN
+# PLAIN-NOT: if (
+# PLAIN: {{^ *}}return rsi + rdi;
+
+# Junk input decides which slot a value goes through.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_slot","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SLOT
+# SLOT-NOT: if (
+# SLOT: {{^ *}}return rsi + rdi;
+
+# The same with a flag of -1, 0 or 1 that branches set.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_ones","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ONES
+# ONES-NOT: if (
+# ONES: {{^ *}}return rsi + rdi;
+
+# An address in the frame stored on both ways of a branch.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_wide","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=WIDE
+# WIDE-NOT: if (
+# WIDE: {{^ *}}return rsi + rdi;
+
+# A copy that goes down (`std`).
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_copy","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=COPY
+# COPY-NOT: if (
+# COPY: {{^ *}}return rsi + rdi;
+
+# Two ways through pieces of code that jump to each other: where they meet
+# there is one state again.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_paths","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PATHS
+# PATHS-NOT: if (
+# PATHS: {{^ *}}return rsi + rdi;
+
+# An address in the frame computed with junk that cancels.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_hidden","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=HIDDEN
+# HIDDEN-NOT: if (
+# HIDDEN: {{^ *}}return rsi + rdi;
+
+# The low bits of the stack pointer, which the calling convention fixes.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_narrow","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=NARROW
+# NARROW-NOT: if (
+# NARROW: {{^ *}}return rsi + rdi;
+
+# More branches than one lifted piece has blocks.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_many","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=MANY
+# MANY-NOT: if (
+# MANY: {{^ *}}return rsi + rdi;
+
+# A branch on x - x: the other way cannot happen.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_same","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SAME
+# SAME-NOT: if (
+# SAME: {{^ *}}return rsi + rdi;
+
+# A function called later finds the frame by the context: what it writes there
+# counts.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_escape","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ESCAPE
+# ESCAPE: return rsi + 5;
+
+# Stores to the context that the next ones overwrite are not left.
+# RUN: kraftwerk-lift %t --func=ctx_plain --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=STORES
+# STORES-COUNT-5: mach.store
+# STORES-NOT: mach.store
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS ctx_plain (200 trials)
+# DIFF: PASS ctx_slot (200 trials)
+# DIFF: PASS ctx_ones (200 trials)
+# DIFF: PASS ctx_wide (200 trials)
+# DIFF: PASS ctx_copy (200 trials)
+# DIFF: PASS ctx_paths (200 trials)
+# DIFF: PASS ctx_hidden (200 trials)
+# DIFF: PASS ctx_narrow (200 trials)
+# DIFF: PASS ctx_many (200 trials)
+# DIFF: PASS ctx_same (200 trials)
+# DIFF: PASS ctx_escape (200 trials)

@@ -31,10 +31,13 @@ struct LiftOptions {
   /// Upper bound on decoded instructions per function.
   unsigned maxInstructions = 100000;
   /// If set, only about so many blocks are lifted, those nearest to the entry
-  /// first; code beyond continues through mach.jump_indirect to its address.
+  /// first; code beyond continues through a mach.jump_indirect to its address
+  /// that is marked `kraftwerk.cut`.
   /// For callers that lift code as they reach it (the devirtualizer): junk
-  /// branches can lead to thousands of blocks that never run. Calls are taken
-  /// to return, instead of looking through the callee.
+  /// branches can lead to thousands of blocks that never run. If all paths
+  /// join again a little later, they are lifted up to there, so that no
+  /// branch is cut off from its join point. Calls are taken to return,
+  /// instead of looking through the callee.
   unsigned maxBlocks = 0;
   /// Also emit `<name>.state(ptr)`, which loads the machine state from the
   /// architecture's C state struct, calls the lifted function and stores it
@@ -87,6 +90,12 @@ struct LiftOptions {
   /// its target set like any other jump's; the caller's return address
   /// never has a constant set, so real returns stay returns.
   bool retProbes = false;
+  /// x86: the direction flag, for code evaluated piece by piece. Normally it
+  /// is taken to be clear, and `std` has no semantics. If this is set, the
+  /// code is lifted for that value (true: string instructions count down), and
+  /// an instruction that changes it ends the piece: a mach.jump_indirect to
+  /// the next instruction, its new value in the attribute `kraftwerk.down`.
+  std::optional<bool> stringsDown;
   /// Returns shown not to pop the caller's return address (the resolver:
   /// the popped slot is not the untouched one at the entry stack pointer)
   /// whose targets are not all known: they stay unresolved

@@ -726,6 +726,15 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Virtual machines with their context in a global (2026-12-20)
+
+- A third VM family keeps registers, the virtual stack pointer and flags in a writable global, and lets junk decide which slot or handler copy is used. 56 of its 78 functions in the samples devirtualize (0 before), each checked with `kraftwerk-difftest`. All in `lib/VM/Devirtualize.cpp` (rules in docs/vm-dialect.md): stack addresses followed through the context, stores on both sides of a branch and to one of several slots merged, selects kept as ordered decision diagrams ("Decisions"), values numbered (`sameValue`), addresses and jump targets proved constant (`provenConstant`, with Z3; `proveConstantValue` is therefore set without `--mba`, too), overwritten context stores dropped (`eraseOverwrittenStores`).
+- Lifter: `LiftOptions::stringsDown` (`std; rep movs`; `std`/`cld`/`popf` end a piece), and pieces are cut where all paths join (`discoverPiece`). Both only used by the devirtualizer. Lift format 32.
+- What is left, 22 functions: loads or jumps through context slots forgotten after a store through an unknown address, store addresses neither rule nor prover recognizes, and time (crc32 and the xorshift: minutes; the cost is in junk kept as decisions). `KRAFTWERK_VM_TRACE=1` shows where each stops.
+- A proof can be ahead of the folding: if a jump target is proved constant, a later branch on the same fact must be decided too, or the impossible side is evaluated and runs into garbage. Equal operands therefore fold by value number everywhere (evaluation, `CondSubst`, `simplerStep`).
+- Tests: `Lift/vm-context.test` with `Inputs/vm/context.S`, one program per rule.
+- Found, not fixed: Unicorn sign-extends the operand of `ret imm16`, CPUs zero-extend it. `kraftwerk-difftest` reports an rsp 0x10000 apart for operands of 0x8000 and more, and the lifted code is right. Three functions of one protector's builds fail for this. Three more fail there ("faulted", an invalid write) and one times out; not looked into.
+
 ## Virtual flags in memory, the newer VM version (2026-12-20)
 
 - All 26 functions of the newer version's samples devirtualize too (0 before), each checked with `kraftwerk-difftest`; numbers in `docs/evaluation/README.md`. What it took, all in `lib/VM/Devirtualize.cpp` (rules in docs/vm-dialect.md): stack alignment on the low byte (`and spl, -16`), bits followed through deep chains of partial register writes (`partOf`, `extractBit` with a memo, `kMaxBitDepth`), masks of a bit a fork has decided (`CondSubst::known`), known bits of loop arguments (`argKnown`, `Slots::open`), never-written stack bytes as `mach.undef` (`neverWritten`), handlers listed as functions, `push handler; ret` as dispatch. Budget 16M operations.
