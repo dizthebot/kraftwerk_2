@@ -968,8 +968,28 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   return value;
 }
 
+namespace {
+std::optional<uint64_t> proveConstantValueWith(Value val, unsigned lowBits,
+                                               unsigned maxLeaves);
+} // namespace
+
 std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
                                                            unsigned lowBits) {
+  static unsigned maxLeaves =
+      getenv("KRAFTWERK_PROVE_CONST_LEAVES")
+          ? unsigned(atoi(getenv("KRAFTWERK_PROVE_CONST_LEAVES")))
+          : 12;
+  return proveConstantValueWith(val, lowBits, maxLeaves);
+}
+
+std::optional<uint64_t>
+kraftwerk::mba::proveConstantValueWide(Value val, unsigned maxLeaves) {
+  return proveConstantValueWith(val, 0, maxLeaves);
+}
+
+namespace {
+std::optional<uint64_t> proveConstantValueWith(Value val, unsigned lowBits,
+                                               unsigned maxLeaves) {
   unsigned w = widthOf(val);
   if (!w || w > 64)
     return std::nullopt;
@@ -980,10 +1000,6 @@ std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
   static unsigned maxOps = getenv("KRAFTWERK_PROVE_CONST_OPS")
                                ? unsigned(atoi(getenv("KRAFTWERK_PROVE_CONST_OPS")))
                                : 2000;
-  static unsigned maxLeaves =
-      getenv("KRAFTWERK_PROVE_CONST_LEAVES")
-          ? unsigned(atoi(getenv("KRAFTWERK_PROVE_CONST_LEAVES")))
-          : 12;
   if (!build(val, c, maxOps, maxLeaves))
     return std::nullopt;
   if (c.ops.empty())
@@ -1016,6 +1032,7 @@ std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
   p.set("timeout", 2000u);
   s.set(p);
   s.add(target != z.bv_val(*candidate, checkBits));
+  namespace lean = kraftwerk::lean;
   if (lean::check(s, "constant value", lean::addrOf(val.getLoc()),
                   llvm::formatv("the value{0} is always {1:x}",
                                 checkBits < w
@@ -1027,6 +1044,7 @@ std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
     return std::nullopt;
   return candidate;
 }
+} // namespace
 
 std::optional<uint64_t> kraftwerk::mba::proveConstantValueUnder(
     Value val, llvm::ArrayRef<std::pair<Value, bool>> facts,

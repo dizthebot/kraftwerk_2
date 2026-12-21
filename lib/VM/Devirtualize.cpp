@@ -3257,6 +3257,7 @@ private:
     SmallVector<Value> inputs;
     unsigned ops = 0;
     static constexpr unsigned kMaxOps = 2000;
+    static constexpr unsigned kNarrow = 12; // inputs proveConstantValue takes
 
     ForProof(const Evaluator &ev, Location loc, MLIRContext *ctx)
         : ev(ev), loc(loc), tb(ctx) {
@@ -3629,6 +3630,33 @@ private:
     }
     return provenAs(lv, it->second, loc);
   }
+  /// A constant `lv` is with more inputs than provenConstant allows (junk
+  /// with many conditions it cannot decide, that cancel), or `lv`.
+  LV provenWide(const LV &lv, Location loc) {
+    constexpr unsigned kWide = 40;
+    if (!opts.resolve.proveConstantValueWide)
+      return lv;
+    APInt add;
+    if (auto sum = lv.v.getDefiningOp<arith::AddIOp>();
+        sum && matchPattern(sum.getRhs(), m_ConstantInt(&add))) {
+      LV of = provenWide(LV::val(sum.getLhs()), loc);
+      if (auto k = constOf(of))
+        return LV::val(constant(*k + add, loc));
+      return lv;
+    }
+    auto [it, fresh] = provenWideOf.try_emplace(numberOf(lv.v));
+    if (fresh) {
+      ForProof copy(*this, loc, b.getContext());
+      if (Value v = copy.copy(lv.v);
+          v && copy.inputs.size() > ForProof::kNarrow && !copy.usedFacts)
+        it->second = opts.resolve.proveConstantValueWide(v, kWide);
+    }
+    if (!it->second)
+      return lv;
+    return LV::val(constant(
+        APInt(lv.v.getType().getIntOrFloatBitWidth(), *it->second), loc));
+  }
+  DenseMap<unsigned, std::optional<uint64_t>> provenWideOf; // by number
   /// `lv` as `is` says it is.
   LV provenAs(const LV &lv, const Proven is, Location loc) {
     if (!is.by)
@@ -5233,6 +5261,12 @@ private:
          val = get(st.getValue());
       if (mem.kind != LV::Mem)
         return fail("a store to an untracked memory state", &op), false;
+      // Else it may write any global, and all are forgotten.
+      if (addr.kind == LV::Val && addr.v && !constOf(addr) &&
+          diamondDepth == 0 && !containsUntracked(addr.v) &&
+          !usesStackBits(addr.v) && !inContext(*mem.mem, addr.v) &&
+          !fewGlobals(addr.v))
+        addr = provenWide(addr, loc);
       // One of two stack slots: each path stores to its own.
       if (addr.kind == LV::StackSelect && addr.v && !containsUntracked(addr.v) &&
           allowSplit && diamondDepth == 0 && depth == 0 && frame.entered) {

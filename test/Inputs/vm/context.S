@@ -8,6 +8,7 @@ handlers:
   .quad h_x, h_y, h_add, h_exit, h_slot, h_ones, h_wide, h_copy, h_paths
   .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same, h_align, h_far
   .quad h_zero, h_twice, h_again, h_bit, h_nop, h_turn, h_pick, h_pick2
+  .quad h_spread
 code_plain:  .byte 0, 1, 2, 3            // x + y
 code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
 code_ones:   .byte 0, 1, 5, 2, 3
@@ -26,6 +27,7 @@ code_bit:    .byte 0, 1, 20, 2, 3
 code_turn:   .byte 0, 1, 22, 2, 3
 code_pick:   .byte 0, 1, 23, 2, 3
 code_pick2:  .byte 0, 1, 24, 2, 3
+code_spread: .byte 0, 1, 25, 2, 3
 
 .bss
 .balign 16
@@ -79,6 +81,7 @@ program ctx_bit, code_bit
 program ctx_turn, code_turn
 program ctx_pick, code_pick
 program ctx_pick2, code_pick2
+program ctx_spread, code_spread
 
 // After the virtual machine: a function finds the frame by the context and
 // writes to it.
@@ -449,4 +452,30 @@ h_pick2:
   not rcx
   not rcx
   mov qword ptr [rdx], rcx
+  jmp dispatch
+
+// A store to a slot of the context whose address has junk on 14 bits of
+// the input in it, each `pick(a, b) ^ pick(b, a) ^ a ^ b` with `a` and `b`
+// computed from the input: more inputs than a proof usually takes, and all
+// cancel. Forgetting the context there
+// loses the virtual stack pointer.
+h_spread:
+  mov rcx, qword ptr [r10 + c_junk]
+  lea rdx, [r10 + c_slots + 8]
+.irp bit, 0, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43
+  mov r8, rcx
+  mov r9, rcx
+  xor r9, 0x101 * \bit + 0x40
+  bt rcx, \bit
+  mov rax, r8
+  cmovc rax, r9
+  mov rdi, r9
+  cmovc rdi, r8
+  xor rdx, rax
+  xor rdx, rdi
+  xor rdx, r8
+  xor rdx, r9
+.endr
+  mov rax, qword ptr [r10 + c_x]
+  mov qword ptr [rdx], rax
   jmp dispatch

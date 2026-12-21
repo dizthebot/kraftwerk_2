@@ -94,6 +94,11 @@
 # PICK2-NOT: if (
 # PICK2: {{^ *}}return rsi + rdi;
 
+# A store address whose junk has more inputs than a proof usually takes.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_spread","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SPREAD
+# SPREAD-NOT: if (
+# SPREAD: {{^ *}}return rsi + rdi;
+
 # A function called later finds the frame by the context: what it writes there
 # counts.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_escape","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ESCAPE
@@ -104,7 +109,7 @@
 # STORES-COUNT-5: mach.store
 # STORES-NOT: mach.store
 
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_twice --func=ctx_again --func=ctx_bit --func=ctx_turn --func=ctx_pick --func=ctx_pick2 --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_twice --func=ctx_again --func=ctx_bit --func=ctx_turn --func=ctx_pick --func=ctx_pick2 --func=ctx_spread --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS ctx_plain (200 trials)
 # DIFF: PASS ctx_slot (200 trials)
 # DIFF: PASS ctx_ones (200 trials)
@@ -123,4 +128,5 @@
 # DIFF: PASS ctx_turn (200 trials)
 # DIFF: PASS ctx_pick (200 trials)
 # DIFF: PASS ctx_pick2 (200 trials)
+# DIFF: PASS ctx_spread (200 trials)
 # DIFF: PASS ctx_escape (200 trials)

@@ -6156,6 +6156,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     // Addresses and jump targets behind obfuscated arithmetic.
     dvo.resolve.proveConstantValue = mba::proveConstantValue;
     dvo.resolve.proveConstantValueUnder = mba::proveConstantValueUnder;
+    dvo.resolve.proveConstantValueWide = mba::proveConstantValueWide;
     if (req.mba)
       dvo.resolve.proveCondition = mba::proveConstantCondition;
 #endif

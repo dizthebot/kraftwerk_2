@@ -809,6 +809,7 @@ int main(int argc, char **argv) {
       // Addresses and jump targets behind obfuscated arithmetic.
       dvo.resolve.proveConstantValue = kraftwerk::mba::proveConstantValue;
       dvo.resolve.proveConstantValueUnder = kraftwerk::mba::proveConstantValueUnder;
+      dvo.resolve.proveConstantValueWide = kraftwerk::mba::proveConstantValueWide;
       if (mbaSimplify)
         dvo.resolve.proveCondition = kraftwerk::mba::proveConstantCondition;
 #endif
