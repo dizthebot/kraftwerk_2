@@ -1437,6 +1437,7 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     dvo.resolve = ro;
 #ifdef KRAFTWERK_HAVE_SIMBA
     dvo.resolve.proveConstantValue = kraftwerk::mba::proveConstantValue;
+    dvo.resolve.proveConstantValueUnder = kraftwerk::mba::proveConstantValueUnder;
 #endif
     kraftwerk::vm::DevirtualizeStats dvs;
     auto fn = module->lookupSymbol<mlir::func::FuncOp>(name);

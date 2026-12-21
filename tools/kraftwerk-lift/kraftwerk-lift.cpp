@@ -808,6 +808,7 @@ int main(int argc, char **argv) {
 #ifdef KRAFTWERK_HAVE_SIMBA
       // Addresses and jump targets behind obfuscated arithmetic.
       dvo.resolve.proveConstantValue = kraftwerk::mba::proveConstantValue;
+      dvo.resolve.proveConstantValueUnder = kraftwerk::mba::proveConstantValueUnder;
       if (mbaSimplify)
         dvo.resolve.proveCondition = kraftwerk::mba::proveConstantCondition;
 #endif

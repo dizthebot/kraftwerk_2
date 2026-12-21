@@ -54,6 +54,11 @@ bool supported(Operation *op) {
     APInt k;
     return matchPattern(op->getOperand(1), m_ConstantInt(&k)) && !k.isZero() && !k.isAllOnes();
   }
+  // Unsigned, by a constant other than 0 (a rotation's count modulo the width).
+  if (isa<arith::DivUIOp, arith::RemUIOp>(op)) {
+    APInt k;
+    return matchPattern(op->getOperand(1), m_ConstantInt(&k)) && !k.isZero();
+  }
   return isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
              arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
              arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp,
@@ -209,6 +214,8 @@ std::optional<APInt> evaluate(const Cone &c, Value root,
     else if (isa<arith::MulIOp>(op)) r = *a * *b;
     else if (isa<arith::DivSIOp>(op)) r = a->sdiv(*b);
     else if (isa<arith::RemSIOp>(op)) r = a->srem(*b);
+    else if (isa<arith::DivUIOp>(op)) r = a->udiv(*b);
+    else if (isa<arith::RemUIOp>(op)) r = a->urem(*b);
     else if (isa<arith::AndIOp>(op)) r = *a & *b;
     else if (isa<arith::OrIOp>(op)) r = *a | *b;
     else if (isa<arith::XOrIOp>(op)) r = *a ^ *b;
@@ -309,6 +316,8 @@ encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
     else if (isa<arith::MulIOp>(op)) r = *a * *b;
     else if (isa<arith::DivSIOp>(op)) r = *a / *b;
     else if (isa<arith::RemSIOp>(op)) r = z3::srem(*a, *b);
+    else if (isa<arith::DivUIOp>(op)) r = z3::udiv(*a, *b);
+    else if (isa<arith::RemUIOp>(op)) r = z3::urem(*a, *b);
     else if (isa<arith::AndIOp>(op)) r = *a & *b;
     else if (isa<arith::OrIOp>(op)) r = *a | *b;
     else if (isa<arith::XOrIOp>(op)) r = *a ^ *b;
@@ -476,7 +485,8 @@ ProofKey canonicalKey(const Cone &c, llvm::ArrayRef<Value> roots,
     if (auto cmp = dyn_cast<arith::CmpIOp>(op))
       os << "." << arith::stringifyCmpIPredicate(cmp.getPredicate());
     os << ":" << widthOf(op->getResult(0)) << "(";
-    bool exactSecond = isa<arith::DivSIOp, arith::RemSIOp, arith::ShLIOp,
+    bool exactSecond = isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp,
+                           arith::RemUIOp, arith::ShLIOp,
                            arith::ShRUIOp, arith::ShRSIOp>(op);
     for (auto [i, o] : llvm::enumerate(op->getOperands())) {
       ref(o, exactSecond && i == 1);
@@ -1018,6 +1028,81 @@ std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
   return candidate;
 }
 
+std::optional<uint64_t> kraftwerk::mba::proveConstantValueUnder(
+    Value val, llvm::ArrayRef<std::pair<Value, bool>> facts,
+    unsigned timeoutMs) {
+  const unsigned w = widthOf(val);
+  if (!w || w > 64)
+    return std::nullopt;
+  if (auto k = constOf(val))
+    return k->getZExtValue();
+  Cone c;
+  std::set<void *> seen;
+  SmallVector<Value> roots{val};
+  for (auto &[v, b] : facts) {
+    if (widthOf(v) != 1)
+      return std::nullopt;
+    roots.push_back(v);
+  }
+  for (Value r : roots)
+    if (!build(r, c, 3000, 96, &seen))
+      return std::nullopt;
+  if (c.ops.empty())
+    return std::nullopt;
+  // Two values where the facts hold, on samples: not one constant.
+  std::vector<unsigned> widths;
+  for (Value l : c.leaves)
+    widths.push_back(widthOf(l));
+  std::optional<APInt> one;
+  for (auto &in : samples(widths)) {
+    bool holds = true;
+    for (auto &[v, b] : facts) {
+      auto f = evaluate(c, v, in);
+      if (!f || f->getBoolValue() != b) {
+        holds = false;
+        break;
+      }
+    }
+    if (!holds)
+      continue;
+    auto r = evaluate(c, val, in);
+    if (!r)
+      break;
+    if (one && *one != *r)
+      return std::nullopt;
+    one = r;
+  }
+  z3::context z;
+  std::vector<z3::expr> vars;
+  for (unsigned k = 0; k < c.leaves.size(); ++k)
+    vars.push_back(
+        z.bv_const(("u" + std::to_string(k)).c_str(), widthOf(c.leaves[k])));
+  auto es = encodeRoots(z, c, roots, vars);
+  if (!es)
+    return std::nullopt;
+  z3::solver s(z);
+  z3::params p(z);
+  p.set("timeout", timeoutMs);
+  s.set(p);
+  for (unsigned k = 0; k < facts.size(); ++k)
+    s.add((*es)[k + 1] == z.bv_val(facts[k].second ? 1 : 0, 1));
+  // What the value is where the facts hold, once.
+  if (s.check() != z3::sat)
+    return std::nullopt;
+  z3::expr model = s.get_model().eval((*es)[0], true);
+  uint64_t candidate = 0;
+  if (!model.is_numeral_u64(candidate))
+    return std::nullopt;
+  s.add((*es)[0] != z.bv_val(candidate, w));
+  if (lean::check(s, "constant value on a path", lean::addrOf(val.getLoc()),
+                  llvm::formatv("where the {0} branch condition(s) taken on "
+                                "the path hold, the value is always {1:x}",
+                                facts.size(), candidate)
+                      .str()) != z3::unsat)
+    return std::nullopt;
+  return candidate;
+}
+
 kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
     Value cond, llvm::ArrayRef<std::pair<Value, bool>> facts) {
   if (widthOf(cond) != 1)
@@ -1083,6 +1168,28 @@ kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
   std::vector<unsigned> widths;
   for (Value l : c.leaves)
     widths.push_back(widthOf(l));
+  // Inputs where the facts hold and the condition is true, and others where
+  // it is false: it is not decided, and no solver is needed to say so.
+  bool both[2] = {false, false};
+  for (auto &in : samples(widths)) {
+    bool holds = true;
+    for (auto &[v, b] : facts) {
+      auto f = evaluate(c, v, in);
+      if (!f || f->getBoolValue() != b) {
+        holds = false;
+        break;
+      }
+    }
+    if (!holds)
+      continue;
+    auto r = evaluate(c, cond, in);
+    if (!r)
+      break;
+    both[r->getBoolValue()] = true;
+    if (both[0] && both[1])
+      return plog.write("under", c, roots, factBits, "samples-both"),
+             report("both possible (samples)"), PathValue::Unknown;
+  }
   z3::context z;
   std::vector<z3::expr> vars;
   for (unsigned k = 0; k < widths.size(); ++k)

@@ -352,6 +352,7 @@ public:
       std::optional<std::pair<uint64_t, uint64_t>> fetch;
       uint64_t data = 0;
       bool dispatched = false; // at the start of the code a jump went to
+      PathFacts facts = {};    // what the branches taken to here decided
     };
 
     DenseMap<Value, LV> initEnv;
@@ -388,18 +389,6 @@ public:
                           const SmallVector<LV> *falseArgs,
                           Value decided = Value(),
                           const TwoValued *values = nullptr) -> bool {
-      if (keepsSplitting(loc))
-        return false;
-      if (++splits > kMaxSplits) {
-        unrolled = true;
-        failAt("too many virtual branches", loc);
-        return false;
-      }
-      traceValue("fork on", LV::val(cond));
-      Block *trueBB = out.addBlock();
-      Block *falseBB = out.addBlock();
-      cf::CondBranchOp::create(b, loc, cond, trueBB, falseBB);
-
       auto makeTask = [&](Block *dstOut, Block *srcBlk,
                           const SmallVector<LV> *srcArgs, bool val) {
         b.setInsertionPointToEnd(dstOut);
@@ -415,8 +404,31 @@ public:
           for (auto [a, lv] : llvm::zip(srcBlk->getArguments(), *srcArgs))
             nextEnv[a] = sub.substLV(lv);
         return Task{dstOut, srcBlk, srcArgs ? 0u : resumeOpIdx,
-                    std::move(nextEnv), cur.frame, cur.fetch, lastData};
+                    std::move(nextEnv), cur.frame, cur.fetch, lastData,
+                    false, withFact(cond, val)};
       };
+      // A condition the path decides (junk on the stack pointer's alignment,
+      // or a test a branch taken to here made): only that way.
+      if (auto known = decidedOnPath(cond, loc)) {
+        Block *only = out.addBlock();
+        cf::BranchOp::create(b, loc, only);
+        worklist.push_back(*known
+                               ? makeTask(only, trueSrc, trueArgs, true)
+                               : makeTask(only, falseSrc, falseArgs, false));
+        return true;
+      }
+      if (keepsSplitting(loc))
+        return false;
+      if (++splits > kMaxSplits) {
+        unrolled = true;
+        failAt("too many virtual branches", loc);
+        return false;
+      }
+      traceValue("fork on", LV::val(cond));
+      Block *trueBB = out.addBlock();
+      Block *falseBB = out.addBlock();
+      cf::CondBranchOp::create(b, loc, cond, trueBB, falseBB);
+
 
       Task fTask = makeTask(falseBB, falseSrc, falseArgs, false);
       Task tTask = makeTask(trueBB, trueSrc, trueArgs, true);
@@ -432,6 +444,7 @@ public:
       b.setInsertionPointToEnd(task.outBlk);
       lastFetch = task.fetch;
       lastData = task.data;
+      pathFacts = task.facts;
 
       while (true) {
         if (std::exchange(task.dispatched, false) && plan &&
@@ -554,20 +567,24 @@ public:
                   if (auto tv = matchTwoValued(merged->target.v, merged->loc);
                       tv && tv->cond && !containsUntracked(tv->cond) &&
                       tv->cTrue != tv->cFalse) {
-                    if (keepsSplitting(merged->loc)) {
+                    const auto known = decidedOnPath(tv->cond, merged->loc);
+                    if (!known && keepsSplitting(merged->loc)) {
                       allowSplit = false;
                       return false;
                     }
-                    if (++splits > kMaxSplits) {
+                    if (!known && ++splits > kMaxSplits) {
                       unrolled = true;
                       failAt("too many virtual branches", merged->loc);
                       allowSplit = false;
                       return false;
                     }
                     Block *trueBB = out.addBlock();
-                    Block *falseBB = out.addBlock();
-                    cf::CondBranchOp::create(b, merged->loc, tv->cond, trueBB,
-                                             falseBB);
+                    Block *falseBB = known ? trueBB : out.addBlock();
+                    if (known)
+                      cf::BranchOp::create(b, merged->loc, trueBB);
+                    else
+                      cf::CondBranchOp::create(b, merged->loc, tv->cond, trueBB,
+                                               falseBB);
                     auto pushArm = [&](Block *dstOut, bool val,
                                        const APInt &dstPc) -> bool {
                       b.setInsertionPointToEnd(dstOut);
@@ -590,11 +607,14 @@ public:
                         return emitReturn(merged->loc, armVals);
                       worklist.push_back(Task{dstOut, armBlk, 0,
                                               std::move(armEnv), armFrame,
-                                              lastFetch, lastData, true});
+                                              lastFetch, lastData, true,
+                                              withFact(tv->cond, val)});
                       return true;
                     };
-                    if (!pushArm(falseBB, false, tv->cFalse) ||
-                        !pushArm(trueBB, true, tv->cTrue)) {
+                    if (known ? !pushArm(trueBB, *known,
+                                         *known ? tv->cTrue : tv->cFalse)
+                              : (!pushArm(falseBB, false, tv->cFalse) ||
+                                 !pushArm(trueBB, true, tv->cTrue))) {
                       allowSplit = false;
                       return false;
                     }
@@ -2320,12 +2340,15 @@ private:
           return failAt("the first virtual instruction", loc), false;
       } else if (plan->own && plan->own->block == blk &&
                  plan->own->data == lastData) {
+        pathFacts.clear(); // other ways come here too
         return virtualCall(*plan->own, plan->ownLoss, nullptr, state, blk, env,
                            frame, loc);
       }
       for (LoopPlan::Callee &c : plan->callees)
-        if (c.entry.block == blk && c.entry.data == lastData)
+        if (c.entry.block == blk && c.entry.data == lastData) {
+          pathFacts.clear();
           return virtualCall(c.entry, c.loss, &c, state, blk, env, frame, loc);
+        }
     }
     LoopPlan::Key base, key = pointKey(state, blk, frame, base);
     if (isVirtual) {
@@ -2352,6 +2375,8 @@ private:
     if (it == headers.end()) {
       Header &h = headers[key];
       h.base = base;
+      // A loop header: the ways back in did not take the branches to here.
+      pathFacts.clear();
       openHeader(out, h, slots->second, std::move(state), loc);
       for (auto [a, lv] : llvm::zip(blk->getArguments(), h.state))
         env[a] = lv;
@@ -3223,6 +3248,9 @@ private:
   struct ForProof {
     const Evaluator &ev;
     Location loc;
+    /// Copies of conditions, apart: what they are made of is not an input of
+    /// the value. Before `block`, which uses them, so it goes after it.
+    std::unique_ptr<ForProof> apart;
     Block block;
     OpBuilder tb;
     DenseMap<unsigned, Value> done;
@@ -3263,6 +3291,43 @@ private:
       return spAligned = arith::OrIOp::create(
                  tb, loc, arith::AndIOp::create(tb, loc, ev.entrySp, keep),
                  low);
+    }
+    /// The condition `c` of a select: what it always is, when its computation
+    /// proves that (junk decided by whatever the flags at entry hold), else an
+    /// input of its own.
+    DenseMap<unsigned, Value> conditions;
+    bool usedFacts = false; // what is proven holds on this path only
+    bool whole = false;     // conditions copied too, not inputs
+    bool plain = false;     // conditions are inputs, not decided
+    Value condition(Value c) {
+      const unsigned key = ev.numberOf(c);
+      if (Value known = conditions.lookup(key))
+        return known;
+      if (plain)
+        return conditions[key] = input(c);
+      if (whole) // tied to what it is made of, for a proof on the path
+        return conditions[key] = copy(c);
+      // What it is made of, copied apart (inner conditions inputs there).
+      if (!apart) {
+        apart = std::make_unique<ForProof>(ev, loc, tb.getContext());
+        apart->plain = true;
+      }
+      Value x = apart->copy(c);
+      Value out = x ? decided(x, c) : Value();
+      if (out)
+        return conditions[key] = out;
+      return conditions[key] = input(c);
+    }
+    /// What the condition `x` (copied from `c`) always is, if the prover
+    /// decides it.
+    Value decided(Value x, Value c) {
+      // What the prover said of the same condition before, for all inputs.
+      const unsigned key = ev.numberOf(c);
+      auto [it, fresh] = ev.condApart.try_emplace(key, -1);
+      if (fresh)
+        if (auto k = ev.opts.resolve.proveConstantValue(x, 0))
+          it->second = *k ? 1 : 0;
+      return it->second >= 0 ? number(1, it->second) : Value();
     }
     Value copy(Value v) {
       if (matchPattern(v, m_Constant()))
@@ -3334,15 +3399,19 @@ private:
       }
       if (auto sel = dyn_cast<arith::SelectOp>(def)) {
         Value c = sel.getCondition();
-        if (!matchPattern(c, m_Constant())) {
-          Value &known = done[ev.numberOf(c)];
-          if (!known)
-            known = input(c);
-          c = known;
-        }
+        if (!matchPattern(c, m_Constant()))
+          c = condition(c);
+        if (!c)
+          return {};
+        // Decided: only that side (the other's inputs are not the value's).
+        if (APInt k; matchPattern(c, m_ConstantInt(&k)))
+          return copy(k.isZero() ? sel.getFalseValue() : sel.getTrueValue());
         Value t = copy(sel.getTrueValue()), f = copy(sel.getFalseValue());
-        return t && f ? Value(arith::SelectOp::create(tb, loc, c, t, f))
-                      : Value();
+        if (!t || !f)
+          return {};
+        if (t == f)
+          return t;
+        return arith::SelectOp::create(tb, loc, c, t, f);
       }
       if (!isa_and_nonnull<arith::ArithDialect>(def->getDialect()) ||
           def->getNumResults() != 1)
@@ -3363,7 +3432,134 @@ private:
                                   base == ev.entrySp ? alignedSp() : base);
       return ev.opts.resolve.proveConstantValue(v, 0);
     }
+    /// What `v` (not copied) is above `base`, if constant where the branches
+    /// taken to here went as they did. For a copy that is `whole`.
+    std::optional<uint64_t> constantOnPath(Value v, Value base) {
+      if (!whole || ev.pathFacts.empty() ||
+          !ev.opts.resolve.proveConstantValueUnder)
+        return std::nullopt;
+      usedFacts = true;
+      SmallVector<std::pair<Value, bool>> facts;
+      for (auto &[fact, holds] : ev.pathFacts) {
+        Value f = copy(fact);
+        if (!f)
+          return std::nullopt;
+        facts.push_back({f, holds});
+      }
+      if (!(v = copy(v)))
+        return std::nullopt;
+      if (base)
+        v = arith::SubIOp::create(tb, loc, v,
+                                  base == ev.entrySp ? alignedSp() : base);
+      // Briefly: the junk on the stack pointer is mostly decided without
+      // the branches taken; what they do decide is small.
+      constexpr unsigned kOnPathMs = 250;
+      return ev.opts.resolve.proveConstantValueUnder(v, facts, kOnPathMs);
+    }
   };
+
+  struct Proven {
+    std::optional<uint64_t> by;
+    Value base; // null: the value is `by`
+  };
+  /// Which way `cond` goes on this path, if that is decided: by the
+  /// alignment of the stack pointer at entry and the inputs cancelling, or by
+  /// the branches taken to here.
+  std::optional<bool> decidedOnPath(Value cond, Location loc) {
+    if (!cond || containsUntracked(cond))
+      return std::nullopt;
+    const unsigned key = numberOf(cond);
+    if (auto it = condAlways.find(key); it != condAlways.end())
+      return it->second >= 0 ? std::optional<bool>(it->second == 1)
+                             : underFacts(cond, loc);
+    auto out = decidedAlways(cond, loc);
+    condAlways[key] = out ? int8_t(*out) : int8_t(-1);
+    return out ? out : underFacts(cond, loc);
+  }
+  /// Which way `cond` always goes: by the alignment of the stack pointer at
+  /// entry and the inputs cancelling.
+  std::optional<bool> decidedAlways(Value cond, Location loc) {
+    if (!cond || containsUntracked(cond))
+      return std::nullopt;
+    if (auto k = constOf(LV::val(cond)))
+      return !k->isZero();
+    if (opts.resolve.proveConstantValue) {
+      ForProof copy(*this, loc, b.getContext());
+      if (Value x = copy.copy(cond); x && !copy.inputs.empty())
+        if (auto k = opts.resolve.proveConstantValue(x, 0))
+          return *k != 0;
+    }
+    return std::nullopt;
+  }
+  /// What the i1 `cond` is where the branches taken to here went as they did:
+  /// it and they copied as the prover takes them (slices as shifts, the stack
+  /// pointer's low bits as the convention sets them).
+  std::optional<bool> underFacts(Value cond, Location loc) const {
+    if (pathFacts.empty() || !opts.resolve.proveConstantValueUnder)
+      return std::nullopt;
+    auto [it, fresh] = condOnPath.try_emplace({numberOf(cond), factsKey()}, -1);
+    if (!fresh)
+      return it->second >= 0 ? std::optional<bool>(it->second == 1)
+                             : std::nullopt;
+    auto out = underFactsUncached(cond, loc);
+    condOnPath[{numberOf(cond), factsKey()}] = out ? int8_t(*out) : int8_t(-1);
+    return out;
+  }
+  /// What `v` is computed from: block arguments and results of other than
+  /// arithmetic (at most `budget` operations looked at; false: more).
+  static bool leavesOf(Value v, DenseSet<Value> &out, unsigned budget) {
+    SmallVector<Value> todo{v};
+    DenseSet<Value> seen;
+    while (!todo.empty()) {
+      Value x = todo.pop_back_val();
+      if (!seen.insert(x).second)
+        continue;
+      Operation *def = x.getDefiningOp();
+      if (!def || (!isa<arith::ArithDialect>(def->getDialect()) &&
+                   !isa<mach::SliceOp, mach::InsertOp, mach::ConcatOp>(def))) {
+        out.insert(x);
+        continue;
+      }
+      if (!budget--)
+        return false;
+      for (Value o : def->getOperands())
+        todo.push_back(o);
+    }
+    return true;
+  }
+  /// Whether a fact of the path may say something of `v`: false only if
+  /// none shares an input with it.
+  bool factsShareInputs(Value v) const {
+    constexpr unsigned kLook = 4000;
+    DenseSet<Value> of, from;
+    if (!leavesOf(v, of, kLook))
+      return true;
+    for (auto &[fact, holds] : pathFacts)
+      if (!leavesOf(fact, from, kLook))
+        return true;
+    return llvm::any_of(of, [&](Value l) { return from.contains(l); });
+  }
+  std::optional<bool> underFactsUncached(Value cond, Location loc) const {
+    if (!factsShareInputs(cond))
+      return std::nullopt;
+    ForProof copy(*this, loc, cond.getContext());
+    copy.whole = true;
+    Value x = copy.copy(cond);
+    if (!x)
+      return std::nullopt;
+    SmallVector<std::pair<Value, bool>> facts;
+    for (auto &[fact, holds] : pathFacts) {
+      Value f = copy.copy(fact);
+      if (!f)
+        return std::nullopt;
+      facts.push_back({f, holds});
+    }
+    // Briefly: a branch on data is the usual case, and it is not decided.
+    constexpr unsigned kBriefMs = 100;
+    if (auto k = opts.resolve.proveConstantValueUnder(x, facts, kBriefMs))
+      return *k != 0;
+    return std::nullopt;
+  }
 
   /// `lv`, or what it is for all inputs: a constant, a stack address, or what
   /// something else is and a constant. For obfuscated arithmetic whose inputs
@@ -3387,6 +3583,10 @@ private:
     }
     if (unproven.contains(numberOf(lv.v)))
       return lv;
+    // Proofs that took what the path decided hold for the same path.
+    const auto onPath = std::make_pair(numberOf(lv.v), factsKey());
+    if (auto it = provenOnPath.find(onPath); it != provenOnPath.end())
+      return provenAs(lv, it->second, loc);
     auto [it, fresh] = proven.try_emplace(lv.v);
     if (fresh) {
       Proven out;
@@ -3406,12 +3606,31 @@ private:
               break;
             }
         }
+        // A stack address where the branches taken to here decide the junk
+        // (other values stay what they are: a loop's ways in keep agreeing).
+        if (!out.by && ofStack && v.getType() == entrySp.getType() &&
+            !pathFacts.empty() && onPathFailures < kMaxOnPathFailures &&
+            factsShareInputs(lv.v)) {
+          ForProof onPath(*this, loc, b.getContext());
+          onPath.whole = true;
+          if ((out.by = onPath.constantOnPath(lv.v, entrySp)))
+            out.base = entrySp;
+          onPathFailures = out.by ? 0 : onPathFailures + 1;
+          copy.usedFacts = true;
+        }
+      }
+      if (copy.usedFacts) {
+        proven.erase(lv.v);
+        return provenAs(lv, provenOnPath[onPath] = out, loc);
       }
       it = proven.insert_or_assign(lv.v, out).first;
       if (!out.by)
         unproven.insert(numberOf(lv.v));
     }
-    const Proven &is = it->second;
+    return provenAs(lv, it->second, loc);
+  }
+  /// `lv` as `is` says it is.
+  LV provenAs(const LV &lv, const Proven is, Location loc) {
     if (!is.by)
       return lv;
     if (is.base == entrySp)
@@ -3420,12 +3639,41 @@ private:
     return LV::val(is.base ? Value(arith::AddIOp::create(b, loc, is.base, k))
                            : k);
   }
-  struct Proven {
-    std::optional<uint64_t> by;
-    Value base; // null: the value is `by`
-  };
   DenseMap<Value, Proven> proven;
   DenseSet<unsigned> unproven; // by number
+  /// By value and the facts (by number, and which way).
+  std::map<std::pair<unsigned, std::vector<std::pair<unsigned, bool>>>,
+           Proven>
+      provenOnPath;
+  /// The conditions of the last branches taken, and which way.
+  using PathFacts = SmallVector<std::pair<Value, bool>, 4>;
+  static constexpr size_t kMaxFacts = 4;
+  PathFacts pathFacts;
+  /// Proofs of stack addresses under the facts that failed in a row: where
+  /// the branches decide nothing of them, each costs the solver's limit.
+  static constexpr unsigned kMaxOnPathFailures = 8;
+  unsigned onPathFailures = 0;
+  /// Conditions decided (0, 1) or not (-1): for all inputs, by value number,
+  /// and where the facts hold, by value number and facts.
+  mutable DenseMap<unsigned, int8_t> condAlways;
+  mutable DenseMap<unsigned, int8_t> condApart; // its inner conditions inputs
+  mutable std::map<std::pair<unsigned, std::vector<std::pair<unsigned, bool>>>,
+                   int8_t>
+      condOnPath;
+  PathFacts withFact(Value cond, bool holds) const {
+    PathFacts out = pathFacts;
+    if (out.size() == kMaxFacts)
+      out.erase(out.begin());
+    out.push_back({cond, holds});
+    return out;
+  }
+  /// Which facts hold, for the proofs that took them.
+  std::vector<std::pair<unsigned, bool>> factsKey() const {
+    std::vector<std::pair<unsigned, bool>> key;
+    for (auto &[cond, holds] : pathFacts)
+      key.push_back({numberOf(cond), holds});
+    return key;
+  }
 
   /// A store of `val` to one of several slots, as a store to each.
   std::shared_ptr<Memory> storeToEither(const Memory &m, Value addr,
@@ -5265,6 +5513,12 @@ private:
           !containsUntracked(tv.v) && !containsUntracked(fv.v)) {
         env[sel.getResult()] =
             LV::val(makeSelect(c.v, tv.v, fv.v, loc));
+        return true;
+      }
+      // A choice the path decides (junk on the stack pointer's alignment, or
+      // a test a branch taken to here made) between kinds that do not merge.
+      if (auto known = decidedOnPath(c.v, loc)) {
+        env[sel.getResult()] = *known ? tv : fv;
         return true;
       }
       env[sel.getResult()] = LV();

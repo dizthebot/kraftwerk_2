@@ -75,6 +75,13 @@ std::optional<bool> proveConstantCondition(mlir::Value cond);
 std::optional<uint64_t> proveConstantValue(mlir::Value val,
                                            unsigned lowBits = 0);
 
+/// The value of `val` on a path where every fact (as for
+/// proveConditionUnder) holds, if it is one constant there: read from one
+/// model of the facts, then proven by Z3 for all.
+std::optional<uint64_t> proveConstantValueUnder(
+    mlir::Value val, llvm::ArrayRef<std::pair<mlir::Value, bool>> facts,
+    unsigned timeoutMs = 2000);
+
 /// The value of the i1 `cond` on a path where every fact (an i1 value and
 /// the value it has there: the conditions of the branches the path took)
 /// holds, proven by Z3. Infeasible: the facts contradict each other.

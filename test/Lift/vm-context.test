@@ -63,6 +63,37 @@
 # FAR-NOT: if (
 # FAR: {{^ *}}return rsi + rdi;
 
+# A test the virtual branch before already made, computed another way: the
+# other way cannot happen there.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_twice","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TWICE
+# TWICE-NOT: if (
+# TWICE: {{^ *}}return rsi + rdi;
+
+# A slot of the frame that the virtual branch before decides: one on each way.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_again","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=AGAIN
+# AGAIN-NOT: if (
+# AGAIN: {{^ *}}return rsi + rdi;
+
+# A branch on a bit of the stack pointer at entry that the calling convention
+# sets, hidden in a product: the other way cannot happen.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_bit","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=BIT
+# BIT-NOT: if (
+# BIT: {{^ *}}return rsi + rdi;
+
+# The top turned by a junk count and back: rotations by a variable count.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_turn","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TURN
+# TURN-NOT: if (
+# TURN: {{^ *}}return rsi + rdi;
+
+# The top or another address, chosen by that bit of the stack pointer: as a
+# value of its own, and inside an address computed on.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_pick","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PICK
+# PICK-NOT: if (
+# PICK: {{^ *}}return rsi + rdi;
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_pick2","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PICK2
+# PICK2-NOT: if (
+# PICK2: {{^ *}}return rsi + rdi;
+
 # A function called later finds the frame by the context: what it writes there
 # counts.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_escape","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ESCAPE
@@ -73,7 +104,7 @@
 # STORES-COUNT-5: mach.store
 # STORES-NOT: mach.store
 
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_twice --func=ctx_again --func=ctx_bit --func=ctx_turn --func=ctx_pick --func=ctx_pick2 --func=ctx_escape 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS ctx_plain (200 trials)
 # DIFF: PASS ctx_slot (200 trials)
 # DIFF: PASS ctx_ones (200 trials)
@@ -86,4 +117,10 @@
 # DIFF: PASS ctx_same (200 trials)
 # DIFF: PASS ctx_align (200 trials)
 # DIFF: PASS ctx_far (200 trials)
+# DIFF: PASS ctx_twice (200 trials)
+# DIFF: PASS ctx_again (200 trials)
+# DIFF: PASS ctx_bit (200 trials)
+# DIFF: PASS ctx_turn (200 trials)
+# DIFF: PASS ctx_pick (200 trials)
+# DIFF: PASS ctx_pick2 (200 trials)
 # DIFF: PASS ctx_escape (200 trials)

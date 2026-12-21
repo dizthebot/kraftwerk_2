@@ -6155,6 +6155,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 #ifdef KRAFTWERK_HAVE_SIMBA
     // Addresses and jump targets behind obfuscated arithmetic.
     dvo.resolve.proveConstantValue = mba::proveConstantValue;
+    dvo.resolve.proveConstantValueUnder = mba::proveConstantValueUnder;
     if (req.mba)
       dvo.resolve.proveCondition = mba::proveConstantCondition;
 #endif

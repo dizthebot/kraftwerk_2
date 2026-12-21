@@ -7,6 +7,7 @@
 handlers:
   .quad h_x, h_y, h_add, h_exit, h_slot, h_ones, h_wide, h_copy, h_paths
   .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same, h_align, h_far
+  .quad h_zero, h_twice, h_again, h_bit, h_nop, h_turn, h_pick, h_pick2
 code_plain:  .byte 0, 1, 2, 3            // x + y
 code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
 code_ones:   .byte 0, 1, 5, 2, 3
@@ -19,6 +20,12 @@ code_many:   .byte 0, 1, 11, 2, 3
 code_same:   .byte 0, 1, 12, 13, 14, 2, 3
 code_align:  .byte 0, 1, 15, 2, 3
 code_far:    .byte 0, 1, 16, 2, 3
+code_twice:  .byte 0, 1, 17, 21, 18, 2, 3
+code_again:  .byte 0, 1, 17, 21, 19, 2, 3
+code_bit:    .byte 0, 1, 20, 2, 3
+code_turn:   .byte 0, 1, 22, 2, 3
+code_pick:   .byte 0, 1, 23, 2, 3
+code_pick2:  .byte 0, 1, 24, 2, 3
 
 .bss
 .balign 16
@@ -66,6 +73,12 @@ program ctx_many, code_many
 program ctx_same, code_same
 program ctx_align, code_align
 program ctx_far, code_far
+program ctx_twice, code_twice
+program ctx_again, code_again
+program ctx_bit, code_bit
+program ctx_turn, code_turn
+program ctx_pick, code_pick
+program ctx_pick2, code_pick2
 
 // After the virtual machine: a function finds the frame by the context and
 // writes to it.
@@ -329,4 +342,111 @@ h_far:
   mov qword ptr [rdx], rax
   mov r8, qword ptr [rdx]
   vpush r8
+  jmp dispatch
+
+// A virtual branch on x == 0: the next instruction runs only then. The flag
+// says which way it went (2: x is 0).
+h_zero:
+  cmp qword ptr [r10 + c_x], 0
+  jne 1f
+  mov byte ptr [r10 + c_flag], 2
+  jmp dispatch
+1:
+  mov byte ptr [r10 + c_flag], 1
+  inc r11
+  jmp dispatch
+h_nop:
+  jmp dispatch
+
+// The same test again, computed another way: (x != 0) + flag is always 2,
+// which only the branch taken before tells.
+h_twice:
+  mov rax, qword ptr [r10 + c_x]
+  mov rcx, rax
+  neg rcx
+  or rcx, rax
+  shr rcx, 63
+  movzx edx, byte ptr [r10 + c_flag]
+  add ecx, edx
+  cmp ecx, 2
+  je dispatch
+  ud2
+
+// The top, or the slot below it when x != 0: one slot on each way of the
+// branch before.
+h_again:
+  mov rax, qword ptr [r10 + c_x]
+  mov rcx, rax
+  neg rcx
+  or rcx, rax
+  shr rcx, 63
+  shl rcx, 3
+  mov rax, qword ptr [r10 + c_vsp]
+  sub rax, rcx
+  mov rcx, qword ptr [rax]
+  not rcx
+  not rcx
+  mov qword ptr [rax], rcx
+  jmp dispatch
+
+// Bit 3 of the stack pointer at entry times an odd number: 8 times anything
+// odd is 8 more than a multiple of 16, and the calling convention makes the
+// stack pointer so. The other way cannot happen.
+h_bit:
+  mov rax, qword ptr [r10 + c_sp]
+  mov rcx, qword ptr [r10 + c_junk]
+  or rcx, 1
+  imul rax, rcx
+  test al, 8
+  jne dispatch
+  ud2
+
+// The top turned left and back right by a junk count (a remainder of the
+// width in the rotation).
+h_turn:
+  mov rax, qword ptr [r10 + c_vsp]
+  mov rcx, qword ptr [r10 + c_junk]
+  rol rax, cl
+  ror rax, cl
+  mov rcx, qword ptr [rax]
+  not rcx
+  not rcx
+  mov qword ptr [rax], rcx
+  jmp dispatch
+
+// The top or another address, chosen by the bit of h_bit: always the top.
+h_pick:
+  mov rax, qword ptr [r10 + c_sp]
+  mov rcx, qword ptr [r10 + c_junk]
+  or rcx, 1
+  imul rax, rcx
+  mov rdx, qword ptr [r10 + c_vsp]
+  mov r8, rdx
+  xor r8, 0x5550
+  test al, 8
+  cmove rdx, r8
+  mov rcx, qword ptr [rdx]
+  not rcx
+  not rcx
+  mov qword ptr [rdx], rcx
+  jmp dispatch
+
+// The same choice between two computed addresses, then computed on: the
+// choice is inside the address.
+h_pick2:
+  mov rax, qword ptr [r10 + c_sp]
+  mov rcx, qword ptr [r10 + c_junk]
+  or rcx, 1
+  imul rax, rcx
+  mov rdx, qword ptr [r10 + c_vsp]
+  mov r8, rdx
+  xor rdx, 8
+  xor r8, 0x5550
+  test al, 8
+  cmove rdx, r8
+  xor rdx, 8
+  mov rcx, qword ptr [rdx]
+  not rcx
+  not rcx
+  mov qword ptr [rdx], rcx
   jmp dispatch
