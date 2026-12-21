@@ -9,9 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include <chrono>
 #include <mutex>
-#include <unordered_map>
 #include "kraftwerk/MBA/MBA.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -273,30 +271,6 @@ Value rebuild(OpBuilder &b, Location loc, IntegerType t, const simba::Expr &e,
   return {};
 }
 
-/// Process-wide cache of simplification results (see runOnOperation).
-std::mutex &cacheMutex() {
-  static std::mutex m;
-  return m;
-}
-std::unordered_map<std::string, simba::Result> &resultCache() {
-  static std::unordered_map<std::string, simba::Result> c;
-  return c;
-}
-bool cachedResult(const std::string &key, simba::Result &r) {
-  std::lock_guard<std::mutex> g(cacheMutex());
-  auto it = resultCache().find(key);
-  if (it == resultCache().end())
-    return false;
-  r = it->second;
-  return true;
-}
-void storeResult(const std::string &key, const simba::Result &r) {
-  std::lock_guard<std::mutex> g(cacheMutex());
-  if (resultCache().size() > 200000)
-    resultCache().clear();
-  resultCache()[key] = r;
-}
-
 struct SimplifyMBAPass
     : PassWrapper<SimplifyMBAPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyMBAPass)
@@ -353,78 +327,37 @@ struct SimplifyMBAPass
       if (before < opts.minNodes)
         continue;
       ++st.candidates;
-      // The same expressions come back on every lift of the same code (the
-      // resolver lifts a function once per iteration): results are cached
-      // by the canonical text (variables numbered in visiting order, so the
+      // Linear MBAs come back exact by construction; with requireProof
+      // anything else is proven before it is used (Options::exact). SiMBA's
+      // general route stops at 16 bits: wider slices that do not simplify
+      // get a 16-bit candidate proven at the full width (narrowRoute). The
+      // same expressions come back on every lift of the same code (the
+      // resolver lifts a function once per iteration), so results are
+      // cached (the variables are numbered in visiting order, so a cached
       // result's variables mean the same leaves).
-      std::string key = std::to_string(t.getWidth()) +
-                        (opts.requireProof ? "p:" : "s:") + e.str();
-      simba::Result r;
-      if (!cachedResult(key, r)) {
-        // KRAFTWERK_MBA_SLOW=MS: report expressions that take longer than
-        // MS milliseconds, with the time of each step.
-        static const long slowMs = [] {
-          const char *v = getenv("KRAFTWERK_MBA_SLOW");
-          return v ? std::atol(v) : -1L;
-        }();
-        using Clock = std::chrono::steady_clock;
-        auto t0 = Clock::now();
-        auto ms = [](Clock::time_point a, Clock::time_point b) {
-          return std::chrono::duration<double, std::milli>(b - a).count();
-        };
-        // Linear MBAs come back exact by construction; anything else is
-        // proven with Z3 before it is used.
-        r = simba::simplify(e);
-        auto t1 = Clock::now(), t2 = t1, t3 = t1;
-        if (r.status == simba::Status::Simplified &&
-            r.guarantee == simba::Guarantee::Sampled && opts.requireProof) {
-          // Linear MBAs with constants inside the bitwise parts are decided
-          // exactly without a solver (simba::decideLinearEquivalence); the
-          // rest is proven by simplifying again with Z3.
-          if (auto same = simba::decideLinearEquivalence(e, r.expr)) {
-            if (*same) {
-              r.guarantee = simba::Guarantee::Proven;
-            } else {
-              r.status = simba::Status::Invalid;
-              r.guarantee = simba::Guarantee::None;
-            }
-          } else {
-            simba::Options prove;
-            prove.prove = true;
-            r = simba::simplify(e, prove);
-          }
-          t2 = Clock::now();
-        }
-        // SiMBA's general route works up to 16 bits. For wider slices,
-        // simplify at 16 bits and keep the candidate only if it is proven
-        // equal at the full width.
-        if (r.status != simba::Status::Simplified && t.getWidth() > 16) {
-          simba::ExprBuilder narrow(16);
-          simba::Result r16 = simba::simplify(narrow.import(e));
-          if (r16.status == simba::Status::Simplified) {
-            simba::Expr wide = conv.b.import(r16.expr);
-            if (simba::proveEquivalent(e, wide)) {
-              r.status = simba::Status::Simplified;
-              r.guarantee = simba::Guarantee::Proven;
-              r.expr = wide;
-            }
-          }
-          t3 = Clock::now();
-        }
-        if (slowMs >= 0 && ms(t0, Clock::now()) >= double(slowMs)) {
-          std::string at;
-          llvm::raw_string_ostream os(at);
-          op->getLoc().print(os);
-          llvm::errs() << llvm::formatv(
-              "mba slow {0:f1} ms (simplify {1:f1}, prove {2:f1}, 16-bit "
-              "route {3:f1}) {4} i{5} {6} nodes, {7}: {8}\n",
-              ms(t0, Clock::now()), ms(t0, t1),
-              t2 > t1 ? ms(t1, t2) : 0.0, t3 > t1 ? ms(std::max(t1, t2), t3) : 0.0,
-              at, t.getWidth(), before,
-              r.status == simba::Status::Simplified ? "simplified" : "not simplified",
-              e.str().substr(0, 300));
-        }
-        storeResult(key, r);
+      simba::Options so;
+      so.exact = opts.requireProof;
+      so.narrowRoute = true;
+      so.cache = true;
+      simba::Result r = simba::simplify(e, so);
+      // KRAFTWERK_MBA_SLOW=MS: report expressions that take longer than MS
+      // milliseconds, with the time of each step.
+      static const long slowMs = [] {
+        const char *v = getenv("KRAFTWERK_MBA_SLOW");
+        return v ? std::atol(v) : -1L;
+      }();
+      double total = r.times.simplify + r.times.prove + r.times.narrow;
+      if (!r.cached && slowMs >= 0 && total >= double(slowMs)) {
+        std::string at;
+        llvm::raw_string_ostream os(at);
+        op->getLoc().print(os);
+        llvm::errs() << llvm::formatv(
+            "mba slow {0:f1} ms (simplify {1:f1}, prove {2:f1}, 16-bit "
+            "route {3:f1}) {4} i{5} {6} nodes, {7}: {8}\n",
+            total, r.times.simplify, r.times.prove, r.times.narrow, at,
+            t.getWidth(), before,
+            r.status == simba::Status::Simplified ? "simplified" : "not simplified",
+            e.str().substr(0, 300));
       }
       bool exact = r.guarantee == simba::Guarantee::Construction ||
                    r.guarantee == simba::Guarantee::Proven;
