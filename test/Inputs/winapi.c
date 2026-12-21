@@ -10,6 +10,11 @@ typedef unsigned long long u64;
 typedef unsigned short u16;
 
 void __stack_chk_fail(void) { __builtin_trap(); }
+void *memset(void *d, int c, unsigned long n) {
+  for (volatile unsigned char *p = d; n--; ++p)
+    *p = (unsigned char)c;
+  return d;
+}
 
 enum {
   LoadLibraryA, GetProcAddress, LocalAlloc, LocalFree, GetThreadLocale,
@@ -112,6 +117,85 @@ MS void start(void) {
   CHECK(ok);
   fn5 folder = (fn5)CALL(2, GetProcAddress, shfolder, P("SHGetFolderPathW"));
   CHECK(folder(0, 0x1a, 0, 0, P(wbuf)) == 0 && eqW(wbuf, "C:\\ProgramData"));
+  // 22-31: the program's own file, the clock, the last error, threads,
+  // memory, time, snapshots and ntdll's own forms.
+  u64 k32 = CALL(1, LoadLibraryA, P("kernel32.dll"));
+  u64 nt = CALL(1, LoadLibraryA, P("ntdll.dll"));
+#define K(name) CALL(2, GetProcAddress, k32, P(#name))
+#define N(name) CALL(2, GetProcAddress, nt, P(#name))
+  u64 h = ((fn6)K(CreateFileA))(P("C:\\prog.exe"), 0x80000000, 1, 0, 3, 0);
+  unsigned char hdr[4] = {0};
+  unsigned got = 0;
+  CHECK(h != ~0ull && ((fn5)K(ReadFile))(h, P(hdr), 2, P(&got), 0) == 1 &&
+        got == 2 && hdr[0] == 'M' && hdr[1] == 'Z');
+  unsigned size = (unsigned)((fn2)K(GetFileSize))(h, 0);
+  unsigned lfanew = 0;
+  ((fn4)K(SetFilePointer))(h, 0x3c, 0, 0);
+  ((fn5)K(ReadFile))(h, P(&lfanew), 4, P(&got), 0);
+  CHECK(((fn4)K(SetFilePointer))(h, 0, 0, 2) == size && size > 0x200 &&
+        ((fn4)K(SetFilePointer))(h, lfanew, 0, 0) == lfanew &&
+        ((fn5)K(ReadFile))(h, P(hdr), 4, P(&got), 0) == 1 && hdr[0] == 'P' &&
+        hdr[1] == 'E' && hdr[2] == 0 && hdr[3] == 0);
+  CHECK(((fn1)K(CloseHandle))(h) == 1 &&
+        ((fn6)K(CreateFileA))(P("C:\\other.txt"), 0x80000000, 1, 0, 3, 0) ==
+            ~0ull &&
+        ((fn0)K(GetLastError))() == 2);
+  // ntdll: the NT path, NtOpenFile, NtReadFile at an offset, the size.
+  static const u16 own[] = {'C', ':', '\\', 'p', 'r', 'o', 'g', '.', 'e', 'x',
+                            'e', 0};
+  u64 ntName[2] = {0}, attrs[6] = {48, 0, P(ntName), 0x40, 0, 0}, iosb[2];
+  u64 fh = 0, at = 0;
+  int ntOk = ((fn4)N(RtlDosPathNameToNtPathName_U))(P(own), P(ntName), 0, 0) ==
+                 1 &&
+             (ntName[0] & 0xffff) == 2 * 15 &&
+             ((fn6)N(NtOpenFile))(P(&fh), 0x80100000, P(attrs), P(iosb), 1,
+                                  0x20) == 0;
+  unsigned char two[2] = {0};
+  typedef MS u64 (*fn9)(u64, u64, u64, u64, u64, u64, u64, u64, u64);
+  ntOk = ntOk &&
+         ((fn9)N(NtReadFile))(fh, 0, 0, 0, P(iosb), P(two), 2, P(&at), 0) ==
+             0 &&
+         two[0] == 'M' && iosb[1] == 2;
+  u64 standard[3] = {0};
+  ntOk = ntOk &&
+         ((fn5)N(NtQueryInformationFile))(fh, P(iosb), P(standard), 24, 5) ==
+             0 &&
+         standard[1] == size && ((fn1)N(NtClose))(fh) == 0;
+  CHECK(ntOk);
+  // The clock moves on, Sleep by what it asks for.
+  u64 t0 = ((fn0)K(GetTickCount))();
+  ((fn1)K(Sleep))(50);
+  u64 t1 = ((fn0)K(GetTickCount))(), c0 = 0, c1 = 0;
+  ((fn1)K(QueryPerformanceCounter))(P(&c0));
+  ((fn1)K(QueryPerformanceCounter))(P(&c1));
+  CHECK(t1 - t0 >= 50 && t1 - t0 < 60 && c1 > c0);
+  ((fn1)K(SetLastError))(5);
+  CHECK(((fn0)K(GetLastError))() == 5);
+  // A thread is created but does not run here.
+  static volatile int ran;
+  unsigned tid = 0;
+  u64 th = ((fn6)K(CreateThread))(0, 0, P(&ran), 0, 0, P(&tid));
+  CHECK(th && tid && ((fn2)K(WaitForSingleObject))(th, ~0u) == 0 && !ran);
+  // Memory: copies within the process, what is mapped.
+  unsigned src = 0x12345678, dst = 0;
+  u64 done = 0;
+  CHECK(((fn5)K(WriteProcessMemory))(~0ull, P(&dst), P(&src), 4, P(&done)) ==
+            1 &&
+        dst == src && done == 4 && ((fn2)K(IsBadReadPtr))(P(&src), 4) == 0 &&
+        ((fn2)K(IsBadReadPtr))(0x10, 4) == 1);
+  // The date, an empty snapshot, ntdll's GetProcAddress.
+  u16 st[8] = {0};
+  ((fn1)K(GetLocalTime))(P(st));
+  u64 snap = ((fn2)K(CreateToolhelp32Snapshot))(8, 0);
+  unsigned entry[140] = {sizeof(entry)};
+  CHECK(st[0] == 2026 && st[1] == 1 && snap != ~0ull &&
+        ((fn2)K(Module32First))(snap, P(entry)) == 0 &&
+        ((fn0)K(GetLastError))() == 18);
+  u64 ansi[2] = {0}, proc = 0;
+  ((fn2)N(RtlInitString))(P(ansi), P("GetTickCount"));
+  CHECK((ansi[0] & 0xffff) == 12 && ((ansi[0] >> 16) & 0xffff) == 13 &&
+        ((fn4)N(LdrGetProcedureAddress))(k32, P(ansi), 0, P(&proc)) == 0 &&
+        proc == K(GetTickCount));
   CALL(1, KraftwerkTestResult, bad);
   __builtin_trap();
 }

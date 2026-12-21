@@ -287,6 +287,8 @@ public:
   bool isMainProgram() const { return peProgram; }
   /// PE: raw header bytes mapped at imageBase() (SizeOfHeaders), else empty.
   llvm::ArrayRef<uint8_t> headerBytes() const { return peHeaders; }
+  /// The file this image was loaded from (load()), else empty.
+  const std::string &sourcePath() const { return source; }
 
   std::optional<uint64_t> symbolAddress(llvm::StringRef name) const;
   std::optional<std::string> symbolAt(uint64_t addr) const;
@@ -311,6 +313,8 @@ public:
   std::vector<uint64_t> guardFunctions() const;
 
 private:
+  static llvm::Expected<BinaryImage> loadFile(llvm::StringRef path);
+  std::string source;
   static llvm::Expected<BinaryImage> loadBuffer(std::unique_ptr<llvm::MemoryBuffer> data,
                                                 llvm::StringRef path);
   static llvm::Expected<BinaryImage> loadCoffArchive(const llvm::MemoryBuffer &data,

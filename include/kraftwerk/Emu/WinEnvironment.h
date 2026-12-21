@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -81,13 +83,40 @@ public:
 
   /// What GetCommandLine returns.
   std::string commandLine = "prog.exe";
+  /// The program's own path, as GetModuleFileName gives it.
+  std::string modulePath = "C:\\prog.exe";
+  /// The file on this machine the image came from: opening `modulePath`
+  /// (a loader that checks or reads its own file) reads it. Empty: no file
+  /// can be opened.
+  std::string imageFile;
 
   std::vector<std::string> apiLog;
   unsigned apiCalls = 0;
+  /// Start addresses of threads the program created (CreateThread); they
+  /// are not run.
+  std::vector<uint64_t> threadsNotRun;
   /// Protection set by VirtualProtect, per page.
   std::map<uint64_t, uint32_t> pageProtection;
 
 private:
+  /// A file the program opened: its bytes and the position.
+  struct OpenFile {
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
+    uint64_t pos = 0;
+  };
+  /// A handle for the Windows path `path` (DOS or NT form) opened for
+  /// reading, or nothing (not found).
+  std::optional<uint64_t> openFile(const std::string &path);
+  /// The text of the UNICODE_STRING at `a`.
+  std::string readUnicodeString(uint64_t a);
+  std::map<uint64_t, OpenFile> files;
+  uint64_t nextFile = 0x300;
+  std::shared_ptr<const std::vector<uint8_t>> imageFileBytes;
+  uint32_t lastError = 0;
+  /// The time GetTickCount and QueryPerformanceCounter tell, in
+  /// microseconds since start-up (GetTickCount began at 0x100000 ms).
+  uint64_t clockUs = 0x100000ull * 1000 - 1;
+
   void api(uint64_t addr);
   uint64_t moduleHandle(std::string name);
   uint64_t ensureSyntheticModule(const std::string &dllLower);
@@ -123,6 +152,10 @@ private:
     std::map<uint64_t, uint64_t> heapSizes, tls;
     uint64_t nextTls = 1;
     std::map<uint64_t, uint32_t> pageProtection;
+    uint64_t clockUs = 0;
+    uint32_t lastError = 0;
+    std::map<uint64_t, OpenFile> files;
+    uint64_t nextFile = 0;
   } marked;
 };
 

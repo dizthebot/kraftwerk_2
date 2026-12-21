@@ -17,11 +17,27 @@ void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {
   // Expose loader-allocated heap buffers (e.g. VMProtect's runtime tables
   // allocated via ExAllocatePool/VirtualAlloc) as writable, non-executable
   // segments so devirtualization can read them (under image assumptions).
+  // Pages the run made executable are code (in pieces of the same kind).
+  auto executable = [&](uint64_t a) {
+    for (auto [lo, size] : run.executable)
+      if (a >= lo && a - lo < size)
+        return true;
+    return false;
+  };
   for (const auto &[addr, bytes] : run.otherMemory) {
-    if (addr >= WinEnvironment::kHeapBase &&
-        addr < WinEnvironment::kModuleBase)
-      image.addSegment(addr, bytes, ".loader_heap", /*writable=*/true,
-                       /*executable=*/false);
+    if (addr < WinEnvironment::kHeapBase || addr >= WinEnvironment::kModuleBase)
+      continue;
+    constexpr uint64_t kPage = WinEnvironment::kPage;
+    for (uint64_t off = 0; off < bytes.size();) {
+      const bool code = executable(addr + off);
+      uint64_t end = off;
+      while (end < bytes.size() && executable(addr + end) == code)
+        end = std::min<uint64_t>(bytes.size(), (end + kPage) & ~(kPage - 1));
+      image.addSegment(addr + off,
+                       llvm::ArrayRef<uint8_t>(bytes).slice(off, end - off),
+                       ".loader_heap", /*writable=*/true, code);
+      off = end;
+    }
   }
   image.addExceptionTableFunctions();
   for (const auto &[slot, name] : run.resolvedSlots)

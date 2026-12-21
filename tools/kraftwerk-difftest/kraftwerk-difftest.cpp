@@ -110,6 +110,9 @@ static cl::opt<bool> emulateLoaderOpt(
 static cl::opt<std::string> emulateArgs(
     "emulate-args", cl::init(""),
     cl::desc("with --emulate-loader: command-line arguments of the program"));
+static cl::opt<unsigned long long> emulateLimit(
+    "emulate-limit", cl::init(0),
+    cl::desc("with --emulate-loader: instruction limit (0 = default)"));
 static cl::opt<unsigned long long> emulateStopAt(
     "emulate-stop-at", cl::init(0),
     cl::desc("with --emulate-loader: run the program up to this address and "
@@ -484,6 +487,7 @@ public:
     env = std::make_unique<WinEnvironment>(
         uc, base, [this](uint64_t a, uint64_t s) { return mapBoth(a, s); });
     env->adoptThunks(thunks);
+    env->imageFile = image.sourcePath();
     env->onStop = [this](const std::string &why) { envStop = why; };
     env->onCall = [this](const std::string &name) {
       apiCalls.push_back(describeCall(name));
@@ -1392,6 +1396,27 @@ extern "C" unsigned __int128 kraftwerkCpuid(uint32_t leaf, uint32_t sub) {
   return v;
 }
 
+/// The FXSAVE header of the reference (x87 state, MXCSR_MASK): half 0 is
+/// bytes 0-15, half 1 bytes 16-31.
+extern "C" unsigned __int128 kraftwerkFxsaveHeader(uint32_t half) {
+  uint64_t r[2] = {0, 0};
+  if (activeHarness->useHost) {
+    alignas(16) uint8_t area[512];
+    asm volatile("fxsave %0" : "=m"(area));
+    std::memcpy(r, area + 16 * (half & 1), 16);
+  } else {
+    // mov r8, rsp; sub rsp, 0x220; and rsp, -16; fxsave [rsp]; shl ecx, 4;
+    // mov rax, [rsp + rcx]; mov rdx, [rsp + rcx + 8]; mov rsp, r8; ret
+    activeHarness->query({0x49, 0x89, 0xe0, 0x48, 0x81, 0xec, 0x20, 0x02, 0x00,
+                          0x00, 0x48, 0x83, 0xe4, 0xf0, 0x0f, 0xae, 0x04, 0x24,
+                          0xc1, 0xe1, 0x04, 0x48, 0x8b, 0x04, 0x0c, 0x48, 0x8b,
+                          0x54, 0x0c, 0x08, 0x4c, 0x89, 0xc4, 0xc3},
+                         {{UC_X86_REG_RCX, half & 1}},
+                         {UC_X86_REG_RAX, UC_X86_REG_RDX}, r);
+  }
+  return (static_cast<unsigned __int128>(r[1]) << 64) | r[0];
+}
+
 extern "C" uint64_t kraftwerkXgetbv(uint32_t xcr) {
   uint64_t r[2];
   activeHarness->query({0x0F, 0x01, 0xD0, 0xC3}, {{UC_X86_REG_RCX, xcr}},
@@ -1515,6 +1540,9 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
         orc::ExecutorAddr::fromPtr(&kraftwerkCpuid), JITSymbolFlags::Exported};
     map[interner("__kraftwerk_xgetbv")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkXgetbv), JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_fxsave_header")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkFxsaveHeader),
+        JITSymbolFlags::Exported};
     map[interner("__kraftwerk_call_state")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkCallState),
         JITSymbolFlags::Exported};
@@ -1674,6 +1702,18 @@ std::vector<Form> buildForms() {
   for (unsigned w : {32u, 64u})
     f.push_back({ZYDIS_MNEMONIC_MOVNTI, "m,r", w, 0});
   f.push_back({ZYDIS_MNEMONIC_STMXCSR, "m", 32, 0});
+  // The 512-byte FXSAVE area (x87 not modelled in 64-bit code: saved as
+  // empty after fninit, the state a process starts in). Against this CPU:
+  // Unicorn starts with control word 0 and every tag full, and does not
+  // write the opcode field.
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_FXSAVE, ZYDIS_MNEMONIC_FXSAVE64})
+    f.push_back({m, "m", 0, 0, I::None, {}, false, {}, 1, 4096, 1, true});
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_FXRSTOR, ZYDIS_MNEMONIC_FXRSTOR64})
+    f.push_back({m, "m", 0, 0, I::None, {}, false, {}, 1, 4096});
+  // x87 control without a modelled effect in 64-bit code.
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_FWAIT, ZYDIS_MNEMONIC_FNINIT, ZYDIS_MNEMONIC_FNCLEX})
+    f.push_back({m, "", 0, 0});
   for (const char *ops : {"x,x,i", "x,m,i"})
     f.push_back({ZYDIS_MNEMONIC_PSHUFD, ops, 128, 0});
   f.push_back({ZYDIS_MNEMONIC_MOVD, "x,r", 32, 32});
@@ -2457,6 +2497,7 @@ int runForms(mlir::MLIRContext &ctx) {
   BinaryImage pageImage =
       BinaryImage::fromBytes(kCodeAddr, std::vector<uint8_t>(kPage, 0));
   Harness harness(pageImage);
+  activeHarness = &harness; // environment queries (fxsave's header)
   if (!harness.setup()) {
     errs() << harness.error() << "\n";
     return 2;
@@ -2732,6 +2773,8 @@ int main(int argc, char **argv) {
   if (emulateLoaderOpt) {
     EmulateOptions eo;
     eo.stopAt = emulateStopAt;
+    if (emulateLimit)
+      eo.maxInstructions = emulateLimit;
     if (!emulateArgs.empty())
       eo.commandLine += " " + emulateArgs;
     auto run = emulateLoader(*image, eo);

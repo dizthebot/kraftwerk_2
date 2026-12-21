@@ -17,8 +17,13 @@ def : Sem<["xchg"], [(bind $a, (op 0)), (bind $b, (op 1)),
                      (set (op 0), $b), (set (op 1), $a)]>;
 def : Sem<["bswap"], [(set (op 0), (bswap (op 0)))]>;
 // Fences only order memory between threads and devices; ldmxcsr is dropped
-// because FP semantics assume the default MXCSR (stmxcsr stores it).
-def : Sem<["lfence", "sfence", "mfence", "ldmxcsr"], []>;
+// because FP semantics assume the default MXCSR (stmxcsr stores it); fwait
+// only raises pending x87 exceptions, which are not modelled.
+def : Sem<["lfence", "sfence", "mfence", "ldmxcsr", "fwait"], []>;
+// 64-bit code: the x87 state is not modelled (fxsave's header comes from the
+// environment), so resetting it changes nothing here. i386 lifts x87
+// instructions with their own semantics before these (X87.cpp).
+def : Sem<["fninit", "fnclex"], []>;
 def : Sem<["stmxcsr"], [(set (op 0), (cst 0x1F80, 32))]>;
 // Non-temporal stores are plain stores.
 def : Sem<["movntps", "movntpd", "movntdq", "movnti"], [(set (op 0), (op 1))]>;

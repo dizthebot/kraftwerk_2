@@ -111,6 +111,7 @@ struct Runner {
       };
       if (req.loader)
         env->adoptThunks(req.loader->thunks);
+      env->imageFile = image.sourcePath();
       if (llvm::Error e = env->setup())
         return e;
       setReg(UC_X86_REG_GS_BASE, WinEnvironment::kTeb);

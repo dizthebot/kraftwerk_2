@@ -15,8 +15,8 @@
 
 # All eight x87 registers, the control word and C0/C2/C3 are compared
 # (logical st(i) = physical register (TOP + i) mod 8).
-# RUN: kraftwerk-difftest %t.x87 --trials=200 --func=dadd:any,any,any,any --func=fmix:any,small --func=toint:any,any --func=tol:any,any --func=less:any,any,any,any --func=ld:any,any,any,any,any,any --func=dsel:any,any,any,any --func=dabs:any,any --func=conv:any,small | FileCheck %s --check-prefix=X87
-# RUN: kraftwerk-difftest %t.x87 --abi=cdecl --trials=200 --func=dadd:any,any,any,any --func=fmix:any,small --func=toint:any,any --func=tol:any,any --func=less:any,any,any,any --func=ld:any,any,any,any,any,any --func=dsel:any,any,any,any --func=dabs:any,any --func=conv:any,small | FileCheck %s --check-prefix=X87
+# RUN: kraftwerk-difftest %t.x87 --trials=200 --func=dadd:any,any,any,any --func=fmix:any,small --func=toint:any,any --func=tol:any,any --func=less:any,any,any,any --func=ld:any,any,any,any,any,any --func=dsel:any,any,any,any --func=dabs:any,any --func=conv:any,small --func=fxsv:any,any,any,any | FileCheck %s --check-prefix=X87
+# RUN: kraftwerk-difftest %t.x87 --abi=cdecl --trials=200 --func=dadd:any,any,any,any --func=fmix:any,small --func=toint:any,any --func=tol:any,any --func=less:any,any,any,any --func=ld:any,any,any,any,any,any --func=dsel:any,any,any,any --func=dabs:any,any --func=conv:any,small --func=fxsv:any,any,any,any | FileCheck %s --check-prefix=X87
 # X87: PASS dadd
 # X87: PASS fmix
 # X87: PASS toint
@@ -26,6 +26,7 @@
 # X87: PASS dsel
 # X87: PASS dabs
 # X87: PASS conv
+# X87: PASS fxsv
 
 # RUN: kraftwerk-server %t.basic --tool=lift --tool-args='{"addr":"add3","view":"c"}' | FileCheck %s --check-prefix=ADD3
 # ADD3: C signature: i32 add3([esp+4], [esp+8], [esp+12])

@@ -1,0 +1,40 @@
+# A virtual machine in a Windows program whose context holds an address in
+# the frame (test/Inputs/vm/winvm.S): what a call may write decides what
+# stays known after it.
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.tramp=0x140030000 %S/../Inputs/vm/winvm.S -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError,EnterCriticalSection,LeaveCriticalSection,ExitProcess
+
+# GetLastError writes no memory of the program: the frame stays known.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_err","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ERR
+# ERR: ; devirtualized:
+# ERR: GetLastError();
+# ERR: {{^ *}}return rdx + rcx;
+
+# The critical section APIs write only the CRITICAL_SECTION: the bytecode
+# pointer kept next to it, and the frame, stay known.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_lock","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LOCK
+# LOCK: ; devirtualized:
+# LOCK: EnterCriticalSection(
+# LOCK: LeaveCriticalSection(
+# LOCK: {{^ *}}return rdx + rcx;
+
+# Code the evaluation wrote itself is lifted from the bytes it stored.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_tramp","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TRAMP
+# TRAMP: ; devirtualized: 6 virtual instructions
+# TRAMP: {{^ *}}return rdx + rcx;
+
+# Entered again through the helper it was entered through first, and a small
+# helper in between: both evaluated, not called.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"vm_twice","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TWICE
+# TWICE: ; devirtualized: 8 virtual instructions in 2 interpreter run(s)
+# TWICE-NOT: peek(
+# TWICE-NOT: enter_add(
+# TWICE: uint64_t [[T:t[0-9]+]] = rdx + rcx;
+# TWICE: return [[T]] + rdx;
+
+# Each against the program run in the emulated Windows environment.
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS win_err
+# DIFF: PASS win_lock
+# DIFF: PASS win_tramp
+# DIFF: PASS vm_twice

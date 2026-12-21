@@ -19,6 +19,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
 
 using namespace mlir;
 using namespace kraftwerk;
@@ -426,5 +427,68 @@ bool SemBuilder::x87() {
   if (popAfter)
     pop();
   (void)constant80;
+  return true;
+}
+
+/// fxsave / fxrstor (and the 64 forms): the 512-byte FXSAVE area at the
+/// memory operand. MXCSR is the default (as stmxcsr stores it; fxrstor, like
+/// ldmxcsr, leaves it). Bytes 416-511 are not written. The header's other
+/// fields come from the environment (`mach.opaque "fxsave_header"`, two
+/// 128-bit halves): in 64-bit code the x87 state is not modelled (saved with
+/// empty registers, zeros, not restored), and MXCSR_MASK depends on the CPU.
+/// On i386 the modelled part (st(i), the control word, C0-C3) goes in and
+/// out; TOP and the tag word read as 0.
+bool SemBuilder::fxState(bool mode32) {
+  const ZydisMnemonic m = insn->mnemonic;
+  const bool save =
+      m == ZYDIS_MNEMONIC_FXSAVE || m == ZYDIS_MNEMONIC_FXSAVE64;
+  unsigned mem = 0;
+  while (mem < insn->operand_count_visible &&
+         ops[mem].type != ZYDIS_OPERAND_TYPE_MEMORY)
+    ++mem;
+  if (mem == insn->operand_count_visible)
+    return false;
+  Value base = addr(mem);
+  auto at = [&](unsigned off) { return add(base, cst(off, widthOf(base))); };
+  const unsigned nXmm = mode32 ? 8 : 16;
+  if (save) {
+    auto header = [&](unsigned half) -> Value {
+      return mach::OpaqueOp::create(b, loc, b.getIntegerType(128),
+                                    "fxsave_header",
+                                    mlir::ValueRange{cst(half, 32)});
+    };
+    Value lo = header(0), hi = header(1);
+    if (mode32) {
+      Value sw = cst(0, 16);
+      for (auto [k, bit] : {std::pair{0u, 8u}, {1u, 9u}, {2u, 10u}, {3u, 14u}})
+        sw = or_(sw, shl(slice(next.gpr[kC0 + k], 0, 16), cst(bit, 16)));
+      store(at(0), slice(next.gpr[kCw], 0, 16));
+      store(at(2), sw);
+      store(at(4), cst(0, 64)); // tag word (abridged), opcode, FIP low
+    } else {
+      store(at(0), slice(lo, 0, 96)); // control, status, tags, opcode, FIP
+    }
+    store(at(12), slice(lo, 96, 32)); // FIP high / CS
+    store(at(16), slice(hi, 0, 64));  // FDP
+    store(at(24), cst(0x1f80, 32));
+    store(at(28), slice(hi, 96, 32)); // MXCSR_MASK
+    for (unsigned i = 0; i < 8; ++i)
+      store(at(32 + 16 * i),
+            mode32 ? zext(128, slice(next.xmm[kSt0 + i], 0, 80))
+                   : cst(llvm::APInt(128, 0)));
+    for (unsigned i = 0; i < nXmm; ++i)
+      store(at(160 + 16 * i), next.xmm[i]);
+    return true;
+  }
+  if (mode32) {
+    next.gpr[kCw] = zext(64, load(16, at(0)));
+    Value sw = load(16, at(2));
+    for (auto [k, bit] : {std::pair{0u, 8u}, {1u, 9u}, {2u, 10u}, {3u, 14u}})
+      next.gpr[kC0 + k] = zext(64, slice(sw, bit, 1));
+    for (unsigned i = 0; i < 8; ++i)
+      next.xmm[kSt0 + i] = zext(128, load(80, at(32 + 16 * i)));
+  }
+  for (unsigned i = 0; i < nXmm; ++i)
+    setXmm(i, load(128, at(160 + 16 * i)));
   return true;
 }

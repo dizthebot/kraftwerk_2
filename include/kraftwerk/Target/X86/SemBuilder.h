@@ -49,6 +49,8 @@ public:
   /// x87 instructions (i386; see X87.cpp for the state they use).
   static bool isX87(ZydisMnemonic m);
   bool x87();
+  /// fxsave/fxrstor(64); false without a memory operand.
+  bool fxState(bool mode32);
 
   /// Starts lifting `insn` at `pc`; the initial state is the current one.
   void begin(uint64_t pc, const ZydisDecodedInstruction &insn,

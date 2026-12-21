@@ -2,7 +2,7 @@
 // a PE through make-pe-from-elf.py --imports.
 #define MS __attribute__((ms_abi))
 typedef unsigned long long u64;
-enum { LocalAlloc, TlsAlloc, CreateFileA, ExitProcess, NIMPORTS };
+enum { LocalAlloc, TlsAlloc, CreateNamedPipeA, ExitProcess, NIMPORTS };
 void *__kraftwerk_iat[NIMPORTS + 1] = {0};
 typedef MS u64 (*fn1)(u64);
 typedef MS u64 (*fn0)(void);
@@ -29,8 +29,8 @@ MS u64 deref(u64 **p) { return *p[0] + *p[3]; }
 // Ends in an API the environment does not have.
 MS u64 open(u64 access) {
   char name[6] = {'a', '.', 't', 'x', 't', 0};
-  return ((fn7)__kraftwerk_iat[CreateFileA])(name, (unsigned)access, 1, 0, 3,
-                                             0x80, 0);
+  return ((fn7)__kraftwerk_iat[CreateNamedPipeA])(name, (unsigned)access, 1,
+                                                  0, 3, 0x80, 0);
 }
 
 MS void leave(u64 code) {

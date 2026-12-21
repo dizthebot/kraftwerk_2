@@ -15,7 +15,11 @@
 //   C runtime start-up (startup info, the command line, an empty
 //   environment, module file name, standard handles as consoles, code page
 //   1252 with Latin-1 conversions), and console/file output (accepted,
-//   logged).
+//   logged). The program's own file (`modulePath`, served from `imageFile`)
+//   can be opened and read, through kernel32 (CreateFile, ReadFile,
+//   SetFilePointer(Ex), GetFileSize(Ex)) and ntdll (NtCreateFile,
+//   NtOpenFile, NtReadFile, NtQueryInformationFile, NtSetInformationFile,
+//   NtClose); other files are not found.
 //   ExitProcess/TerminateProcess and any other API stop emulation (onStop).
 //
 //===----------------------------------------------------------------------===//
@@ -64,6 +68,48 @@ std::string WinEnvironment::readString(uint64_t a, bool wide) {
     s.push_back(char(c));
   }
   return s;
+}
+
+std::string WinEnvironment::readUnicodeString(uint64_t a) {
+  uint16_t len = 0;
+  uint64_t buf = 0;
+  if (!a || uc_mem_read(uc, a, &len, 2) != UC_ERR_OK ||
+      uc_mem_read(uc, a + 8, &buf, 8) != UC_ERR_OK)
+    return "";
+  std::string s;
+  for (unsigned i = 0; i < len / 2u; ++i) {
+    uint16_t c = 0;
+    if (uc_mem_read(uc, buf + 2 * i, &c, 2) != UC_ERR_OK)
+      break;
+    s.push_back(char(c));
+  }
+  return s;
+}
+
+std::optional<uint64_t> WinEnvironment::openFile(const std::string &path) {
+  StringRef p(path);
+  for (StringRef prefix : {"\\??\\", "\\\\?\\", "\\\\.\\"})
+    if (p.starts_with(prefix)) {
+      p = p.drop_front(prefix.size());
+      break;
+    }
+  StringRef own(modulePath);
+  StringRef ownName = own.rsplit('\\').second;
+  if (imageFile.empty() ||
+      !(p.equals_insensitive(own) || p.equals_insensitive(ownName)))
+    return std::nullopt;
+  if (!imageFileBytes) {
+    auto buf = MemoryBuffer::getFile(imageFile, /*IsText=*/false,
+                                     /*RequiresNullTerminator=*/false);
+    if (!buf)
+      return std::nullopt;
+    imageFileBytes = std::make_shared<const std::vector<uint8_t>>(
+        (*buf)->getBufferStart(), (*buf)->getBufferEnd());
+  }
+  uint64_t h = nextFile;
+  nextFile += 4;
+  files[h] = OpenFile{imageFileBytes, 0};
+  return h;
 }
 
 void WinEnvironment::stop(const std::string &why) {
@@ -369,7 +415,8 @@ uint64_t WinEnvironment::heapGrow(uint64_t size) {
 
 void WinEnvironment::mark() {
   heapChunkLeft = 0; // what comes next gets a chunk of its own
-  marked = {heapTop, heapSizes, tls, nextTls, pageProtection};
+  marked = {heapTop, heapSizes, tls, nextTls, pageProtection,
+            clockUs, lastError, files, nextFile};
 }
 
 void WinEnvironment::rewind() {
@@ -383,6 +430,10 @@ void WinEnvironment::rewind() {
   tls = marked.tls;
   nextTls = marked.nextTls;
   pageProtection = marked.pageProtection;
+  clockUs = marked.clockUs;
+  lastError = marked.lastError;
+  files = marked.files;
+  nextFile = marked.nextFile;
   apiLog.clear();
 }
 
@@ -511,8 +562,10 @@ void WinEnvironment::api(uint64_t addr) {
       {"RtlEncodePointer", ~0ull},
       {"RtlDecodePointer", ~0ull},
       {"FlushFileBuffers", 1},
+      // Pages stay in memory anyway.
+      {"VirtualLock", 1},
+      {"VirtualUnlock", 1},
       {"SetStdHandle", 1},
-      {"GetFileSizeEx", 0},
   };
   if (auto c = constants.find(fn.str()); c != constants.end()) {
     ret = c->second == ~0ull ? a1 : c->second;
@@ -569,10 +622,15 @@ void WinEnvironment::api(uint64_t addr) {
     }
     if (a1)
       map(at, size); // unless it is mapped already
+    // The protection asked for (code a loader puts there runs from it).
+    for (uint64_t p = at; p < at + size; p += kPage)
+      pageProtection[p] = uint32_t(a4);
     ret = at;
     log += formatv("({0:x}, {1:x}) = {2:x}", a1, a2, at).str();
   } else if (fn == "VirtualFree" || fn == "CloseHandle" ||
              fn == "FlushInstructionCache") {
+    if (fn == "CloseHandle")
+      files.erase(a1);
     ret = 1;
   } else if (fn == "IoAllocateMdl") {
     // Kernel MDL remapping idiom used by packed drivers (e.g. VMProtect)
@@ -670,8 +728,15 @@ void WinEnvironment::api(uint64_t addr) {
       stop("unknown API " + full + " class " + std::to_string(cls));
       return;
     }
-  } else if (fn == "IsDebuggerPresent" || fn == "GetLastError" ||
-             fn == "SetLastError" || fn == "Sleep") {
+  } else if (fn == "GetLastError") {
+    ret = lastError;
+  } else if (fn == "SetLastError") {
+    lastError = uint32_t(a1);
+  } else if (fn == "Sleep" || fn == "SleepEx") {
+    if (uint32_t(a1) != 0xffffffffu) // INFINITE: nothing would wake it
+      clockUs += uint64_t(uint32_t(a1)) * 1000;
+    ret = 0;
+  } else if (fn == "IsDebuggerPresent") {
     ret = 0;
   } else if (fn == "GetWindowsDirectoryA" || fn == "GetWindowsDirectoryW" ||
              fn == "GetSystemDirectoryA" || fn == "GetSystemDirectoryW" ||
@@ -868,11 +933,20 @@ void WinEnvironment::api(uint64_t addr) {
   } else if (fn == "GetCurrentThreadId") {
     ret = 0x1004;
   } else if (fn == "GetTickCount" || fn == "GetTickCount64") {
-    ret = 0x100000;
-  } else if (fn == "QueryPerformanceCounter" ||
-             fn == "QueryPerformanceFrequency") {
+    // A clock that every query moves on by a microsecond (code waiting
+    // for it to change gets on), Sleep by what it asks for.
+    clockUs += 1;
+    ret = clockUs / 1000;
+    if (fn == "GetTickCount")
+      ret = uint32_t(ret);
+  } else if (fn == "QueryPerformanceFrequency") {
     if (a1)
-      write64(a1, 1000000);
+      write64(a1, 1000000); // counts in microseconds
+    ret = 1;
+  } else if (fn == "QueryPerformanceCounter") {
+    clockUs += 1;
+    if (a1)
+      write64(a1, clockUs);
     ret = 1;
   } else if (fn == "GetSystemTimeAsFileTime") {
     if (a1)
@@ -945,7 +1019,7 @@ void WinEnvironment::api(uint64_t addr) {
     ret = 1;
   } else if (fn == "GetModuleFileNameA" || fn == "GetModuleFileNameW") {
     bool wide = fn.ends_with("W");
-    std::string path = "C:\\prog.exe";
+    const std::string &path = modulePath;
     uint64_t n = std::min<uint64_t>(path.size(), a3 ? a3 - 1 : 0);
     for (uint64_t i = 0; i <= n; ++i) {
       uint16_t c = i < n ? uint8_t(path[i]) : 0;
@@ -1055,6 +1129,322 @@ void WinEnvironment::api(uint64_t addr) {
       for (size_t i = 0; i < out.size() && i < cap; ++i)
         uc_mem_write(uc, dst + 2 * i, &out[i], 2);
     ret = out.size();
+  } else if (fn == "CreateFileA" || fn == "CreateFileW") {
+    // (name, access, share, security, disposition, flags, template): only
+    // the program's own file opens, for reading.
+    std::string name = readString(a1, fn.ends_with("W"));
+    uint64_t disposition = 0;
+    uc_mem_read(uc, reg(UC_X86_REG_RSP) + 0x28, &disposition, 8);
+    disposition = uint32_t(disposition);
+    auto h = (disposition == 3 /*OPEN_EXISTING*/ ||
+              disposition == 4 /*OPEN_ALWAYS*/) &&
+                     !(a2 & 0x40000000 /*GENERIC_WRITE*/)
+                 ? openFile(name)
+                 : std::nullopt;
+    ret = h ? *h : ~0ull; // INVALID_HANDLE_VALUE
+    lastError = h ? 0 : 2; // ERROR_FILE_NOT_FOUND
+    log += "(\"" + name + "\")" + (h ? formatv(" = {0:x}", *h).str() : " not found");
+  } else if (fn == "ReadFile") {
+    // (handle, buffer, count, read, overlapped)
+    auto f = files.find(a1);
+    if (f == files.end()) {
+      ret = 0;
+      lastError = 6; // ERROR_INVALID_HANDLE
+    } else {
+      const auto &bytes = *f->second.bytes;
+      uint64_t from = std::min<uint64_t>(f->second.pos, bytes.size());
+      uint64_t n = std::min<uint64_t>(uint32_t(a3), bytes.size() - from);
+      if (n)
+        uc_mem_write(uc, a2, bytes.data() + from, n);
+      f->second.pos = from + n;
+      if (a4)
+        uc_mem_write(uc, a4, &n, 4);
+      ret = 1;
+      log += formatv("({0:x}, {1:x}) = {2:x} bytes", a1, a3, n).str();
+    }
+  } else if (fn == "SetFilePointer" || fn == "SetFilePointerEx") {
+    // SetFilePointer(handle, low, &high, method) -> new low;
+    // SetFilePointerEx(handle, distance, &new, method) -> BOOL.
+    auto f = files.find(a1);
+    if (f == files.end()) {
+      ret = fn == "SetFilePointer" ? 0xffffffffull : 0;
+      lastError = 6;
+    } else {
+      int64_t dist = int64_t(a2);
+      if (fn == "SetFilePointer") {
+        int32_t high = 0;
+        if (a3)
+          uc_mem_read(uc, a3, &high, 4);
+        dist = a3 ? int64_t((uint64_t(uint32_t(high)) << 32) | uint32_t(a2))
+                  : int64_t(int32_t(a2));
+      }
+      int64_t base = a4 == 0   ? 0
+                     : a4 == 1 ? int64_t(f->second.pos)
+                               : int64_t(f->second.bytes->size());
+      uint64_t pos = uint64_t(std::max<int64_t>(0, base + dist));
+      f->second.pos = pos;
+      if (fn == "SetFilePointer") {
+        if (a3) {
+          uint32_t high = uint32_t(pos >> 32);
+          uc_mem_write(uc, a3, &high, 4);
+        }
+        ret = uint32_t(pos);
+      } else {
+        if (a3)
+          uc_mem_write(uc, a3, &pos, 8);
+        ret = 1;
+      }
+      lastError = 0;
+    }
+  } else if (fn == "GetFileSize" || fn == "GetFileSizeEx") {
+    auto f = files.find(a1);
+    if (f == files.end()) {
+      ret = fn == "GetFileSize" ? 0xffffffffull : 0;
+      lastError = 6;
+    } else {
+      uint64_t size = f->second.bytes->size();
+      if (fn == "GetFileSize") {
+        if (a2) {
+          uint32_t high = uint32_t(size >> 32);
+          uc_mem_write(uc, a2, &high, 4);
+        }
+        ret = uint32_t(size);
+      } else {
+        uc_mem_write(uc, a2, &size, 8);
+        ret = 1;
+      }
+    }
+  } else if (fn == "RtlDosPathNameToNtPathName_U") {
+    // (dos name, &nt name, &file part, relative name) -> BOOLEAN: the NT
+    // name is "\??\" and the DOS name, in a buffer of its own.
+    std::string dos = readString(a1, true);
+    std::string nt = "\\??\\" + dos;
+    uint64_t buf = staticString(nt, true);
+    uint16_t len = uint16_t(2 * nt.size()), cap = uint16_t(len + 2);
+    if (a2) {
+      uc_mem_write(uc, a2, &len, 2);
+      uc_mem_write(uc, a2 + 2, &cap, 2);
+      write64(a2 + 8, buf);
+    }
+    if (a3) {
+      size_t slash = nt.rfind('\\');
+      write64(a3, slash == std::string::npos ? 0 : buf + 2 * (slash + 1));
+    }
+    if (a4) {
+      std::vector<uint8_t> z(24, 0); // RTL_RELATIVE_NAME_U: none
+      uc_mem_write(uc, a4, z.data(), z.size());
+    }
+    ret = 1;
+    log += "(\"" + dos + "\")";
+  } else if (fn == "RtlFreeUnicodeString" || fn == "RtlFreeHeap") {
+    ret = 1;
+  } else if (fn == "NtCreateFile" || fn == "NtOpenFile" ||
+             fn == "ZwCreateFile" || fn == "ZwOpenFile") {
+    // (&handle, access, object attributes, io status, ...): the name is the
+    // UNICODE_STRING at attributes + 0x10.
+    uint64_t name = 0;
+    uc_mem_read(uc, a3 + 0x10, &name, 8);
+    std::string path = readUnicodeString(name);
+    bool open = true;
+    if (fn.ends_with("CreateFile")) {
+      uint64_t disposition = 0; // FILE_OPEN 1, FILE_OPEN_IF 3
+      uc_mem_read(uc, reg(UC_X86_REG_RSP) + 0x40, &disposition, 8);
+      open = uint32_t(disposition) == 1 || uint32_t(disposition) == 3;
+    }
+    auto h = open && !(a2 & 0x40000002 /*GENERIC_WRITE, FILE_WRITE_DATA*/)
+                 ? openFile(path)
+                 : std::nullopt;
+    if (h) {
+      write64(a1, *h);
+      write64(a4, 0);     // STATUS_SUCCESS
+      write64(a4 + 8, 1); // FILE_OPENED
+      ret = 0;
+    } else {
+      ret = 0xC0000034; // STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    log += "(\"" + path + "\")" + (h ? formatv(" = {0:x}", *h).str() : " not found");
+  } else if (fn == "NtReadFile" || fn == "ZwReadFile") {
+    // (handle, event, apc, apc context, io status, buffer, length, &offset,
+    // key)
+    uint64_t sp = reg(UC_X86_REG_RSP), iosb = 0, buf = 0, len = 0, off = 0;
+    uc_mem_read(uc, sp + 0x28, &iosb, 8);
+    uc_mem_read(uc, sp + 0x30, &buf, 8);
+    uc_mem_read(uc, sp + 0x38, &len, 8);
+    uc_mem_read(uc, sp + 0x40, &off, 8);
+    auto f = files.find(a1);
+    if (f == files.end()) {
+      ret = 0xC0000008; // STATUS_INVALID_HANDLE
+    } else {
+      const auto &bytes = *f->second.bytes;
+      uint64_t from = f->second.pos;
+      int64_t at = -1;
+      if (off && uc_mem_read(uc, off, &at, 8) == UC_ERR_OK && at >= 0)
+        from = uint64_t(at); // -2: FILE_USE_FILE_POINTER_POSITION
+      if (from >= bytes.size()) {
+        ret = 0xC0000011; // STATUS_END_OF_FILE
+        write64(iosb, ret);
+        write64(iosb + 8, 0);
+      } else {
+        uint64_t n = std::min<uint64_t>(uint32_t(len), bytes.size() - from);
+        uc_mem_write(uc, buf, bytes.data() + from, n);
+        f->second.pos = from + n;
+        write64(iosb, 0);
+        write64(iosb + 8, n);
+        ret = 0;
+      }
+      log += formatv("({0:x}, at {1:x}, {2:x})", a1, from, uint32_t(len)).str();
+    }
+  } else if (fn == "NtQueryInformationFile" || fn == "ZwQueryInformationFile" ||
+             fn == "NtSetInformationFile" || fn == "ZwSetInformationFile") {
+    // (handle, io status, buffer, length, class)
+    uint64_t cls = 0;
+    uc_mem_read(uc, reg(UC_X86_REG_RSP) + 0x28, &cls, 8);
+    cls = uint32_t(cls);
+    auto f = files.find(a1);
+    const bool set = fn.contains("Set");
+    if (f == files.end()) {
+      ret = 0xC0000008;
+    } else if (!set && cls == 5) { // FileStandardInformation
+      std::vector<uint8_t> info(24, 0);
+      uint64_t size = f->second.bytes->size();
+      uint64_t alloc = (size + 0xfff) & ~0xfffull;
+      memcpy(info.data(), &alloc, 8);
+      memcpy(info.data() + 8, &size, 8);
+      info[16] = 1; // one link
+      uc_mem_write(uc, a3, info.data(), std::min<uint64_t>(a4, 24));
+      write64(a2, 0);
+      write64(a2 + 8, 24);
+      ret = 0;
+    } else if (cls == 14) { // FilePositionInformation
+      if (set)
+        uc_mem_read(uc, a3, &f->second.pos, 8);
+      else
+        write64(a3, f->second.pos);
+      write64(a2, 0);
+      write64(a2 + 8, set ? 0 : 8);
+      ret = 0;
+    } else if (!set && cls == 4) { // FileBasicInformation: times 0, normal
+      std::vector<uint8_t> info(40, 0);
+      info[32] = 0x80; // FILE_ATTRIBUTE_NORMAL
+      uc_mem_write(uc, a3, info.data(), std::min<uint64_t>(a4, 40));
+      write64(a2, 0);
+      write64(a2 + 8, 40);
+      ret = 0;
+    } else {
+      log += formatv("({0:x}, class {1})", a1, cls).str();
+      apiLog.push_back(log);
+      stop("unknown API " + full + " class " + std::to_string(cls));
+      return;
+    }
+    log += formatv("({0:x}, class {1})", a1, cls).str();
+  } else if (fn == "RtlInitString" || fn == "RtlInitAnsiString" ||
+             fn == "RtlInitUnicodeString") {
+    // (&string, text): lengths in bytes, without and with the NUL.
+    bool wide = fn == "RtlInitUnicodeString";
+    uint16_t len = a2 ? uint16_t(readString(a2, wide).size() * (wide ? 2 : 1))
+                      : 0;
+    uint16_t cap = a2 ? uint16_t(len + (wide ? 2 : 1)) : 0;
+    uc_mem_write(uc, a1, &len, 2);
+    uc_mem_write(uc, a1 + 2, &cap, 2);
+    write64(a1 + 8, a2);
+  } else if (fn == "LdrGetProcedureAddress") {
+    // (module, &ANSI name or null, ordinal, &address) -> NTSTATUS
+    auto mod = moduleNames.find(a1);
+    std::string dll = mod != moduleNames.end() ? mod->second : "?";
+    std::string name = "#" + std::to_string(uint32_t(a3));
+    if (a2) { // an ANSI_STRING: Length counts bytes
+      uint16_t len = 0;
+      uint64_t buf = 0;
+      uc_mem_read(uc, a2, &len, 2);
+      uc_mem_read(uc, a2 + 8, &buf, 8);
+      name = readString(buf, false).substr(0, len);
+    }
+    write64(a4, thunkFor(dll + "!" + name));
+    ret = 0;
+    log += "(" + dll + ", " + name + ")";
+  } else if (fn == "LdrGetDllHandle" || fn == "LdrLoadDll") {
+    // (path, flags, &UNICODE name, &handle) -> NTSTATUS
+    std::string name = readUnicodeString(a3);
+    write64(a4, moduleHandle(name));
+    ret = 0;
+    log += "(" + name + ")";
+  } else if (fn == "CreateThread") {
+    // (security, stack, start, parameter, flags, &id): one thread runs
+    // here; the new one never does (waits on it succeed at once).
+    uint64_t id = 0;
+    uc_mem_read(uc, reg(UC_X86_REG_RSP) + 0x30, &id, 8);
+    if (id)
+      uc_mem_write(uc, id, "\x08\x10\0\0", 4); // thread id 0x1008
+    ret = 0x20c;
+    threadsNotRun.push_back(a3);
+    log += formatv("(start {0:x}, parameter {1:x}) not run", a3, a4).str();
+  } else if (fn == "SetTimer") {
+    // (window, id, ms, callback): no message loop, so it never fires.
+    ret = a1 ? a2 : 0x7f01;
+    log += formatv("({0} ms, callback {1:x}) never fires", uint32_t(a3), a4).str();
+  } else if (fn == "KillTimer") {
+    ret = 1;
+  } else if (fn == "ResumeThread" || fn == "SuspendThread") {
+    ret = fn == "ResumeThread" ? 1 : 0; // the count before
+  } else if (fn == "GetExitCodeThread") {
+    if (a2)
+      uc_mem_write(uc, a2, "\x03\x01\0\0", 4); // STILL_ACTIVE (259)
+    ret = 1;
+  } else if (fn == "GetLocalTime" || fn == "GetSystemTime") {
+    // SYSTEMTIME: 2026-01-01 (a Thursday), the clock's seconds since start.
+    uint64_t secs = clockUs / 1000000 - 0x100000 / 1000;
+    uint16_t t[8] = {2026, 1, 4, 1, uint16_t(secs / 3600 % 24),
+                     uint16_t(secs / 60 % 60), uint16_t(secs % 60),
+                     uint16_t(clockUs / 1000 % 1000)};
+    uc_mem_write(uc, a1, t, sizeof t);
+  } else if (fn == "CreateToolhelp32Snapshot") {
+    ret = 0x208; // a snapshot with nothing in it
+  } else if (fn == "Module32First" || fn == "Module32FirstW" ||
+             fn == "Module32Next" || fn == "Module32NextW" ||
+             fn == "Process32First" || fn == "Process32FirstW" ||
+             fn == "Process32Next" || fn == "Process32NextW" ||
+             fn == "Thread32First" || fn == "Thread32Next") {
+    ret = 0;
+    lastError = 18; // ERROR_NO_MORE_FILES
+  } else if (fn == "DeviceIoControl") {
+    // No devices: the handle cannot be one.
+    ret = 0;
+    lastError = 6; // ERROR_INVALID_HANDLE
+    log += formatv("({0:x}, {1:x})", a1, a2).str();
+  } else if ((fn == "WriteProcessMemory" || fn == "ReadProcessMemory") &&
+             a1 == ~0ull) {
+    // (this process, address, buffer, size, &done): a copy.
+    uint64_t done = 0;
+    uc_mem_read(uc, reg(UC_X86_REG_RSP) + 0x28, &done, 8);
+    std::vector<uint8_t> bytes(std::min<uint64_t>(a4, 1 << 24));
+    bool write = fn == "WriteProcessMemory";
+    uint64_t from = write ? a3 : a2, to = write ? a2 : a3;
+    ret = uc_mem_read(uc, from, bytes.data(), bytes.size()) == UC_ERR_OK &&
+          uc_mem_write(uc, to, bytes.data(), bytes.size()) == UC_ERR_OK;
+    if (done)
+      write64(done, ret ? bytes.size() : 0);
+    lastError = ret ? 0 : 998; // ERROR_NOACCESS
+    log += formatv("({0:x}, {1:x}) = {2}", a2, a4, ret).str();
+  } else if (fn == "IsBadReadPtr" || fn == "IsBadWritePtr" ||
+             fn == "IsBadCodePtr") {
+    // Whether the memory is mapped here (protections are not kept apart).
+    uint64_t n = fn == "IsBadCodePtr" ? 1 : a2;
+    ret = 0;
+    for (uint64_t at = a1 & ~(kPage - 1); n && at < a1 + n; at += kPage) {
+      uint8_t byte;
+      if (uc_mem_read(uc, std::max(at, a1), &byte, 1) != UC_ERR_OK) {
+        ret = 1;
+        break;
+      }
+    }
+    log += formatv("({0:x}, {1:x}) = {2}", a1, n, ret).str();
+  } else if ((fn == "NtSetInformationThread" ||
+              fn == "ZwSetInformationThread") &&
+             a2 == 0x11) { // ThreadHideFromDebugger: there is none
+    ret = 0;
+  } else if (fn == "NtClose" || fn == "ZwClose") {
+    files.erase(a1);
+    ret = 0;
   } else if (fn == "ExitProcess" || fn == "TerminateProcess") {
     uint64_t code = uint32_t(fn == "ExitProcess" ? a1 : a2);
     apiLog.push_back(log + formatv("({0:x})", code).str());

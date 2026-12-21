@@ -48,6 +48,9 @@ struct LoaderRun {
   std::map<uint64_t, std::string> resolvedSlots;
   /// Ranges made writable by VirtualProtect.
   std::vector<std::pair<uint64_t, uint64_t>> writable;
+  /// Ranges outside the image that VirtualAlloc or VirtualProtect made
+  /// executable (code the loader put on its heap).
+  std::vector<std::pair<uint64_t, uint64_t>> executable;
   /// API thunk assignments (thunk address -> "dll!name"); the memory
   /// snapshot contains these addresses (see WinEnvironment::adoptThunks).
   std::map<uint64_t, std::string> thunks;

@@ -212,10 +212,14 @@ struct EntryLoss {
 /// What the evaluated body of a function says about calls of it.
 struct CallSummary {
   bool pure = false;             // it uses no memory but its own frame
+  /// Not pure, but it reads and writes only this many bytes at its first
+  /// argument (an API on an object such as a critical section).
+  unsigned objectBytes = 0;
   std::set<unsigned> unread;     // inputs it does not read
   std::set<unsigned> preserved;  // registers it returns as they were
   bool operator==(const CallSummary &o) const {
-    return pure == o.pure && unread == o.unread && preserved == o.preserved;
+    return pure == o.pure && objectBytes == o.objectBytes &&
+           unread == o.unread && preserved == o.preserved;
   }
 };
 
@@ -278,27 +282,27 @@ struct LiftedCode {
   OwningOpRef<ModuleOp> module;
   std::map<uint64_t, func::FuncOp> lifted;
   std::map<std::pair<uint64_t, bool>, func::FuncOp> fragments;
+  /// Code the evaluation wrote itself, by its address and bytes; lifted from
+  /// a copy of the image with them in place.
+  std::map<std::tuple<uint64_t, bool, std::vector<uint8_t>>, func::FuncOp>
+      written;
+  std::optional<BinaryImage> writtenImage;
 };
 
 /// Lifts a threaded-dispatch handler/fragment on demand, keeping `ret` as
 /// `mach.jump_indirect {kraftwerk.ret}` so VM exit returns can dispatch to
 /// imports, continuations, or the caller's return address. `down`: the
 /// direction flag is set there (LiftOptions::stringsDown).
-std::optional<func::FuncOp> liftFragmentOf(LiftedCode &code,
-                                           const BinaryImage &image,
-                                           uint64_t addr, bool down = false) {
-  if (auto it = code.fragments.find({addr, down}); it != code.fragments.end())
-    return it->second;
+std::optional<func::FuncOp> liftFragmentNamed(LiftedCode &code,
+                                              const BinaryImage &image,
+                                              uint64_t addr, bool down,
+                                              llvm::StringRef name) {
   x86::LiftOptions lo;
   lo.stubUntranslatable = true;
   lo.retProbes = true;
   lo.maxBlocks = 8;
   lo.stringsDown = down;
-  auto f = x86::liftFunction(*code.module, image, addr,
-                             llvm::formatv("frag_{0:x}{1}", addr,
-                                           down ? "_down" : "")
-                                 .str(),
-                             lo);
+  auto f = x86::liftFunction(*code.module, image, addr, name, lo);
   if (failed(f))
     return std::nullopt;
   PassManager pm(code.module->getContext(), func::FuncOp::getOperationName());
@@ -306,8 +310,48 @@ std::optional<func::FuncOp> liftFragmentOf(LiftedCode &code,
   pm.addPass(createCSEPass());
   pm.addPass(createCanonicalizerPass());
   (void)pm.run(*f);
-  code.fragments[{addr, down}] = *f;
   return *f;
+}
+
+std::optional<func::FuncOp> liftFragmentOf(LiftedCode &code,
+                                           const BinaryImage &image,
+                                           uint64_t addr, bool down = false) {
+  if (auto it = code.fragments.find({addr, down}); it != code.fragments.end())
+    return it->second;
+  auto f = liftFragmentNamed(
+      code, image, addr, down,
+      llvm::formatv("frag_{0:x}{1}", addr, down ? "_down" : "").str());
+  if (f)
+    code.fragments[{addr, down}] = *f;
+  return f;
+}
+
+/// The fragment at `addr` of code the evaluation wrote there itself: `bytes`
+/// (what it stored from `addr` on) in a copy of the image, with what the
+/// copy had there before put back after.
+std::optional<func::FuncOp> liftWrittenFragment(LiftedCode &code,
+                                                const BinaryImage &image,
+                                                uint64_t addr, bool down,
+                                                std::vector<uint8_t> bytes) {
+  auto key = std::make_tuple(addr, down, bytes);
+  if (auto it = code.written.find(key); it != code.written.end())
+    return it->second;
+  if (!code.writtenImage)
+    code.writtenImage.emplace(image);
+  BinaryImage &copy = *code.writtenImage;
+  std::vector<uint8_t> before = copy.bytesAt(addr).take_front(bytes.size());
+  if (before.size() != bytes.size())
+    return std::nullopt;
+  copy.writeBytes(addr, bytes);
+  auto f = liftFragmentNamed(code, copy, addr, down,
+                             llvm::formatv("frag_{0:x}_written{1}{2}", addr,
+                                           code.written.size(),
+                                           down ? "_down" : "")
+                                 .str());
+  copy.writeBytes(addr, before);
+  if (f)
+    code.written[std::move(key)] = *f;
+  return f;
 }
 
 struct ImportTarget {
@@ -316,6 +360,35 @@ struct ImportTarget {
   uint64_t key = 0; // IAT slot or thunk address (for diamond matching)
   CallSummary summary;
 };
+
+/// What is known of an import ("dll!name"): Windows APIs that read and
+/// write none of the program's memory (only the system's own state, such as
+/// the thread's last error or TLS slots) are pure: the frame and the globals
+/// stay known across them, even with addresses in the frame escaped. The
+/// critical section APIs touch only the CRITICAL_SECTION their argument
+/// points to (40 bytes, 24 in 32-bit code).
+CallSummary importSummary(llvm::StringRef name, unsigned pointerBytes) {
+  static const std::set<std::string> pure = {
+      "GetLastError",        "SetLastError",     "GetTickCount",
+      "GetTickCount64",      "GetCurrentProcess", "GetCurrentProcessId",
+      "GetCurrentThread",    "GetCurrentThreadId", "IsDebuggerPresent",
+      "GetVersion",          "GetProcessHeap",   "TlsGetValue",
+      "TlsSetValue",         "FlsGetValue",      "FlsSetValue",
+      "Sleep",               "SwitchToThread",   "GetACP",
+      "GetOEMCP"};
+  static const std::set<std::string> criticalSection = {
+      "EnterCriticalSection", "LeaveCriticalSection",
+      "TryEnterCriticalSection", "InitializeCriticalSection",
+      "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSectionEx",
+      "DeleteCriticalSection"};
+  std::string fn = name.contains('!') ? name.rsplit('!').second.str()
+                                      : name.str();
+  CallSummary out;
+  out.pure = pure.count(fn) != 0;
+  if (criticalSection.count(fn))
+    out.objectBytes = pointerBytes == 8 ? 40 : 24;
+  return out;
+}
 
 class Evaluator {
 public:
@@ -1004,6 +1077,8 @@ private:
   std::set<std::string> assumedNoBreakpoints;
   std::set<uint64_t> assumedArgumentStores; // where, see fromEntryRegisters
   uint64_t firstArgumentStore = 0;
+  /// Functions an interpreter ran in, or called on the way to the first
+  /// one (the VM's entry: called again when it is entered again).
   std::set<uint64_t> interpreterCallees;
   SmallVector<std::pair<uint64_t, uint64_t>, 2> loaderHeapRanges;
   int64_t minMaterializedStackOff = INT64_MAX;
@@ -1609,7 +1684,7 @@ private:
       uint64_t a = c->getZExtValue();
       auto it = image.importThunks().find(a);
       if (it != image.importThunks().end())
-        return ImportTarget{tgt.v, it->second, a, {}};
+        return ImportTarget{tgt.v, it->second, a, importSummary(it->second, arch->pointerBytes)};
       return std::nullopt;
     }
     // Load from an import pointer slot (IAT / GOT).
@@ -1622,7 +1697,7 @@ private:
         if (matchPattern(ld.getAddr(), m_ConstantInt(&c))) {
           uint64_t slot = c.getZExtValue();
           if (auto imp = image.importAt(slot))
-            return ImportTarget{v, *imp, slot, {}};
+            return ImportTarget{v, *imp, slot, importSummary(*imp, arch->pointerBytes)};
         }
       }
       return std::nullopt;
@@ -1663,7 +1738,8 @@ private:
             return std::nullopt;
           if (!tv->cond || exprReadsConstAddr(tv->cond, a)) {
             assumedNoBreakpoints.insert(it->second);
-            return ImportTarget{constant(cand, tgt.v.getLoc()), it->second, a, {}};
+            return ImportTarget{constant(cand, tgt.v.getLoc()), it->second, a,
+                                importSummary(it->second, arch->pointerBytes)};
           }
           return std::nullopt;
         };
@@ -1908,12 +1984,25 @@ private:
     int64_t afterSp = spLV.off + int64_t(arch->callPushBytes) + int64_t(pops);
 
     auto ci = common::conventionInfo(effectiveConvention());
+    // An API on an object at a constant address (no stack address stored
+    // there) keeps everything else known: the object's bytes are written to
+    // memory before (stores to globals are emitted) and lost after.
+    std::optional<uint64_t> object;
+    if (imp.summary.objectBytes && !ci.intArgs.empty()) {
+      const LV &p = stateVals[ci.intArgs[0]];
+      if (auto c = p.kind == LV::Val ? constOf(p) : std::nullopt) {
+        object = c->getZExtValue();
+        for (unsigned i = 0; i < imp.summary.objectBytes; ++i)
+          if (memLV.mem->addresses.count(*object + i))
+            object.reset();
+      }
+    }
+    const bool pure = imp.summary.pure || object;
     // Through a global that holds an address in the frame, too.
     bool stackEscapesNow =
-        (memLV.mem->stackEscaped || !memLV.mem->addresses.empty()) &&
-        !imp.summary.pure;
+        (memLV.mem->stackEscaped || !memLV.mem->addresses.empty()) && !pure;
     for (unsigned i = 0; i < stateVals.size(); ++i) {
-      if (ci.arguments[i] && !imp.summary.pure &&
+      if (ci.arguments[i] && !pure &&
           (stateVals[i].kind == LV::Stack ||
            stateVals[i].kind == LV::StackSelect))
         stackEscapesNow = true;
@@ -1923,7 +2012,7 @@ private:
     // local buffers passed by pointer) to memory before the call.
     bool sawStackPtrOnStack = false;
     Value memToken = memLV.mem->token;
-    if (!imp.summary.pure)
+    if (!pure)
       memToken = flushStackToMem(*memLV.mem, afterSp, memToken, loc,
                                  sawStackPtrOnStack);
     if (sawStackPtrOnStack)
@@ -1940,7 +2029,7 @@ private:
       } else if (imp.summary.unread.count(i)) {
         callArgs.push_back(mach::UndefOp::create(b, loc, resultTypes[i]));
       } else if (lv.kind == LV::Val && !containsUntracked(lv.v) &&
-                 !(ci.arguments[i] && !imp.summary.pure && usesStackBits(lv.v))) {
+                 !(ci.arguments[i] && !pure && usesStackBits(lv.v))) {
         callArgs.push_back(lv.v);
       } else if (lv.kind == LV::Stack && lv.scale == 1) {
         if (ci.arguments[i])
@@ -1977,7 +2066,10 @@ private:
 
     auto nextMem = std::make_shared<Memory>(*memLV.mem);
     nextMem->token = call.getResult(arch->memIdx);
-    if (!imp.summary.pure) {
+    if (object) {
+      for (unsigned i = 0; i < imp.summary.objectBytes; ++i)
+        nextMem->globals.erase(*object + i);
+    } else if (!imp.summary.pure) {
       nextMem->globals.clear();
       nextMem->externalCall = true;
     }
@@ -2067,7 +2159,8 @@ private:
                         (pc && image.isExecutable(pc->getZExtValue())));
         };
         if (dst != rootEntry && image.isExecutable(dst) &&
-            std::binary_search(funcs.begin(), funcs.end(), dst) && returns()) {
+            std::binary_search(funcs.begin(), funcs.end(), dst) && returns() &&
+            !isSmallLeaf(dst)) {
           std::string name =
               image.symbolAt(dst).value_or(
                   llvm::formatv("sub_{0:x-}", dst).str());
@@ -2159,7 +2252,7 @@ private:
         noteDispatch(loc, *c, frame);
       else if (isRet && frame.entered && !flat)
         emitVMExit(loc, frame);
-      auto frag = liftFragment(dst, frame.down);
+      auto frag = liftFragment(dst, frame.down, stateVals[arch->memIdx]);
       if (!frag) {
         failAt(llvm::formatv("cannot lift indirect target {0:x}", dst).str(),
                loc);
@@ -5573,6 +5666,8 @@ private:
       if (!t)
         return fail("an indirect call", &op), false;
       uint64_t calleeAddr = t->getZExtValue();
+      if (stats.interpreters == 0)
+        interpreterCallees.insert(calleeAddr);
       // A direct call outside the VM to another known function in the binary
       // (after we already devirtualized a VM run, and not a previously-seen
       // interpreter callee) is a real function call — emit `mach.call` rather
@@ -5580,7 +5675,8 @@ private:
       if (!frame.entered && calleeAddr != rootEntry && stats.interpreters > 0 &&
           !interpreterCallees.count(calleeAddr)) {
         const auto &funcs = image.functions();
-        if (std::binary_search(funcs.begin(), funcs.end(), calleeAddr)) {
+        if (std::binary_search(funcs.begin(), funcs.end(), calleeAddr) &&
+            !isSmallLeaf(calleeAddr)) {
           std::string name =
               image.symbolAt(calleeAddr)
                   .value_or(llvm::formatv("sub_{0:x-}", calleeAddr).str());
@@ -7200,6 +7296,50 @@ private:
   std::optional<func::FuncOp> liftFragment(uint64_t addr, bool down) {
     return liftFragmentOf(code, image, addr, down);
   }
+  /// The fragment at `addr`, from the code the evaluation stored there if it
+  /// stored constant bytes there (a trampoline it builds), else the image's.
+  std::optional<func::FuncOp> liftFragment(uint64_t addr, bool down,
+                                           const LV &mem) {
+    std::vector<uint8_t> bytes;
+    if (mem.kind == LV::Mem)
+      for (uint64_t a = addr; bytes.size() < 4096; ++a) {
+        auto it = mem.mem->globals.find(a);
+        auto c = it == mem.mem->globals.end() ? std::nullopt
+                                              : constOf(it->second);
+        if (!c)
+          break;
+        bytes.push_back(*c);
+      }
+    if (bytes.empty())
+      return liftFragment(addr, down);
+    return liftWrittenFragment(code, image, addr, down, std::move(bytes));
+  }
+
+  /// Whether the image's function at `addr` is a small leaf: no calls or
+  /// indirect jumps (but returns), at most kSmallLeafOps lifted operations.
+  /// Called outside virtual code, it is evaluated inline like code of the
+  /// function itself (the helpers of a protector's VM entry and exit), not
+  /// emitted as a call that would lose what is known of memory.
+  bool isSmallLeaf(uint64_t addr) {
+    if (auto it = smallLeaves.find(addr); it != smallLeaves.end())
+      return it->second;
+    bool &small = smallLeaves[addr];
+    x86::LiftOptions lo;
+    lo.maxBlocks = 64;
+    auto f = x86::liftFunction(*code.module, image, addr,
+                               llvm::formatv("leaf_{0:x}", addr).str(), lo);
+    if (failed(f))
+      return small = false;
+    unsigned ops = 0;
+    bool leaf = true;
+    f->walk([&](Operation *op) {
+      ++ops;
+      leaf &= !isa<mach::CallOp, mach::JumpIndirectOp>(op);
+    });
+    return small = leaf && ops <= kSmallLeafOps;
+  }
+  static constexpr unsigned kSmallLeafOps = 400;
+  std::map<uint64_t, bool> smallLeaves;
 };
 
 struct StripVMPass : PassWrapper<StripVMPass, OperationPass<>> {

@@ -95,7 +95,16 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
 - A context in a writable global: a stack address stored at a constant address
   is remembered as one, so a virtual stack pointer kept there is followed like
   one in a register. A function called later may find the frame through it: the
-  frame counts as escaped then. Both sides of a branch may store (what differs
+  frame counts as escaped then. Not after a call that writes none of the program's
+  memory (known Windows APIs such as GetLastError and the TLS calls), and a
+  critical section API writes only the CRITICAL_SECTION at its argument, so at
+  a constant address the other globals stay known.
+- Calls outside virtual code: after an interpreter run, a direct call of a known
+  function is emitted as a call, except for functions called on the way to the
+  first run (the VM's entry, entered again) and small leaf functions (no calls
+  or indirect jumps, at most 400 lifted operations), which are evaluated.
+- Code the evaluation wrote: a jump to constant bytes it stored lifts those
+  bytes (from a copy of the image with them in place), not the image's. Both sides of a branch may store (what differs
   is merged per slot), and an address that is one of a few slots reads or
   writes each of them. A load or store whose address is none of that is proved
   to be a constant, or a constant above the stack pointer, or refused.

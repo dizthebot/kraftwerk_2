@@ -311,6 +311,13 @@ std::optional<uint64_t> BinaryImage::unwindInfoFor(uint64_t func) const {
 }
 
 Expected<BinaryImage> BinaryImage::load(StringRef path) {
+  auto img = loadFile(path);
+  if (img)
+    img->source = path.str();
+  return img;
+}
+
+Expected<BinaryImage> BinaryImage::loadFile(StringRef path) {
   auto buf = MemoryBuffer::getFile(path, /*IsText=*/false,
                                    /*RequiresNullTerminator=*/false);
   if (!buf)

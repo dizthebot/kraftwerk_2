@@ -3,9 +3,9 @@
 # arguments are found when none are given (the snapshot at the entry has none for them), and a run that ends in an API the
 # environment does not have (or in the exit) is compared up to there.
 # RUN: clang -O1 -fno-pie -nostdlib -static -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/win-check.c -o %t.elf
-# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:LocalAlloc,TlsAlloc,CreateFileA,ExitProcess
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:LocalAlloc,TlsAlloc,CreateNamedPipeA,ExitProcess
 # RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --abi=win64 --trials=10 --func=make --func=deref --func=open --func=leave | FileCheck %s
 # CHECK: PASS make (10 trials)
 # CHECK: PASS deref (10 trials)
-# CHECK: PASS open (10 trials, 0 compared, 10 compared up to: unknown API KERNEL32.dll!CreateFileA)
+# CHECK: PASS open (10 trials, 0 compared, 10 compared up to: unknown API KERNEL32.dll!CreateNamedPipeA)
 # CHECK: PASS leave (10 trials, 0 compared, 10 compared up to: the program exited (ExitProcess))

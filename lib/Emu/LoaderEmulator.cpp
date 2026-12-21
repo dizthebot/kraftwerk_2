@@ -112,6 +112,7 @@ struct Emulator {
         });
     env->onStop = [this](const std::string &why) { stop(why); };
     env->commandLine = opts.commandLine;
+    env->imageFile = image.sourcePath();
     if (Error e = env->setup())
       return e;
     uint64_t teb = WinEnvironment::kTeb;
@@ -224,6 +225,22 @@ struct Emulator {
           run.resolvedSlots[seg.addr + off] = t->second;
       }
       run.memory.push_back({seg.addr, std::move(bytes)});
+    }
+    // Pages outside the image left executable (PAGE_EXECUTE*), merged.
+    auto inImage = [&](uint64_t a) {
+      for (const auto &seg : image.segments())
+        if (a >= seg.addr && a - seg.addr < seg.bytes.size())
+          return true;
+      return false;
+    };
+    for (auto [page, prot] : env->pageProtection) {
+      if (!(prot & 0xf0) || inImage(page))
+        continue;
+      if (!run.executable.empty() &&
+          run.executable.back().first + run.executable.back().second == page)
+        run.executable.back().second += kPage;
+      else
+        run.executable.push_back({page, kPage});
     }
     // Pages left writable by VirtualProtect, merged into ranges.
     for (auto [page, prot] : env->pageProtection) {

@@ -469,6 +469,12 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
   }
   if (in.insn.mnemonic == ZYDIS_MNEMONIC_STD && stringsDown) {
     // nothing but the direction
+  } else if (in.insn.mnemonic == ZYDIS_MNEMONIC_FXSAVE ||
+             in.insn.mnemonic == ZYDIS_MNEMONIC_FXSAVE64 ||
+             in.insn.mnemonic == ZYDIS_MNEMONIC_FXRSTOR ||
+             in.insn.mnemonic == ZYDIS_MNEMONIC_FXRSTOR64) {
+    if (!sb.fxState(mode32))
+      return Status::NoSemantics;
   } else if (mode32 && SemBuilder::isX87(in.insn.mnemonic)) {
     if (!sb.x87())
       return Status::NoSemantics;

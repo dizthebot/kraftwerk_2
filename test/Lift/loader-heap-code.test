@@ -1,0 +1,17 @@
+# Memory the loader allocates executable (VirtualAlloc with an execute
+# protection) is code in the image made from its run; other heap memory is
+# data (test/Inputs/win-heap-code.c).
+# RUN: clang -O1 -fno-pie -nostdlib -static -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.ready=0x140021000 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/win-heap-code.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:VirtualAlloc,ExitProcess
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --func=0x720000000000 --abi=win64 --emit=mach | FileCheck %s --check-prefix=CODE
+# CODE: arith.addi %arg1, %arg2 : i64
+
+# The call through the pointer the loader stored goes there.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --snapshot --func=use --resolve --abi=win64 --emit=mach | FileCheck %s --check-prefix=USE
+# USE: mach.call %c125344325566464_i64(
+
+# PAGE_READWRITE: not code.
+# RUN: clang -O1 -DPROT=4 -fno-pie -nostdlib -static -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.ready=0x140021000 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/win-heap-code.c -o %t.rw.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.rw.elf %t.rw.exe --imports KERNEL32.dll:VirtualAlloc,ExitProcess
+# RUN: not kraftwerk-lift %t.rw.exe --emulate-loader --stop-at=0x140021000 --func=0x720000000000 --abi=win64 --emit=mach 2>&1 | FileCheck %s --check-prefix=DATA
+# DATA: address is not in an executable section
