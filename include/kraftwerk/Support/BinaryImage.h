@@ -285,6 +285,9 @@ public:
   /// PE: a user-mode program (not a DLL, driver or object archive), the
   /// image whose base the loader puts in PEB.ImageBaseAddress.
   bool isMainProgram() const { return peProgram; }
+  /// Code that runs in kernel mode (a PE with the native subsystem: a
+  /// driver), where stack addresses are in the upper half.
+  bool isKernelMode() const { return peNative; }
   /// PE: raw header bytes mapped at imageBase() (SizeOfHeaders), else empty.
   llvm::ArrayRef<uint8_t> headerBytes() const { return peHeaders; }
   /// The file this image was loaded from (load()), else empty.
@@ -333,6 +336,7 @@ private:
   std::optional<uint64_t> rvGp;
   uint64_t peBase = 0;
   bool peProgram = false;
+  bool peNative = false;
   std::vector<uint8_t> peHeaders;
   uint32_t peExceptionRVA = 0;
   uint32_t peExceptionSize = 0;

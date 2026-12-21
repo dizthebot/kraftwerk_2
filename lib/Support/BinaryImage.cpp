@@ -1540,6 +1540,7 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
         !(coff->getCharacteristics() & COFF::IMAGE_FILE_DLL) &&
         (subsystem == COFF::IMAGE_SUBSYSTEM_WINDOWS_GUI ||
          subsystem == COFF::IMAGE_SUBSYSTEM_WINDOWS_CUI);
+    img.peNative = subsystem == COFF::IMAGE_SUBSYSTEM_NATIVE;
     uint32_t hdrSize = 0;
     if (const auto *pe = coff->getPE32PlusHeader()) {
       img.entry = coff->getImageBase() + pe->AddressOfEntryPoint;

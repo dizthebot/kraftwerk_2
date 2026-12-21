@@ -152,3 +152,11 @@
 # DIFF: PASS ctx_escape (200 trials)
 # DIFF: PASS ctx_out (200 trials)
 # DIFF: PASS ctx_outsel (200 trials)
+
+# Junk branches on SF, OF and ZF of `rsp + 32`: a user-mode stack is in the
+# lower half above the first megabyte, so the proof decides them and the
+# never-taken jump through an argument is not a fork.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_spflags","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SPFLAGS
+# SPFLAGS: ; devirtualized: 5 virtual instructions
+# SPFLAGS-NOT: if (
+# SPFLAGS: return rsi + rdi;

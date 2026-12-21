@@ -67,6 +67,7 @@
 #include "kraftwerk/VM/Devirtualize.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Dialect/Mach/FlagSemantics.h"
 #include "kraftwerk/Dialect/VM/VMDialect.h"
 #include "kraftwerk/Support/BinaryImage.h"
 #include "kraftwerk/Target/Common/ArchState.h"
@@ -502,7 +503,10 @@ public:
         failAt("too many virtual branches", loc);
         return false;
       }
-      traceValue("fork on", LV::val(cond));
+      traceValue((addrOf(loc) ? llvm::formatv("fork at {0:x} on", *addrOf(loc)).str()
+                              : std::string("fork on"))
+                     .c_str(),
+                 LV::val(cond));
       Block *trueBB = out.addBlock();
       Block *falseBB = out.addBlock();
       cf::CondBranchOp::create(b, loc, cond, trueBB, falseBB);
@@ -3492,6 +3496,10 @@ private:
     }
     /// The stack pointer at entry with the low bits the convention fixes set
     /// as it says (they are what they are): for code that aligns the stack.
+    /// In 64-bit user-mode code it is also where a user stack is: in the
+    /// lower half, above the first megabyte (`kUserStackLow + x`, x < 2^47),
+    /// so that a small offset from it neither wraps nor reaches the sign
+    /// bit (junk branches on the flags of `add rsp, k`).
     Value spAligned;
     Value alignedSp() {
       if (spAligned)
@@ -3503,15 +3511,24 @@ private:
       const unsigned w = type.getWidth();
       OpBuilder::InsertionGuard g(tb);
       tb.setInsertionPointToStart(&block);
-      Value keep = arith::ConstantOp::create(
-          tb, loc, tb.getIntegerAttr(type, ~APInt(w, align - 1)));
+      APInt keepBits = ~APInt(w, align - 1);
+      const bool user = w == 64 && !ev.image.isKernelMode();
+      if (user)
+        keepBits &= APInt::getLowBitsSet(w, 47);
+      Value keep =
+          arith::ConstantOp::create(tb, loc, tb.getIntegerAttr(type, keepBits));
       Value low = arith::ConstantOp::create(
           tb, loc,
           tb.getIntegerAttr(type, APInt(w, uint64_t(bias) & (align - 1))));
-      return spAligned = arith::OrIOp::create(
-                 tb, loc, arith::AndIOp::create(tb, loc, ev.entrySp, keep),
-                 low);
+      Value high = arith::AndIOp::create(tb, loc, ev.entrySp, keep);
+      if (user)
+        high = arith::AddIOp::create(
+            tb, loc, high,
+            arith::ConstantOp::create(
+                tb, loc, tb.getIntegerAttr(type, APInt(w, kUserStackLow))));
+      return spAligned = arith::OrIOp::create(tb, loc, high, low);
     }
+    static constexpr uint64_t kUserStackLow = 0x100000;
     /// The condition `c` of a select: what it always is, when its computation
     /// proves that (junk decided by whatever the flags at entry hold), else an
     /// input of its own.
@@ -3559,6 +3576,43 @@ private:
         return {};
       Value out = copyOp(v);
       return done[ev.numberOf(v)] = out;
+    }
+    /// Whether the operands of `fl` are computed from the stack pointer at
+    /// entry, or from constants alone, but for the conditions of choices
+    /// (which the copy takes as conditions).
+    bool ofConstantsAndStack(mach::FlagOpOp fl) {
+      bool sp = false, other = false;
+      SmallVector<Value> work(fl.getArgs());
+      DenseSet<Value> seen;
+      constexpr unsigned kLook = 64;
+      while (!work.empty()) {
+        Value v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        if (seen.size() > kLook)
+          return false;
+        if (v == ev.entrySp || v == ev.stackBitsSym) {
+          sp = true;
+          continue;
+        }
+        if (matchPattern(v, m_Constant()))
+          continue;
+        Operation *def = v.getDefiningOp();
+        if (!def ||
+            !(isa_and_nonnull<arith::ArithDialect>(def->getDialect()) ||
+              isa<mach::SliceOp, mach::InsertOp, mach::ConcatOp,
+                  mach::FlagOpOp>(def))) {
+          other = true;
+          continue;
+        }
+        if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+          work.push_back(sel.getTrueValue());
+          work.push_back(sel.getFalseValue());
+          continue;
+        }
+        work.append(def->operand_begin(), def->operand_end());
+      }
+      return sp || !other;
     }
     Value copyOp(Value v) {
       Operation *def = v.getDefiningOp();
@@ -3633,6 +3687,28 @@ private:
           return t;
         return arith::SelectOp::create(tb, loc, c, t, f);
       }
+      // A status flag of arithmetic on the stack pointer or on constants
+      // alone as the arithmetic it is: junk branches test them (`add rsp,
+      // 32; jns`, `~(r9 | rsp) + k` that the alignment decides, or a shift of
+      // one of two constants), and where the stack is or which constant
+      // decides them. Flags of values from registers alone stay inputs
+      // (expanded, junk on them makes proofs that reach the solver's limit).
+      if (auto fl = dyn_cast<mach::FlagOpOp>(def)) {
+        using mach::FlagKind;
+        const FlagKind k = fl.getFlag();
+        if ((k != FlagKind::cf && k != FlagKind::zf && k != FlagKind::sf &&
+             k != FlagKind::of) ||
+            !ofConstantsAndStack(fl))
+          return input(v);
+        SmallVector<Value> args;
+        for (Value a : fl.getArgs()) {
+          Value x = copy(a);
+          if (!x)
+            return {};
+          args.push_back(x);
+        }
+        return mach::buildFlag(tb, loc, k, fl.getKind(), args);
+      }
       if (!isa_and_nonnull<arith::ArithDialect>(def->getDialect()) ||
           def->getNumResults() != 1)
         return input(v);
@@ -3705,7 +3781,8 @@ private:
       return !k->isZero();
     if (opts.resolve.proveConstantValue) {
       ForProof copy(*this, loc, b.getContext());
-      if (Value x = copy.copy(cond); x && !copy.inputs.empty())
+      Value x = copy.copy(cond);
+      if (x && !copy.inputs.empty())
         if (auto k = opts.resolve.proveConstantValue(x, 0))
           return *k != 0;
     }
@@ -7808,6 +7885,11 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
             return finish(true);
           if (!plan.dirty)
             break;
+          if (round + 1 == kMaxRounds)
+            stats.failure = llvm::formatv("the loop plan does not settle in {0} "
+                                          "rounds ({1} headers)",
+                                          kMaxRounds, plan.headers.size())
+                                .str();
         }
         stats.evaluated = std::max(first.evaluated, stats.evaluated);
         return finish(false);

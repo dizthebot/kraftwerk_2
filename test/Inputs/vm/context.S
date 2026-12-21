@@ -8,7 +8,7 @@ handlers:
   .quad h_x, h_y, h_add, h_exit, h_slot, h_ones, h_wide, h_copy, h_paths
   .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same, h_align, h_far
   .quad h_zero, h_twice, h_again, h_bit, h_nop, h_turn, h_pick, h_pick2
-  .quad h_spread, h_out, h_outsel
+  .quad h_spread, h_out, h_outsel, h_spflags
 code_plain:  .byte 0, 1, 2, 3            // x + y
 code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
 code_ones:   .byte 0, 1, 5, 2, 3
@@ -30,6 +30,7 @@ code_pick2:  .byte 0, 1, 24, 2, 3
 code_spread: .byte 0, 1, 25, 2, 3
 code_out:    .byte 0, 1, 2, 26, 3      // x + y, also written to [rdx + 2]
 code_outsel: .byte 0, 1, 2, 27, 3      // ... or to `far`, by the low bit
+code_spflags: .byte 0, 1, 28, 2, 3
 
 .bss
 .balign 16
@@ -86,6 +87,7 @@ program ctx_pick2, code_pick2
 program ctx_spread, code_spread
 program ctx_out, code_out
 program ctx_outsel, code_outsel
+program ctx_spflags, code_spflags
 
 // After the virtual machine: a function finds the frame by the context and
 // writes to it.
@@ -432,6 +434,34 @@ h_bit:
 
 // The top turned left and back right by a junk count (a remainder of the
 // width in the rotation).
+// Junk branches on the flags of stack pointer arithmetic: a user-mode stack
+// is in the lower half, far from 0, so `rsp + 32` is neither negative nor
+// zero and does not overflow. The other way jumps where an argument says,
+// which nothing resolves.
+h_spflags:
+  mov rax, rsp
+  add rax, 32
+  js 1f
+  jo 1f
+  jz 1f
+  // ~(rsi | rsp) + k is 0 only if rsi | rsp is k - 1: never for a k below
+  // the first megabyte, since rsi | rsp is at least rsp.
+  mov rax, rsi
+  or rax, rsp
+  not rax
+  add rax, 0x1000
+  jz 1f
+  // One of two constants shifted, neither of them to 0.
+  mov eax, 0x12340000
+  mov ecx, 0x5670000
+  test rsi, rsi
+  cmovz eax, ecx
+  shl eax, 4
+  jz 1f
+  jmp dispatch
+1:
+  jmp rsi
+
 h_turn:
   mov rax, qword ptr [r10 + c_vsp]
   mov rcx, qword ptr [r10 + c_junk]
