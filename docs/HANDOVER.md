@@ -766,6 +766,19 @@ Result: 15 of the 26 devirtualize, each passing `kraftwerk-difftest` with the lo
 
 Another variant's four functions that stop at the `pushf` at 0x1400ddf22 (not done): the host rsp is saved scrambled in the global 0x140012060 and restored by `mov rsp, [r11]`; a run of the code always gives entry - 0x28. The evaluator's address has 47 inputs (bits of every register as conditions); with 64 leaves it proves and gets to 161 instructions, then the next proof (46-51 inputs) differs on samples even with conditions tied, which points at a modelling difference, not yet found.
 
+
+## The runtime's heap, TLS and helpers (2026-12-21)
+
+What stopped two constants functions and moved the crackme functions on, each general, in `lib/VM/Devirtualize.cpp` unless said:
+- **Helpers in other sections are evaluated**: a known function called after a VM run, with no VM frame entered, was emitted as a call. That is right for the program's own functions, not for the protector's runtime (the per-instruction entry calls its allocator's slow path only in some runs, so `interpreterCallees` does not have it). Now only functions in the root function's section are emitted (`besideRoot`), in both the call and the jump/return path.
+- **Allocators**: HeapAlloc/HeapReAlloc/HeapFree, the Rtl*Heap, Local*, Global* and Virtual* calls write only the heap, so they are pure in `importSummary`. The blocks they return are apart from the image and the stack (`CallSummary::allocates`, `freshBlocks`): a store to a block plus offsets (`inFreshBlock`) forgets no global. Before, such a store forgot every global, among them the trampolines the VM had just written.
+- **TLS slots from the loader**: the runtime keeps its per-thread data (its allocator's state) in a TLS slot set during the loader run. `LoaderRun::tls` carries the emulated slots into the image (`BinaryImage::tlsValue`); with assumptions, TlsGetValue/FlsGetValue of a constant index the run has not set returns that value (stated: "TLS slot N holds what the loader left"). The difftest's environment adopts the same slots (`WinEnvironment::adoptTls`); without that the reference run took another path and ran out of heap.
+- **One address either way**: a load whose address has two values by a condition that are the same (two branch targets that decode to the same handler) reads the constant. Compares of the same operands with inverse predicates count as opposite conditions (`areOpposite`).
+- Trace: `vm-extern` lists every emitted call with its location, loads in `vm-stop` show their location, and memory operands show what made them (a call, a store).
+Tests: `win_heap`, `win_tls`, `vm_rt` in `vm-windows.test` (winvm.S, which now sets a TLS slot before the stop at `ready`, 0x140028000; difftests for all three), `ctx_onejump` in `vm-context.test`; each checked to fail without its change.
+
+Result: 17 of the 26 devirtualize, each passing `kraftwerk-difftest` with the loader (10 trials): classify and scramble join the 15 of the section above. The sweep stays at 110, its difftest at 99. Open for this protector: check_license, checksum, hex_digit and mix stop at the jump at 0x720000809004 (the next thing to trace, with the trace additions above); expected_serial, name_hash, op_xorshift and parse_serial run past 300 s (expected_serial and name_hash stopped early before, at a return after HeapAlloc); crc32 gives no result line.
+
 ## Virtual flags in memory, the newer VM version (2026-12-20)
 
 - All 26 functions of the newer version's samples devirtualize too (0 before), each checked with `kraftwerk-difftest`; numbers in `docs/evaluation/README.md`. What it took, all in `lib/VM/Devirtualize.cpp` (rules in docs/vm-dialect.md): stack alignment on the low byte (`and spl, -16`), bits followed through deep chains of partial register writes (`partOf`, `extractBit` with a memo, `kMaxBitDepth`), masks of a bit a fork has decided (`CondSubst::known`), known bits of loop arguments (`argKnown`, `Slots::open`), never-written stack bytes as `mach.undef` (`neverWritten`), handlers listed as functions, `push handler; ret` as dispatch. Budget 16M operations.
@@ -1065,8 +1078,8 @@ Another variant's four functions that stop at the `pushf` at 0x1400ddf22 (not do
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21): the jumps to written code at 0x720000809004 / 0x720000909da5,
-   op_xorshift's time, parse_serial's loop plan, crc32.
+   enters per virtual instruction (sections of 2026-12-21): the jump at 0x720000809004 (four crackme functions), four
+   functions past 300 s (loop-plan cost), crc32.
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into
    `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64

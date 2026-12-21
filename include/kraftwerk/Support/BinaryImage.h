@@ -142,6 +142,8 @@ public:
   bool isReturnPreservingHelper(uint64_t addr) const;
 
   const std::vector<Segment> &segments() const { return segs; }
+  /// The segment that maps `addr`, or null.
+  const Segment *segmentFor(uint64_t addr) const;
 
   /// Bytes from `addr` to the end of its segment, or empty if unmapped.
   llvm::ArrayRef<uint8_t> bytesAt(uint64_t addr) const;
@@ -177,6 +179,14 @@ public:
   /// loader's memory snapshot.
   void addCpuid(uint32_t leaf, std::array<uint32_t, 4> regs) {
     cpuidMap[leaf] = regs;
+  }
+  /// Records what a TLS / FLS slot held when loader emulation stopped.
+  void addTlsValue(uint64_t index, uint64_t value) { tlsMap[index] = value; }
+  std::optional<uint64_t> tlsValue(uint64_t index) const {
+    auto it = tlsMap.find(index);
+    if (it == tlsMap.end())
+      return std::nullopt;
+    return it->second;
   }
   std::optional<std::array<uint32_t, 4>> cpuidFor(uint32_t leaf) const {
     auto it = cpuidMap.find(leaf);
@@ -378,6 +388,7 @@ private:
   std::map<uint64_t, uint64_t> pltSlots;  // GOT slot -> the function it holds
   std::map<uint64_t, uint64_t> pltAliases; // PLT entry -> local function
   std::map<uint32_t, std::array<uint32_t, 4>> cpuidMap;
+  std::map<uint64_t, uint64_t> tlsMap;
   unsigned addImportThunksA64();
   unsigned addImportThunksARM();
   unsigned addEntryStubFunctionsA64();
@@ -392,7 +403,6 @@ private:
   bool memoryLayoutDump = false;
   uint64_t entry = 0;
 
-  const Segment *segmentFor(uint64_t addr) const;
   static void addPEFunctions(BinaryImage &img,
                              const llvm::object::COFFObjectFile &coff);
   /// Mach-O: function starts, entry point, imports (indirect symbols,

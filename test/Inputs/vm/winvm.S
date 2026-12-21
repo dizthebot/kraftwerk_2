@@ -8,13 +8,21 @@
 //               jumps there
 //   vm_twice:   native code entering the virtual machine twice through a
 //               helper, with a small helper called in between
+//   win_heap:   a handler writes a trampoline, then stores into a block
+//               HeapAlloc returned, then jumps to the trampoline
+//   win_tls:    a handler keeps the bytecode pointer in the block a TLS slot
+//               holds (set before the stop at `ready`) across TlsGetValue
+//   vm_rt:      native code calls a helper in another section (a protector's
+//               runtime) after the virtual machine ran
 .intel_syntax noprefix
 
 .section .rodata
 .balign 8
 handlers:
-  .quad h_x, h_y, h_add, h_exit, h_err, h_lock, h_tramp, h_go
+  .quad h_x, h_y, h_add, h_exit, h_err, h_lock, h_tramp, h_go, h_heap, h_tls
 code_err:   .byte 0, 1, 4, 2, 3
+code_heap:  .byte 0, 1, 6, 8, 7, 2, 3
+code_tls:   .byte 0, 1, 9, 2, 3
 code_lock:  .byte 0, 1, 5, 2, 3
 code_tramp: .byte 0, 1, 6, 7, 2, 3
 code_plain: .byte 0, 1, 2, 3
@@ -23,8 +31,11 @@ code_plain: .byte 0, 1, 2, 3
 .balign 8
 .globl __kraftwerk_iat
 __kraftwerk_iat:
-  // GetLastError, EnterCriticalSection, LeaveCriticalSection, ExitProcess
-  .quad 0, 0, 0, 0, 0
+  // GetLastError, EnterCriticalSection, LeaveCriticalSection, ExitProcess,
+  // GetProcessHeap, HeapAlloc, TlsAlloc, TlsSetValue, TlsGetValue
+  .quad 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+tls_index:
+  .quad 0
 .balign 16
 lock:
   .zero 40            // a CRITICAL_SECTION
@@ -52,6 +63,24 @@ tramp:
 .type start, @function
 start:
   sub rsp, 40
+  // A TLS slot that holds a heap block, as a runtime keeps its per-thread
+  // data.
+  call qword ptr [rip + __kraftwerk_iat + 48]
+  mov qword ptr [rip + tls_index], rax
+  call qword ptr [rip + __kraftwerk_iat + 32]
+  mov rcx, rax
+  xor edx, edx
+  mov r8d, 64
+  call qword ptr [rip + __kraftwerk_iat + 40]
+  mov rcx, qword ptr [rip + tls_index]
+  mov rdx, rax
+  call qword ptr [rip + __kraftwerk_iat + 56]
+  jmp ready
+
+// Where the loader emulation stops for win_tls (its own section, at a fixed
+// address).
+.section .ready,"ax",@progbits
+ready:
   xor ecx, ecx
   call qword ptr [rip + __kraftwerk_iat + 24]
   int3
@@ -75,6 +104,8 @@ program win_err, code_err
 program win_lock, code_lock
 program win_tramp, code_tramp
 program enter_add, code_plain
+program win_heap, code_heap
+program win_tls, code_tls
 
 dispatch:
   movzx eax, byte ptr [r11]
@@ -150,6 +181,36 @@ h_go:
   lea r10, [rip + context]
   jmp qword ptr [r10 + c_tramp]
 
+// A block from the heap, stored into: the trampoline h_tramp wrote stays
+// known (and the frame, with the bytecode pointer on the stack).
+h_heap:
+  push r11
+  sub rsp, 32
+  call qword ptr [rip + __kraftwerk_iat + 32]
+  mov rcx, rax
+  xor edx, edx
+  mov r8d, 64
+  call qword ptr [rip + __kraftwerk_iat + 40]
+  mov qword ptr [rax + 8], rax
+  add rsp, 32
+  pop r11
+  jmp dispatch
+
+// The bytecode pointer waits in the block the TLS slot holds.
+h_tls:
+  sub rsp, 40
+  mov qword ptr [rsp + 32], r11
+  mov rcx, qword ptr [rip + tls_index]
+  call qword ptr [rip + __kraftwerk_iat + 64]
+  mov r11, qword ptr [rsp + 32]
+  mov qword ptr [rax], r11
+  mov qword ptr [rsp + 32], rax
+  mov rcx, qword ptr [rip + tls_index]
+  call qword ptr [rip + __kraftwerk_iat + 64]
+  mov r11, qword ptr [rax]
+  add rsp, 40
+  jmp dispatch
+
 .globl peek
 .type peek, @function
 peek:
@@ -172,4 +233,30 @@ vm_twice:
   mov rcx, qword ptr [rbp - 16]
   call enter_add
   leave
+  ret
+
+// (x + y) + 2, the + 2 by a helper in another section that calls another
+// one (not a small leaf).
+.globl vm_rt
+.type vm_rt, @function
+vm_rt:
+  sub rsp, 40
+  call enter_add
+  mov rcx, rax
+  call rt_twice
+  add rsp, 40
+  ret
+
+.section .rt,"ax",@progbits
+.globl rt_twice
+.type rt_twice, @function
+rt_twice:
+  sub rsp, 40
+  call rt_inc
+  mov rcx, rax
+  call rt_inc
+  add rsp, 40
+  ret
+rt_inc:
+  lea rax, [rcx + 1]
   ret

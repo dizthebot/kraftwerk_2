@@ -57,6 +57,14 @@ public:
   /// snapshot already contains thunk addresses).
   void adoptThunks(const std::map<uint64_t, std::string> &thunks);
   const std::map<uint64_t, std::string> &thunks() const { return names; }
+  /// TLS and FLS slot values (TlsSetValue / FlsSetValue), by index.
+  const std::map<uint64_t, uint64_t> &tlsValues() const { return tls; }
+  /// Takes the slots of an earlier run (a loader snapshot continued here).
+  void adoptTls(const std::map<uint64_t, uint64_t> &values) {
+    tls = values;
+    for (const auto &[index, value] : values)
+      nextTls = std::max(nextTls, index + 1);
+  }
 
   /// Called when an API cannot be emulated, the program exits or the entry
   /// point returns; emulation has been stopped.

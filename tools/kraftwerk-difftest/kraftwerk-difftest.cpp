@@ -597,6 +597,7 @@ public:
       std::copy(bytes.begin(), bytes.end(),
                 existing->initial.begin() + (addr - existing->addr));
     }
+    env->adoptTls(run.tls);
     State st{};
     std::copy(std::begin(run.registers.gpr), std::end(run.registers.gpr),
               st.gpr);

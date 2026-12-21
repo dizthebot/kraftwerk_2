@@ -218,9 +218,13 @@ struct CallSummary {
   unsigned objectBytes = 0;
   std::set<unsigned> unread;     // inputs it does not read
   std::set<unsigned> preserved;  // registers it returns as they were
+  /// It returns a new block of memory (an allocator): apart from the image
+  /// and the stack.
+  bool allocates = false;
   bool operator==(const CallSummary &o) const {
     return pure == o.pure && objectBytes == o.objectBytes &&
-           unread == o.unread && preserved == o.preserved;
+           unread == o.unread && preserved == o.preserved &&
+           allocates == o.allocates;
   }
 };
 
@@ -367,7 +371,10 @@ struct ImportTarget {
 /// the thread's last error or TLS slots) are pure: the frame and the globals
 /// stay known across them, even with addresses in the frame escaped. The
 /// critical section APIs touch only the CRITICAL_SECTION their argument
-/// points to (40 bytes, 24 in 32-bit code).
+/// points to (40 bytes, 24 in 32-bit code). Heap and page allocators write
+/// only the heap (their blocks and its bookkeeping), never the stack or the
+/// image, so they count as pure too; the blocks they return are apart from
+/// both (`allocates`).
 CallSummary importSummary(llvm::StringRef name, unsigned pointerBytes) {
   static const std::set<std::string> pure = {
       "GetLastError",        "SetLastError",     "GetTickCount",
@@ -376,7 +383,14 @@ CallSummary importSummary(llvm::StringRef name, unsigned pointerBytes) {
       "GetVersion",          "GetProcessHeap",   "TlsGetValue",
       "TlsSetValue",         "FlsGetValue",      "FlsSetValue",
       "Sleep",               "SwitchToThread",   "GetACP",
-      "GetOEMCP"};
+      "GetOEMCP",
+      // Allocators: the heap only.
+      "HeapAlloc",           "HeapReAlloc",      "HeapFree",
+      "HeapSize",            "RtlAllocateHeap",  "RtlReAllocateHeap",
+      "RtlFreeHeap",         "RtlSizeHeap",      "LocalAlloc",
+      "LocalReAlloc",        "LocalFree",        "GlobalAlloc",
+      "GlobalReAlloc",       "GlobalFree",       "VirtualAlloc",
+      "VirtualFree"};
   static const std::set<std::string> criticalSection = {
       "EnterCriticalSection", "LeaveCriticalSection",
       "TryEnterCriticalSection", "InitializeCriticalSection",
@@ -384,8 +398,13 @@ CallSummary importSummary(llvm::StringRef name, unsigned pointerBytes) {
       "DeleteCriticalSection"};
   std::string fn = name.contains('!') ? name.rsplit('!').second.str()
                                       : name.str();
+  static const std::set<std::string> allocators = {
+      "HeapAlloc",   "HeapReAlloc",   "RtlAllocateHeap", "RtlReAllocateHeap",
+      "LocalAlloc",  "LocalReAlloc",  "GlobalAlloc",     "GlobalReAlloc",
+      "VirtualAlloc"};
   CallSummary out;
   out.pure = pure.count(fn) != 0;
+  out.allocates = allocators.count(fn) != 0;
   if (criticalSection.count(fn))
     out.objectBytes = pointerBytes == 8 ? 40 : 24;
   return out;
@@ -996,6 +1015,10 @@ public:
     for (uint32_t leaf : assumedCpuid)
       stats.envAssumptions.push_back(
           llvm::formatv("cpuid({0:x}) from loader CPU", leaf).str());
+    for (uint64_t index : assumedTls)
+      stats.envAssumptions.push_back(
+          llvm::formatv("TLS slot {0} holds what the loader left", index)
+              .str());
     for (const std::string &name : assumedNoBreakpoints)
       stats.envAssumptions.push_back("no 0xCC breakpoint on " + name);
     if (!assumedArgumentStores.empty())
@@ -1973,6 +1996,8 @@ private:
                    ArrayRef<LV> stateVals, TypeRange resultTypes) {
     if (diamondDepth > 0)
       return std::nullopt;
+    if (getenv("KRAFTWERK_VM_TRACE"))
+      llvm::errs() << "vm-extern " << imp.name << " at " << loc << "\n";
     if (stateVals.size() != arch->numValues)
       return failAt("an external call with unexpected state shape", loc);
     LV spLV = stateVals[arch->spIdx];
@@ -2105,7 +2130,61 @@ private:
         out[i] = LV::val(call.getResult(i));
       }
     }
+    if (imp.summary.allocates && !ci.intRets.empty())
+      freshBlocks.insert(call.getResult(ci.intRets[0]));
+    tlsCall(imp.name, stateVals, ci, out, loc);
     return out;
+  }
+  /// TLS / FLS slots: under assumptions, a slot the run has not set holds
+  /// what it held when the loader emulation stopped (a runtime's per-thread
+  /// data, which its allocator keeps there).
+  void tlsCall(StringRef name, ArrayRef<LV> stateVals,
+               const common::ConventionInfo &ci, SmallVector<LV> &out,
+               Location loc) {
+    StringRef fn = name.contains('!') ? name.rsplit('!').second : name;
+    const bool get = fn == "TlsGetValue" || fn == "FlsGetValue",
+               set = fn == "TlsSetValue" || fn == "FlsSetValue";
+    if ((!get && !set) || ci.intArgs.empty() || ci.intRets.empty())
+      return;
+    const LV &idx = stateVals[ci.intArgs[0]];
+    auto k = idx.kind == LV::Val ? constOf(idx) : std::nullopt;
+    if (set) {
+      if (k)
+        tlsSet.insert(k->getZExtValue());
+      else
+        tlsSetAny = true;
+      return;
+    }
+    if (!assume || !k || tlsSetAny || tlsSet.count(k->getZExtValue()))
+      return;
+    auto value = image.tlsValue(k->getZExtValue());
+    if (!value)
+      return;
+    assumedTls.insert(k->getZExtValue());
+    out[ci.intRets[0]] = LV::val(constant(
+        APInt(arch->pointerBytes * 8, *value), loc));
+  }
+  std::set<uint64_t> tlsSet, assumedTls;
+  bool tlsSetAny = false;
+  /// Blocks allocators returned (`CallSummary::allocates`).
+  DenseSet<Value> freshBlocks;
+  /// Whether `addr` is in a block an allocator returned: the block plus or
+  /// minus offsets that are not themselves such blocks. Taken to stay in the
+  /// block (anything else is undefined behaviour), so apart from the image
+  /// and the stack.
+  bool inFreshBlock(Value addr, unsigned depth = 0) const {
+    if (freshBlocks.contains(addr))
+      return true;
+    if (depth > 8)
+      return false;
+    Operation *def = addr.getDefiningOp();
+    if (auto add = dyn_cast_or_null<arith::AddIOp>(def))
+      return inFreshBlock(add.getLhs(), depth + 1) !=
+             inFreshBlock(add.getRhs(), depth + 1);
+    if (auto sub = dyn_cast_or_null<arith::SubIOp>(def))
+      return inFreshBlock(sub.getLhs(), depth + 1) &&
+             !inFreshBlock(sub.getRhs(), depth + 1);
+    return false;
   }
 
   /// Whether the code before `at` looks like a call that returns there.
@@ -2164,7 +2243,7 @@ private:
         };
         if (dst != rootEntry && image.isExecutable(dst) &&
             std::binary_search(funcs.begin(), funcs.end(), dst) && returns() &&
-            !isSmallLeaf(dst)) {
+            besideRoot(dst) && !isSmallLeaf(dst)) {
           std::string name =
               image.symbolAt(dst).value_or(
                   llvm::formatv("sub_{0:x-}", dst).str());
@@ -2172,8 +2251,6 @@ private:
         }
       }
     }
-    if (callTarget && getenv("KRAFTWERK_VM_TRACE"))
-      llvm::errs() << "vm-extern " << callTarget->name << "\n";
     if (forcedCall)
       callTarget = std::exchange(forcedCall, std::nullopt);
     if (callTarget) {
@@ -5048,6 +5125,14 @@ private:
                     (matchPattern(xo.getLhs(), m_ConstantInt(&k)) &&
                      k.isAllOnes() && sameValue(xo.getRhs(), c2)));
     };
+    // Compares of the same operands with inverse predicates (`sete` and
+    // `cmovne` after one `cmp`).
+    auto cx = x.getDefiningOp<arith::CmpIOp>(),
+         cy = y.getDefiningOp<arith::CmpIOp>();
+    if (cx && cy && sameValue(cx.getLhs(), cy.getLhs()) &&
+        sameValue(cx.getRhs(), cy.getRhs()) &&
+        cy.getPredicate() == arith::invertPredicate(cx.getPredicate()))
+      return true;
     return isNot(x, y) || isNot(y, x);
   }
 
@@ -5368,10 +5453,24 @@ private:
         continue;
       llvm::errs() << "vm-stop   ";
       def->print(llvm::errs(), names);
+      if (isa<mach::LoadOp>(def))
+        llvm::errs() << " at " << def->getLoc();
       llvm::errs() << "\n";
-      for (Value v : def->getOperands())
-        if (!isa<mach::MemType>(v.getType()))
+      for (Value v : def->getOperands()) {
+        if (!isa<mach::MemType>(v.getType())) {
           todo.push_back(v);
+          continue;
+        }
+        // Where the memory comes from, not what made it (calls, exits).
+        if (Operation *m = v.getDefiningOp()) {
+          llvm::errs() << "vm-stop     memory from " << m->getName() << " at "
+                       << m->getLoc();
+          if (auto c = dyn_cast<mach::CallOp>(m))
+            if (auto callee = c->getAttrOfType<StringAttr>("callee"))
+              llvm::errs() << " (" << callee.getValue() << ")";
+          llvm::errs() << "\n";
+        }
+      }
     }
   }
   /// With KRAFTWERK_VM_TRACE=1: an operation that made an untracked value from
@@ -5497,7 +5596,16 @@ private:
         env[ld.getResult()] = *v;
         return true;
       } else if (auto tv = matchTwoValued(addr.v, loc);
-                 tv && tv->cond && !containsUntracked(tv->cond) &&
+                 tv && !tv->cond &&
+                 !image.mappedBytes(tv->cTrue.getZExtValue(), w / 8).empty()) {
+        // The same address whichever way its condition went (two branch
+        // targets that decode to the same handler): a constant one.
+        if (auto v = readGlobal(*mem.mem, tv->cTrue.getZExtValue(), w / 8,
+                                ld.getType(), loc)) {
+          env[ld.getResult()] = *v;
+          return true;
+        }
+      } else if (tv && tv->cond && !containsUntracked(tv->cond) &&
                  tv->cTrue != tv->cFalse) {
         uint64_t atT = tv->cTrue.getZExtValue();
         uint64_t atF = tv->cFalse.getZExtValue();
@@ -5687,31 +5795,35 @@ private:
               return fail("a store to an unknown part of the context", &op),
                      false;
           }
-          traceValue("unknown store address", addr);
           // Whether it is one of several slots can be decided on each path.
           if (diamondDepth > 0 && inContext(*next, addr.v))
             return false;
           SmallVector<uint64_t> globalsHit;
-          if (assume && opts.assumeArgumentsOutsideImage && !isAddress(val) &&
-              fromEntryRegisters(addr.v, globalsHit)) {
-            // A pointer the caller passed: taken not to point into the
-            // image (stated, see recordEnvAssumptions). Globals it may be
-            // instead are read back from memory.
-            const uint64_t at = addrOf(loc).value_or(0);
-            if (assumedArgumentStores.insert(at).second &&
-                assumedArgumentStores.size() == 1)
-              firstArgumentStore = at;
-            Type type = stored.getType();
-            for (uint64_t at : globalsHit) {
-              Value from = constant(APInt(arch->pointerBytes * 8, at), loc);
-              LV now = LV::val(
-                  mach::LoadOp::create(b, loc, type, next->token, from));
-              for (unsigned i = 0; i < w / 8; ++i)
-                setGlobal(*next, at + i, byteOf(now, i), false);
-            }
+          if (!isAddress(val) && inFreshBlock(addr.v)) {
+            // In a block an allocator returned: no global, no stack byte.
           } else {
-            next->globals.clear();
-            next->unknownStore = true;
+            traceValue("unknown store address", addr);
+            if (assume && opts.assumeArgumentsOutsideImage && !isAddress(val) &&
+                fromEntryRegisters(addr.v, globalsHit)) {
+              // A pointer the caller passed: taken not to point into the
+              // image (stated, see recordEnvAssumptions). Globals it may be
+              // instead are read back from memory.
+              const uint64_t at = addrOf(loc).value_or(0);
+              if (assumedArgumentStores.insert(at).second &&
+                  assumedArgumentStores.size() == 1)
+                firstArgumentStore = at;
+              Type type = stored.getType();
+              for (uint64_t at : globalsHit) {
+                Value from = constant(APInt(arch->pointerBytes * 8, at), loc);
+                LV now = LV::val(
+                    mach::LoadOp::create(b, loc, type, next->token, from));
+                for (unsigned i = 0; i < w / 8; ++i)
+                  setGlobal(*next, at + i, byteOf(now, i), false);
+              }
+            } else {
+              next->globals.clear();
+              next->unknownStore = true;
+            }
           }
         }
       } else {
@@ -5750,7 +5862,7 @@ private:
       // interpreter callee) is a real function call — emit `mach.call` rather
       // than trying to symbolically inline the callee's entire body.
       if (!frame.entered && calleeAddr != rootEntry && stats.interpreters > 0 &&
-          !interpreterCallees.count(calleeAddr)) {
+          !interpreterCallees.count(calleeAddr) && besideRoot(calleeAddr)) {
         const auto &funcs = image.functions();
         if (std::binary_search(funcs.begin(), funcs.end(), calleeAddr) &&
             !isSmallLeaf(calleeAddr)) {
@@ -7397,6 +7509,13 @@ private:
   /// Called outside virtual code, it is evaluated inline like code of the
   /// function itself (the helpers of a protector's VM entry and exit), not
   /// emitted as a call that would lose what is known of memory.
+  /// Whether `addr` is in the section of the function devirtualized: the
+  /// program's code, which a known function there is part of. Functions in
+  /// other sections are the protector's (a VM entered per instruction calls
+  /// its allocator's slow path only in some runs): evaluated, not called.
+  bool besideRoot(uint64_t addr) const {
+    return image.segmentFor(addr) == image.segmentFor(rootEntry);
+  }
   bool isSmallLeaf(uint64_t addr) {
     if (auto it = smallLeaves.find(addr); it != smallLeaves.end())
       return it->second;

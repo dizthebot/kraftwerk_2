@@ -1,8 +1,8 @@
 # A virtual machine in a Windows program whose context holds an address in
 # the frame (test/Inputs/vm/winvm.S): what a call may write decides what
 # stays known after it.
-# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.tramp=0x140030000 %S/../Inputs/vm/winvm.S -o %t.elf
-# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError,EnterCriticalSection,LeaveCriticalSection,ExitProcess
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.tramp=0x140030000,--section-start=.ready=0x140028000,--section-start=.rt=0x140040000 %S/../Inputs/vm/winvm.S -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError,EnterCriticalSection,LeaveCriticalSection,ExitProcess,GetProcessHeap,HeapAlloc,TlsAlloc,TlsSetValue,TlsGetValue
 
 # GetLastError writes no memory of the program: the frame stays known.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_err","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ERR
@@ -32,9 +32,33 @@
 # TWICE: uint64_t [[T:t[0-9]+]] = rdx + rcx;
 # TWICE: return [[T]] + rdx;
 
+# HeapAlloc writes only the heap, and a block it returned is apart from the
+# image: the trampoline stays known after a store into the block.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_heap","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=HEAP
+# HEAP: ; devirtualized: 7 virtual instructions
+# HEAP: HeapAlloc(
+# HEAP: {{^ *}}return rdx + rcx;
+
+# A TLS slot the run does not set holds what the loader left there (stated):
+# the block it holds is a constant address.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140028000 --func=win_tls --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=TLS
+# TLS: win_tls: devirtualized 5 virtual instructions in 1 run(s)
+# TLS-NEXT: assumed environment: TLS slot 1 holds what the loader left
+
+# A known function in another section than the function (a protector's
+# runtime), called after a virtual machine ran: evaluated, not called.
+# RUN: kraftwerk-lift %t.exe --func=vm_rt --resolve --devirtualize --abi=win64 --emit=mach 2>&1 | FileCheck %s --check-prefix=RT
+# RT: vm_rt: devirtualized 4 virtual instructions
+# RT-NOT: mach.call
+
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=vm_rt | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
 # DIFF: PASS vm_twice
+# DIFF: PASS win_heap
+# DIFF: PASS vm_rt
+# The TLS slot as the loader left it, in the difftest's environment too.
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140028000 --devirtualize --abi=win64 --trials=10 --func=win_tls | FileCheck %s --check-prefix=DIFFTLS
+# DIFFTLS: PASS win_tls

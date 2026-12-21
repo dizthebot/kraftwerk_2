@@ -160,3 +160,9 @@
 # SPFLAGS: ; devirtualized: 5 virtual instructions
 # SPFLAGS-NOT: if (
 # SPFLAGS: return rsi + rdi;
+
+# A table slot chosen by a compare with more inputs than the prover takes,
+# which a shift makes the same either way (`c ? 2 : !c * 3`, the arms by
+# opposite compares): read as a constant.
+# RUN: kraftwerk-lift %t --func=ctx_onejump --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=ONEJUMP
+# ONEJUMP: ctx_onejump: devirtualized 6 virtual instructions

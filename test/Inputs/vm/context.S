@@ -4,11 +4,13 @@
 
 .section .rodata
 .balign 8
+onejump_to:
+  .quad 0, dispatch
 handlers:
   .quad h_x, h_y, h_add, h_exit, h_slot, h_ones, h_wide, h_copy, h_paths
   .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same, h_align, h_far
   .quad h_zero, h_twice, h_again, h_bit, h_nop, h_turn, h_pick, h_pick2
-  .quad h_spread, h_out, h_outsel, h_spflags
+  .quad h_spread, h_out, h_outsel, h_spflags, h_onejump, h_onego
 code_plain:  .byte 0, 1, 2, 3            // x + y
 code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
 code_ones:   .byte 0, 1, 5, 2, 3
@@ -31,6 +33,7 @@ code_spread: .byte 0, 1, 25, 2, 3
 code_out:    .byte 0, 1, 2, 26, 3      // x + y, also written to [rdx + 2]
 code_outsel: .byte 0, 1, 2, 27, 3      // ... or to `far`, by the low bit
 code_spflags: .byte 0, 1, 28, 2, 3
+code_onejump: .byte 0, 1, 29, 30, 2, 3
 
 .bss
 .balign 16
@@ -43,6 +46,7 @@ context:
 .set c_slots, 32      // 4 slots
 .set c_flag, 96
 .set c_junk, 104
+.set c_next, 112      // where h_onego goes on
 
 // Data of its own, far from the context.
 .balign 16
@@ -88,6 +92,7 @@ program ctx_spread, code_spread
 program ctx_out, code_out
 program ctx_outsel, code_outsel
 program ctx_spflags, code_spflags
+program ctx_onejump, code_onejump
 
 // After the virtual machine: a function finds the frame by the context and
 // writes to it.
@@ -438,6 +443,41 @@ h_bit:
 // is in the lower half, far from 0, so `rsp + 32` is neither negative nor
 // zero and does not overflow. The other way jumps where an argument says,
 // which nothing resolves.
+// A table slot chosen by a condition (with more inputs than the prover takes:
+// thirteen loads through an argument), from which a shift leaves the same
+// slot of a table either way: the slot is read as a constant, and h_onego
+// jumps there (a jump in the same handler would lift as a jump table).
+h_onejump:
+  mov rcx, qword ptr [rsi]
+  xor rcx, qword ptr [rsi + 8]
+  xor rcx, qword ptr [rsi + 16]
+  xor rcx, qword ptr [rsi + 24]
+  xor rcx, qword ptr [rsi + 32]
+  xor rcx, qword ptr [rsi + 40]
+  xor rcx, qword ptr [rsi + 48]
+  xor rcx, qword ptr [rsi + 56]
+  xor rcx, qword ptr [rsi + 64]
+  xor rcx, qword ptr [rsi + 72]
+  xor rcx, qword ptr [rsi + 80]
+  xor rcx, qword ptr [rsi + 88]
+  xor rcx, qword ptr [rsi + 96]
+  // c ? 2 : !c * 3 with c a compare, the shape a protector's decoding
+  // leaves.
+  cmp rcx, 0x1234
+  setne al
+  movzx eax, al
+  lea eax, [rax + 2 * rax]
+  mov edx, 2
+  cmove eax, edx
+  shr eax, 1
+  lea rdx, [rip + onejump_to]
+  mov rax, qword ptr [rdx + 8 * rax]
+  mov qword ptr [r10 + c_next], rax
+  jmp dispatch
+
+h_onego:
+  jmp qword ptr [r10 + c_next]
+
 h_spflags:
   mov rax, rsp
   add rax, 32
