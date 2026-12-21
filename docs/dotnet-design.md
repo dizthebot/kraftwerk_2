@@ -1,6 +1,6 @@
 # Kraftwerk for .NET: lifting CIL on MLIR (plan)
 
-Status: planned (not started; decisions settled 2026-12-08, see the end).
+Status: first cut built 2026-12-13 (N1-N4 in part, see `docs/HANDOVER.md`, Todo); N5 and N6 not started. Decisions settled 2026-12-08, see the end.
 Read with `docs/design.md` (the native
 lifter), `docs/dex-design.md` (the closest existing front end: managed
 bytecode, its own dialects, deobfuscation, Studio session) and
