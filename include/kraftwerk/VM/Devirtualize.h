@@ -51,6 +51,12 @@ struct DevirtualizeOptions {
   /// read before it is written holding its initial (image) value; each
   /// such byte becomes an entry of DevirtualizeStats::assumptions.
   bool assumeInitialGlobals = true;
+  /// In that retry, also: a store through an address computed from the
+  /// registers at entry and what is read through them, with no image address
+  /// in it (a pointer the caller passed, such as an output buffer), does not
+  /// write the image's writable data, so the globals stay known across it.
+  /// Stated in DevirtualizeStats::envAssumptions.
+  bool assumeArgumentsOutsideImage = true;
 };
 
 /// Partially evaluates `fn` (a lifted function, the full machine state in
@@ -71,7 +77,10 @@ struct DevirtualizeOptions {
 /// and `options.assumeInitialGlobals` is set, it tries again assuming that
 /// writable memory read before the function writes it holds its initial
 /// value; the bytes that took are listed in `stats.assumptions` and in the
-/// function's `kraftwerk.vm.assumes` attribute.
+/// function's `kraftwerk.vm.assumes` attribute. With
+/// `options.assumeArgumentsOutsideImage`, that retry also takes stores
+/// through pointers in the registers at entry to leave the image's data
+/// alone (listed in `stats.envAssumptions`).
 mlir::LogicalResult devirtualize(mlir::func::FuncOp fn,
                                  const BinaryImage &image,
                                  const DevirtualizeOptions &options,

@@ -85,7 +85,12 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   entry: [ADDR, N bytes] = VALUE", the function attribute
   `kraftwerk.vm.assumes`, and a line of `kraftwerk-difftest`). A store
   through an unknown address ends both the remembered bytes and the
-  assumptions. With `--snapshot` the image is a dump, so "initial" means the
+  assumptions, except, in that retry, one through a pointer passed in a
+  register (an output buffer: the address is computed from the registers at
+  entry and what is read through them, no image address in it): it is taken
+  not to write the image, stated as "stores through pointers passed in
+  registers do not write the image" (`DevirtualizeStats::envAssumptions`);
+  image addresses it chooses between (a select) are read back afterwards. With `--snapshot` the image is a dump, so "initial" means the
   dumped state.
 - A context in a writable global: a stack address stored at a constant address
   is remembered as one, so a virtual stack pointer kept there is followed like

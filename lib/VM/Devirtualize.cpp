@@ -47,7 +47,12 @@
 // bytes hold their initial value from the image, and each one is recorded
 // (`DevirtualizeStats::assumptions`) and stated with the result. Assumptions
 // are only tried when the exact evaluation fails, and stop as soon as a
-// store through an unknown address could have changed a global.
+// store through an unknown address could have changed a global. In that
+// retry a store through a pointer the caller passed (an address computed
+// from the registers at entry and what is read through them, no image
+// address in it: an output buffer) is also taken not to write the image's
+// data (DevirtualizeOptions::assumeArgumentsOutsideImage), stated with the
+// result.
 //
 // A VM context in a writable global: some machines keep their registers, the
 // virtual stack pointer and flags at constant addresses. Stack addresses
@@ -916,6 +921,14 @@ public:
           llvm::formatv("cpuid({0:x}) from loader CPU", leaf).str());
     for (const std::string &name : assumedNoBreakpoints)
       stats.envAssumptions.push_back("no 0xCC breakpoint on " + name);
+    if (!assumedArgumentStores.empty())
+      stats.envAssumptions.push_back(
+          llvm::formatv("stores through pointers passed in registers do not "
+                        "write the image ({0} store{1}, first at {2:x})",
+                        assumedArgumentStores.size(),
+                        assumedArgumentStores.size() == 1 ? "" : "s",
+                        firstArgumentStore)
+              .str());
   }
 
 private:
@@ -989,6 +1002,8 @@ private:
   unsigned assumedRdtsc = 0;
   std::set<uint32_t> assumedCpuid;
   std::set<std::string> assumedNoBreakpoints;
+  std::set<uint64_t> assumedArgumentStores; // where, see fromEntryRegisters
+  uint64_t firstArgumentStore = 0;
   std::set<uint64_t> interpreterCallees;
   SmallVector<std::pair<uint64_t, uint64_t>, 2> loaderHeapRanges;
   int64_t minMaterializedStackOff = INT64_MAX;
@@ -999,6 +1014,117 @@ private:
         return true;
     return false;
   }
+
+  /// Whether `addr` is computed from the registers at entry (the stack
+  /// pointer too: the stack is not the image) by operations without side
+  /// effects, and from values read through such addresses (an index read
+  /// from the caller's buffer), with no constant that is an address in the
+  /// image (a table indexed by an argument is in the image): an address in
+  /// what the caller passed. A select's condition only chooses between such
+  /// values (junk often decides which of two equal forms is used), so it may
+  /// be anything; so may any single bit (a flag of junk packed into the
+  /// flags word): a bit does not carry an address's base.
+  ///
+  /// The address may also be a choice (selects) between such addresses and
+  /// addresses in the image: those go to `globalsHit`, whose bytes the store
+  /// may have written (they are read back), the other globals stay known.
+  bool fromEntryRegisters(Value addr, SmallVectorImpl<uint64_t> &globalsHit) {
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    auto sp = dyn_cast_or_null<BlockArgument>(entrySp);
+    if (!sp || !addr)
+      return false;
+    auto inImage = [&](const APInt &k) {
+      if (k.getBitWidth() != arch->pointerBytes * 8)
+        return false;
+      const uint64_t a = k.getZExtValue();
+      for (const auto &seg : image.segments())
+        if (a >= seg.addr && a - seg.addr < seg.bytes.size())
+          return true;
+      return false;
+    };
+    // The choices the address is, each with what is added to it.
+    SmallVector<Value> arms;
+    SmallVector<std::pair<Value, uint64_t>> choices{{addr, 0}};
+    while (!choices.empty()) {
+      auto [x, plus] = choices.pop_back_val();
+      APInt k;
+      if (auto sel = x.getDefiningOp<arith::SelectOp>()) {
+        choices.push_back({sel.getTrueValue(), plus});
+        choices.push_back({sel.getFalseValue(), plus});
+      } else if (auto sum = x.getDefiningOp<arith::AddIOp>();
+                 sum && matchPattern(sum.getRhs(), m_ConstantInt(&k)) &&
+                 sum.getLhs().getDefiningOp<arith::SelectOp>()) {
+        choices.push_back({sum.getLhs(), plus + k.getZExtValue()});
+      } else if (matchPattern(x, m_ConstantInt(&k)) &&
+                 inImage(k + APInt(k.getBitWidth(), plus))) {
+        const uint64_t at = k.getZExtValue() + plus;
+        if (!llvm::is_contained(globalsHit, at))
+          globalsHit.push_back(at);
+      } else {
+        arms.push_back(x); // added to or not, it is checked whole
+      }
+      if (arms.size() + globalsHit.size() > 16) {
+        if (trace)
+          llvm::errs() << "vm-arg-store: too many choices\n";
+        return false;
+      }
+    }
+    if (arms.empty()) // only globals: fewGlobals' business
+      return false;
+    SmallVector<Value> todo(arms.begin(), arms.end());
+    DenseSet<Value> seen;
+    DenseMap<Value, Value> from; // for the trace: which value used it
+    auto refuse = [&](const char *why, Value x) {
+      if (trace) {
+        llvm::errs() << "vm-arg-store: " << why << ": " << x << "\n";
+        for (unsigned i = 0; i < 8 && (x = from.lookup(x)); ++i)
+          llvm::errs() << "vm-arg-store:   in " << x << "\n";
+      }
+      return false;
+    };
+    unsigned budget = 20000;
+    while (!todo.empty()) {
+      Value x = todo.pop_back_val();
+      if (argumentAddressParts.contains(x) || !seen.insert(x).second)
+        continue;
+      if (x.getType().isInteger(1))
+        continue;
+      if (auto a = dyn_cast<BlockArgument>(x)) {
+        if (a.getOwner() != sp.getOwner() || x == entryMem ||
+            stackArgs.count(x))
+          return refuse("not an entry register", x);
+        continue;
+      }
+      Operation *def = x.getDefiningOp();
+      if (!budget--)
+        return refuse("too large", x);
+      APInt k;
+      if (matchPattern(x, m_ConstantInt(&k))) {
+        if (inImage(k))
+          return refuse("an address in the image", x);
+        continue;
+      }
+      // A value read through such an address: its address must be one too.
+      if (auto ld = dyn_cast_or_null<mach::LoadOp>(def)) {
+        from.try_emplace(ld.getAddr(), x);
+        todo.push_back(ld.getAddr());
+        continue;
+      }
+      if (!def || def->getNumRegions() || !isMemoryEffectFree(def))
+        return refuse("not from entry registers", x);
+      auto operands = def->getOperands();
+      if (auto sel = dyn_cast<arith::SelectOp>(def))
+        operands = operands.drop_front();
+      for (Value o : operands) {
+        from.try_emplace(o, x);
+        todo.push_back(o);
+      }
+    }
+    // Every part is one; the next addresses share most of them.
+    argumentAddressParts.insert(seen.begin(), seen.end());
+    return true;
+  }
+  DenseSet<Value> argumentAddressParts; // see fromEntryRegisters
 
   bool exprUsesValue(Value root, Value needle) const {
     if (!root || !needle)
@@ -5395,8 +5521,28 @@ private:
           // Whether it is one of several slots can be decided on each path.
           if (diamondDepth > 0 && inContext(*next, addr.v))
             return false;
-          next->globals.clear();
-          next->unknownStore = true;
+          SmallVector<uint64_t> globalsHit;
+          if (assume && opts.assumeArgumentsOutsideImage && !isAddress(val) &&
+              fromEntryRegisters(addr.v, globalsHit)) {
+            // A pointer the caller passed: taken not to point into the
+            // image (stated, see recordEnvAssumptions). Globals it may be
+            // instead are read back from memory.
+            const uint64_t at = addrOf(loc).value_or(0);
+            if (assumedArgumentStores.insert(at).second &&
+                assumedArgumentStores.size() == 1)
+              firstArgumentStore = at;
+            Type type = stored.getType();
+            for (uint64_t at : globalsHit) {
+              Value from = constant(APInt(arch->pointerBytes * 8, at), loc);
+              LV now = LV::val(
+                  mach::LoadOp::create(b, loc, type, next->token, from));
+              for (unsigned i = 0; i < w / 8; ++i)
+                setGlobal(*next, at + i, byteOf(now, i), false);
+            }
+          } else {
+            next->globals.clear();
+            next->unknownStore = true;
+          }
         }
       } else {
         return blame(addr), traceValue("store address", addr),
