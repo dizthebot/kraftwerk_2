@@ -29,7 +29,7 @@
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_min","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=MIN
 # MIN: return (rsi + 1 + smin64(rdi, rsi)) * 3;
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_once","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ONCE
-# ONCE: return (int64_t)rdi > 9 ? rdi : rsi;
+# ONCE: return (int64_t)rdi < 0xa ? rsi : rdi;
 
 # Both of it in a loop: registers first written inside it are its variables.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_last","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LAST
@@ -38,13 +38,25 @@
 # LAST-NOT: for (
 # LAST: return
 
+# The low half of a register by shifts up and down: ~a & a is seen to be 0.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_zero","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ZERO
+# ZERO: return rsi + rdi;
+# RUN: kraftwerk-lift %t --func=vm_zero --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=ZERO-RAW
+# ZERO-RAW: vm_zero: devirtualized
+# ZERO-RAW-NOT: arith.andi
+# ZERO-RAW: return
+
+# A branch by two conditions (a < 28 | a == 28); where neither holds, both are 0.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"vm_le","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LE
+# LE: return rdi < 0x1d ? rdi * 3 : rsi;
+
 # The flags saved at a virtual call have the same fixed bits as at the entry.
 # RUN: kraftwerk-lift %t --func=vm_rec --resolve --devirtualize --abi=sysv --emit=mach -O 2>&1 | FileCheck %s --check-prefix=REC
 # REC: vm_rec: devirtualized
 # REC: mach.call
 # REC-NOT: {{mach.call|jump_indirect}}
 
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_flags:small,any --func=vm_less --func=vm_less:small,small --func=vm_junk --func=vm_put --func=vm_put:small,small --func=vm_min --func=vm_min:small,small --func=vm_once --func=vm_once:small,small --func=vm_last:small,small --func=vm_rec:small,any 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_flags:small,any --func=vm_less --func=vm_less:small,small --func=vm_junk --func=vm_put --func=vm_put:small,small --func=vm_min --func=vm_min:small,small --func=vm_once --func=vm_once:small,small --func=vm_last:small,small --func=vm_rec:small,any --func=vm_zero --func=vm_le --func=vm_le:small,any 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS vm_flags (200 trials)
 # DIFF: PASS vm_less (200 trials)
 # DIFF: PASS vm_less (200 trials)
@@ -57,3 +69,6 @@
 # DIFF: PASS vm_once (200 trials)
 # DIFF: PASS vm_last (200 trials)
 # DIFF: PASS vm_rec (200 trials)
+# DIFF: PASS vm_zero (200 trials)
+# DIFF: PASS vm_le (200 trials)
+# DIFF: PASS vm_le (200 trials)

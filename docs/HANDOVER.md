@@ -831,6 +831,21 @@ Tried and dropped: counting a global that was rewritten with the image's byte as
 
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
+## Values by two conditions (2026-12-22)
+
+hex_digit and check_license stopped at the jump at 0x720000809004: its target had two values, but by `a < k | a == k`, two conditions. In `lib/VM/Devirtualize.cpp`:
+- **`byBoth`**: what two conditions decide together, if it has two values only, is by one condition made of both. The arms of a select are looked at under its condition first (`impliedBy`: `a | b` where `a` is).
+- **A branch taken decides more** (`CondSubst`): where `a | b` is not, neither `a` nor `b` is (`a & b`: both are); where it is, `a ? k : b ? k : l` is `k`, and flags or'ed as numbers are 1. Before, a stack address on such a way stayed one of two ("a store through an untracked address").
+- **`a | b` is `b | a`** for value numbers (`numberOf` sorts the operands of commutative operations).
+- **`x << 32 >> 32`** is the low half of x, and `partOf` looks through shifts by constants. `~a & a` written that way (the protector's `xor eax, eax`) was not seen to be 0: check_license forked on comparisons of a counter that was a constant.
+- **Fixed: a wrong result.** The fold of a slice read the known bits of the whole value at the offset within the part `partOf` had found; a flag could become 0. Older than this work (insertions and concatenations could do it, too), but only the shifts made a test fail (`vm_less` returned y always).
+Tests: `vm_zero`, `vm_le` in `vm-frame.test`; `pi_le` in `vm-windows.test` (the slots are written outside the machine: inside, the evaluation splits again, which hides that a condition is not known). Each rule has a test failing without it, the two about shifts only together.
+`kLiftFormat` is 37: stored lifts of earlier versions are dropped. **When bisecting with `kraftwerk-server --tool=lift`, results come from the project database of the binary, whatever build made them; use `kraftwerk-lift` or `kraftwerk-difftest`.**
+
+Result: 21 of the 26 functions of the machine entered per instruction: hex_digit (41 virtual instructions, 150 s) and name_hash (16, 19 minutes) are new. All 21 pass the difftest with the final code (name_hash with `:str`). The sweep stays at 115, its difftest at 100, with nothing changed.
+
+**check_license** gets through the loop plan's rounds (28 minutes) and stops in the fifth at the jump at 0x720000809004 again, for another reason: the bytecode address is an argument of the header at data 0x720000796edb (frame bytes -1544 on), merged from several ways, and the round learnt nothing new to tell them apart (`blame` found no constants to put into the keys). Rounds 0 and 1 ended at the limit of 16,000,000 operations, so what they saw of the function is incomplete. Next: which ways reach that header and with what (the trace with `vm-blame`), and whether a round that hits the limit should be counted.
+
 ## Branches that overlap (2026-12-22)
 
 name_hash and mix forked about 100 times a round at each of two places of the machine's entry code: junk branches on leftover registers that jump into the middle of each other before all ways meet. `evalDiamond` joins two sides, and inner branches only if they close by themselves (four deep). In `lib/VM/Devirtualize.cpp`:
@@ -1143,9 +1158,9 @@ Still open, at 600 s: check_license (now after 31 s) and hex_digit (not run agai
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21/22; 19 of 26): mix (a recursion that enters with the handler
-   table filled, "Branches that overlap"), the jump at 0x720000809004 (hex_digit, check_license), and time for name_hash
-   (expected_serial evaluates it inline), parse_serial and crc32.
+   enters per virtual instruction (sections of 2026-12-21/22; 21 of 26): mix (a recursion that enters with the handler
+   table filled, "Branches that overlap"), check_license ("Values by two conditions"), and time: name_hash takes
+   19 minutes, expected_serial (evaluates it inline), parse_serial and crc32 do not end in 10.
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into
    `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64

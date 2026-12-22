@@ -101,6 +101,13 @@
 # DEEP: for (
 # DEEP: return rcx * 10 * rdx;
 
+# A branch by two conditions: a slot of the stack is where it is on each way by
+# the same conditions, computed again, or by one of them alone.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"pi_le","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=TWO
+# TWO: ; devirtualized: 1 virtual instructions
+# TWO: t1 = rcx < 0x1d;
+# TWO: return t1 ? rdx * 3 + 1 : rdx;
+
 # The loop plan learns all of it in one evaluation (it goes on from where the
 # plan changed) and checks it in the next ones, not in a round for each header
 # and each value that tells instructions apart. One loop, not one for each
@@ -128,7 +135,7 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -138,6 +145,8 @@
 # DIFF: PASS win_side
 # DIFF: PASS win_web
 # DIFF: PASS win_webj
+# DIFF: PASS pi_le
+# DIFF: PASS pi_le
 # DIFF: PASS vm_rt
 # DIFF: PASS pi_sum
 # DIFF: PASS pi_deep

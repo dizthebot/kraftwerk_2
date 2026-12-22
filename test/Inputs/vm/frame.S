@@ -7,7 +7,7 @@
 handlers:
   .quad h_get, h_set, h_imm, h_add, h_sub, h_mul, h_xor
   .quad h_jz, h_jl, h_trap, h_junk, h_put, h_min, h_call, h_exit
-  .quad h_once, h_putj
+  .quad h_once, h_putj, h_zero, h_le
 
 .equ GET, 0            // push register n
 .equ SET, 1            // pop register n
@@ -26,6 +26,9 @@ handlers:
 .equ EXIT, 14          // pop the result; leave
 .equ ONCE, 15          // pop into register 4 if it is at least 10
 .equ PUTJ, 16          // PUT; go on 8 bytes further if ZF = 1
+.equ ZERO, 17          // push ~a & a, a in halves of registers
+.equ LE, 18            // pop a; go on 10 bytes further if a <= 28, else 1;
+                       // register 5: a <= 28, 6: a < 28
 
 .macro branch op, clear, set
   .byte \op, \clear - . - 1, \set - . - 1
@@ -100,6 +103,16 @@ code_once:
 2:
   .byte GET, 1, EXIT
 
+// x + y
+code_zero:
+  .byte GET, 0, ZERO, ADD, GET, 1, ADD, EXIT
+
+// x <= 28 (unsigned) ? x * 3 : y + (x <= 28) + (x < 28)
+code_le:
+  .byte GET, 0, LE, 0
+  .byte GET, 1, GET, 5, ADD, GET, 6, ADD, EXIT
+  .byte GET, 0, IMM, 3, MUL, EXIT
+
 // rec(x, y) = x ? rec(x - 1, y * 3 + x) ^ x : y;  TF of the caller's flags
 code_rec:
   .byte TRAP, GET, 0, IMM, 0, ADD
@@ -144,6 +157,8 @@ program vm_min, code_min
 program vm_once, code_once
 program vm_last, code_last
 program vm_rec, code_rec
+program vm_zero, code_zero
+program vm_le, code_le
 
 dispatch:
   movzx eax, byte ptr [r10]
@@ -275,6 +290,42 @@ h_once:
   jl 1f
   mov qword ptr [rbx + 32], rcx
 1:
+  jmp dispatch
+h_zero:                // as `x << 32 >> 32` between the steps
+  mov rax, qword ptr [rbx]
+  shl rax, 32
+  shr rax, 32
+  not eax
+  shl rax, 32
+  shr rax, 32
+  mov ecx, eax
+  not ecx
+  shl rcx, 32
+  shr rcx, 32
+  and ecx, eax
+  push rcx
+  jmp dispatch
+h_le:                  // by two conditions: a < 28 | a == 28
+  pop rcx
+  xor eax, eax
+  xor edx, edx
+  cmp rcx, 28
+  setb al
+  sete dl
+  or rax, rdx
+  imul rax, rax, 10
+  mov edx, 1
+  test rax, rax
+  cmove rax, rdx
+  add r10, rax
+  xor eax, eax         // the conditions once more, and one of them alone
+  xor edx, edx
+  cmp rcx, 28
+  setb al
+  mov qword ptr [rbx + 48], rax
+  sete dl
+  or rdx, rax
+  mov qword ptr [rbx + 40], rdx
   jmp dispatch
 h_call:
   movzx eax, byte ptr [r10]

@@ -29,6 +29,8 @@
 //               stack, left through an import: a virtual loop
 //   pi_deep:    the same machine in a loop whose body goes eleven values deep
 //               on its operand stack
+//   pi_le:      the same machine with a branch by two conditions, which each
+//               way uses again for the address of a stack slot, outside
 //   pi_many:    the same machine with twenty virtual branches in a row, whose
 //               ways join again
 //   fa_loop:    a machine whose entry code is told by the function's address
@@ -59,7 +61,7 @@ fa_code:
 fa_handlers:
   .quad fa_first
 pi_handlers:
-  .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb
+  .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb, pi_jle
 pi_targets:
   .quad pi_loop, pi_deep_loop
 .altmacro
@@ -72,6 +74,7 @@ pi_targets:
   .set i, i + 1
 .endr
 .noaltmacro
+  .quad pi_le_low     // 22
 pi_bytes:             // each branch of pi_many reads its own
   .byte 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
 
@@ -128,6 +131,8 @@ pi_code:
   .quad 0
 pi_next:
   .quad 0
+pi_low:               // 0 if rbx <= 28, else far off; rbx < 28;
+  .quad 0, 0, 0       // rbx <= 28
 
 // Code written at run time: zeros in the file.
 .section .tramp,"awx",@progbits
@@ -492,6 +497,7 @@ fa_back:
 .equ PI_ADD, 1
 .equ PI_DEC, 2        // rbx -= 1
 .equ PI_JNZ, 3        // if rbx != 0, go on at pi_targets[the next byte]
+.equ PI_JLE, 5        // if rbx <= 28 (unsigned), go on at pi_targets[...]
 .equ PI_JNZB, 4       // the same with the byte at pi_bytes[the next byte]
 .macro pi op, arg=0
   push \op + (\arg << 8)
@@ -543,6 +549,41 @@ pi_deep_loop:
   .endr
   pi PI_DEC
   pi PI_JNZ, 1
+  pop rax
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+
+// x <= 28 (unsigned) ? 3 * y + 1 : y
+.globl pi_le
+.type pi_le, @function
+pi_le:
+  push rbx
+  push rsi
+  sub rsp, 8
+  mov rbx, rcx
+  mov rsi, rdx
+  push 0
+  pi PI_JLE, 22
+  mov rax, qword ptr [rip + pi_low + 8] // on the other way far off
+  mov rdx, 0x123456789a
+  imul rax, rdx
+  mov qword ptr [rsp + rax], rsi
+  pop rax
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+pi_le_low:
+  mov rax, qword ptr [rip + pi_low]
+  lea rcx, [rsi + 2*rsi]
+  mov qword ptr [rsp + rax], rcx
+  mov rax, qword ptr [rip + pi_low + 16]
+  dec rax
+  mov rdx, 0x123456789a
+  imul rax, rdx
+  add qword ptr [rsp + rax], 1
   pop rax
   add rsp, 8
   pop rsi
@@ -602,6 +643,34 @@ pi_jnz:
   movzx eax, byte ptr [rip + pi_code + 1]
   lea r9, [rip + pi_targets]
   mov rax, qword ptr [r9 + rax*8]
+  mov qword ptr [rip + pi_next], rax
+  jmp pi_leave
+pi_jle:
+  xor eax, eax
+  xor edx, edx
+  cmp rbx, 28
+  setb al
+  sete dl
+  mov qword ptr [rip + pi_low + 8], rax
+  or rax, rdx
+  mov qword ptr [rip + pi_low + 16], rax
+  xor ecx, ecx         // a choice by each of the two
+  mov rax, 0x123456789a
+  cmp rbx, 28
+  cmovb rax, rcx
+  cmove rax, rcx
+  mov qword ptr [rip + pi_low], rax
+  xor eax, eax         // once more
+  xor edx, edx
+  cmp rbx, 28
+  setb al
+  sete dl
+  or rdx, rax
+  movzx eax, byte ptr [rip + pi_code + 1]
+  lea r9, [rip + pi_targets]
+  mov rax, qword ptr [r9 + rax*8]
+  test rdx, rdx
+  cmovz rax, qword ptr [rip + pi_next]
   mov qword ptr [rip + pi_next], rax
   jmp pi_leave
 pi_jnzb:

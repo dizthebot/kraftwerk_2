@@ -1359,6 +1359,18 @@ private:
         else if (matchPattern(xo.getLhs(), m_ConstantInt(&k)) && k.isAllOnes())
           memo[xo.getRhs()] = ev.constant(APInt(1, condVal ? 0 : 1), loc);
       }
+      // `a | b` is not: neither of them is; `a & b`: both are.
+      SmallVector<Value> parts{cond};
+      while (!parts.empty()) {
+        Operation *def = parts.pop_back_val().getDefiningOp();
+        if (condVal ? !isa_and_nonnull<arith::AndIOp>(def)
+                    : !isa_and_nonnull<arith::OrIOp>(def))
+          continue;
+        for (Value part : def->getOperands())
+          if (!matchPattern(part, m_Constant()) &&
+              memo.try_emplace(part, c).second)
+            parts.push_back(part);
+      }
       bool one = condVal;
       Value bit = cond;
       for (auto xo = bit.getDefiningOp<arith::XOrIOp>(); xo;
@@ -1392,6 +1404,17 @@ private:
         if (bits.isConstant())
           return memo[v] = ev.constant(bits.getConstant(), loc);
       }
+
+      // Where `a | b` is, neither is known, but `a ? k : b ? k : l` is k and
+      // the flags `a` and `b` as numbers, one or the other, are 1.
+      if (isa<arith::SelectOp, arith::OrIOp, arith::AndIOp, arith::XOrIOp>(
+              def) &&
+          isa_and_nonnull<arith::OrIOp, arith::AndIOp, arith::XOrIOp>(
+              cond.getDefiningOp()) &&
+          !v.getType().isInteger(1))
+        if (auto tv = ev.matchTwoValued(v, loc); tv && tv->cond)
+          if (auto is = ev.impliedBy(cond, condVal, tv->cond))
+            return memo[v] = ev.constant(*is ? tv->cTrue : tv->cFalse, loc);
 
       if (auto sel = dyn_cast<arith::SelectOp>(def)) {
         Value sc = substVal(sel.getCondition(), depth + 1);
@@ -2551,6 +2574,8 @@ private:
           cast<OpResult>(v).getResultNumber()};
       for (Value x : def->getOperands())
         key.push_back(numberIn.lookup(x));
+      if (def->hasTrait<OpTrait::IsCommutative>()) // `a | b` is `b | a`
+        llvm::sort(key.end() - def->getNumOperands(), key.end());
       auto [it, fresh] = numbers.try_emplace(std::move(key), nextNumber);
       nextNumber += fresh;
       numberIn[v] = it->second;
@@ -3591,7 +3616,8 @@ private:
   }
 
   /// The value that the `w` bits of `v` at `off` are bits of, at `off` then:
-  /// looks through slices, insertions, concatenations and zero extensions.
+  /// looks through slices, insertions, concatenations, zero extensions and
+  /// shifts by a constant.
   static Value partOf(Value v, unsigned &off, unsigned w) {
     while (Operation *def = v.getDefiningOp()) {
       if (auto sl = dyn_cast<mach::SliceOp>(def)) {
@@ -3617,6 +3643,22 @@ private:
         if (off + w > ext.getIn().getType().getIntOrFloatBitWidth())
           return v;
         v = ext.getIn();
+        continue;
+      }
+      if (isa<arith::ShLIOp, arith::ShRUIOp>(def)) {
+        const unsigned width = v.getType().getIntOrFloatBitWidth();
+        APInt by;
+        if (!matchPattern(def->getOperand(1), m_ConstantInt(&by)) ||
+            by.uge(width))
+          return v;
+        const unsigned n = by.getZExtValue();
+        if (isa<arith::ShRUIOp>(def) && off + w + n <= width)
+          off += n;
+        else if (isa<arith::ShLIOp>(def) && off >= n)
+          off -= n;
+        else
+          return v;
+        v = def->getOperand(0);
         continue;
       }
       auto cat = dyn_cast<mach::ConcatOp>(def);
@@ -5829,6 +5871,64 @@ private:
     twoValued[v.getAsOpaquePointer()] = out;
     return out;
   }
+  /// What the condition `c` is where `known` is `holds`, if that decides it.
+  std::optional<bool> impliedBy(Value known, bool holds, Value c,
+                                unsigned depth = 0) {
+    APInt k;
+    if (matchPattern(c, m_ConstantInt(&k)))
+      return k.isOne();
+    if (sameValue(c, known))
+      return holds;
+    if (areOpposite(c, known))
+      return !holds;
+    Operation *def = c.getDefiningOp();
+    if (depth == 4 || !isa_and_nonnull<arith::OrIOp, arith::AndIOp,
+                                       arith::XOrIOp>(def))
+      return std::nullopt;
+    auto x = impliedBy(known, holds, def->getOperand(0), depth + 1),
+         y = impliedBy(known, holds, def->getOperand(1), depth + 1);
+    if (isa<arith::XOrIOp>(def))
+      return x && y ? std::optional(*x != *y) : std::nullopt;
+    const bool decides = isa<arith::OrIOp>(def);
+    if ((x && *x == decides) || (y && *y == decides))
+      return decides;
+    return x && y ? std::optional(!decides) : std::nullopt;
+  }
+
+  /// What is `tt`, `tf`, `ft` or `ff` by the conditions `x` and `y`, if these
+  /// are two values only (`a <= b` as `a < b | a == b`): by one condition.
+  std::optional<TwoValued> byBoth(Value x, Value y, const APInt &tt,
+                                  const APInt &tf, const APInt &ft,
+                                  const APInt &ff, Location loc) {
+    if (containsUntracked(x) || containsUntracked(y))
+      return std::nullopt;
+    const APInt *other = nullptr; // than ff
+    for (const APInt *one : {&tt, &tf, &ft}) {
+      if (*one == ff)
+        continue;
+      if (other && *other != *one)
+        return std::nullopt;
+      other = one;
+    }
+    if (!other)
+      return TwoValued{Value(), ff, ff};
+    const bool both = tt != ff, onlyX = tf != ff, onlyY = ft != ff;
+    if (onlyX && !onlyY && both)
+      return TwoValued{x, *other, ff};
+    if (onlyY && !onlyX && both)
+      return TwoValued{y, *other, ff};
+    auto no = [&](Value c) -> Value {
+      return arith::XOrIOp::create(b, loc, c, constant(APInt(1, 1), loc));
+    };
+    Value is;
+    if (onlyX && onlyY)
+      is = both ? arith::OrIOp::create(b, loc, x, y).getResult()
+                : arith::XOrIOp::create(b, loc, x, y).getResult();
+    else
+      is = arith::AndIOp::create(b, loc, onlyY ? no(x) : x, onlyX ? no(y) : y);
+    return TwoValued{is, *other, ff};
+  }
+
   std::optional<TwoValued> matchTwoValuedOp(Value v, Location loc,
                                             unsigned depth) {
     auto it = dyn_cast<IntegerType>(v.getType());
@@ -5877,7 +5977,9 @@ private:
       if (areOpposite(a->cond, b2->cond))
         return collapse(
             TwoValued{a->cond, fn(a->cTrue, b2->cFalse), fn(a->cFalse, b2->cTrue)});
-      return std::nullopt;
+      return byBoth(a->cond, b2->cond, fn(a->cTrue, b2->cTrue),
+                    fn(a->cTrue, b2->cFalse), fn(a->cFalse, b2->cTrue),
+                    fn(a->cFalse, b2->cFalse), loc);
     };
 
     if (auto sel = dyn_cast<arith::SelectOp>(def)) {
@@ -5893,17 +5995,26 @@ private:
       if (!armF)
         return std::nullopt;
       Value cond = sel.getCondition();
-      auto under = [&](const TwoValued &tv, bool holds) -> std::optional<APInt> {
-        if (!tv.cond || sameValue(tv.cond, cond))
-          return holds ? tv.cTrue : tv.cFalse;
-        if (areOpposite(tv.cond, cond))
-          return holds ? tv.cFalse : tv.cTrue;
-        return std::nullopt;
+      // What is known on a side may decide the condition of its arm.
+      auto under = [&](TwoValued tv, bool holds) {
+        if (!tv.cond)
+          return tv;
+        if (auto is = impliedBy(cond, holds, tv.cond)) {
+          (*is ? tv.cFalse : tv.cTrue) = *is ? tv.cTrue : tv.cFalse;
+          tv.cond = Value();
+        }
+        return collapse(tv);
       };
-      auto onTrue = under(*armT, true), onFalse = under(*armF, false);
-      if (!onTrue || !onFalse)
-        return std::nullopt;
-      return collapse(TwoValued{cond, *onTrue, *onFalse});
+      TwoValued t = under(*armT, true), f = under(*armF, false);
+      if (!t.cond && !f.cond)
+        return collapse(TwoValued{cond, t.cTrue, f.cTrue});
+      if (t.cond && f.cond && !sameValue(t.cond, f.cond)) {
+        if (!areOpposite(t.cond, f.cond))
+          return std::nullopt;
+        std::swap(f.cTrue, f.cFalse);
+      }
+      return byBoth(cond, t.cond ? t.cond : f.cond, t.cTrue, t.cFalse, f.cTrue,
+                    f.cFalse, loc);
     }
     if (auto ext = dyn_cast<arith::ExtUIOp>(def)) {
       if (auto sub = matchTwoValued(ext.getIn(), loc, depth + 1))
@@ -6996,6 +7107,31 @@ private:
         return env[op.getResult(0)] = LV::val(a), true;
     }
 
+    // `x << 32 >> 32`: the low half of x (and all of it, if the rest is 0).
+    if (isa<arith::ShRUIOp>(op))
+      if (auto up = map.lookup(op.getOperand(0)).getDefiningOp<arith::ShLIOp>()) {
+        const unsigned w = op.getResult(0).getType().getIntOrFloatBitWidth();
+        APInt by, back;
+        if (matchPattern(up.getRhs(), m_ConstantInt(&by)) &&
+            matchPattern(map.lookup(op.getOperand(1)), m_ConstantInt(&back)) &&
+            by == back && by.ult(w)) {
+          const unsigned kept = w - by.getZExtValue();
+          Value x = up.getLhs();
+          if (knownBits(x).countMinLeadingZeros() >= w - kept)
+            return env[op.getResult(0)] = LV::val(x), true;
+          if (kept == 8 || kept == 16 || kept == 32) {
+            unsigned off = 0;
+            Value low = partOf(x, off, kept);
+            Type part = b.getIntegerType(kept);
+            if (low.getType() != part)
+              low = mach::SliceOp::create(b, loc, part, low, off);
+            return env[op.getResult(0)] = LV::val(arith::ExtUIOp::create(
+                       b, loc, op.getResult(0).getType(), low)),
+                   true;
+          }
+        }
+      }
+
     if (auto sl = dyn_cast<mach::SliceOp>(op)) {
       Value in = map.lookup(sl.getInput());
       unsigned off = sl.getOffset();
@@ -7003,7 +7139,9 @@ private:
       // Through partial register writes to what is there.
       Value from = partOf(in, off, w);
       if (w <= 64) {
-        const llvm::KnownBits known = knownBits(in).extractBits(w, off);
+        // Of `in`, so at the slice's own offset: `off` is that in `from`.
+        const llvm::KnownBits known =
+            knownBits(in).extractBits(w, sl.getOffset());
         if (known.isConstant())
           return env[sl.getResult()] = LV::val(constant(known.getConstant(), loc)),
                  true;
