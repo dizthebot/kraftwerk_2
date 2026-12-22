@@ -188,6 +188,9 @@ public:
       return std::nullopt;
     return it->second;
   }
+  /// The id of the thread the emulated loader ran on.
+  void setThreadId(uint32_t id) { loaderThread = id; }
+  std::optional<uint32_t> threadId() const { return loaderThread; }
   std::optional<std::array<uint32_t, 4>> cpuidFor(uint32_t leaf) const {
     auto it = cpuidMap.find(leaf);
     if (it == cpuidMap.end())
@@ -389,6 +392,7 @@ private:
   std::map<uint64_t, uint64_t> pltAliases; // PLT entry -> local function
   std::map<uint32_t, std::array<uint32_t, 4>> cpuidMap;
   std::map<uint64_t, uint64_t> tlsMap;
+  std::optional<uint32_t> loaderThread;
   unsigned addImportThunksA64();
   unsigned addImportThunksARM();
   unsigned addEntryStubFunctionsA64();

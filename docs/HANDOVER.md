@@ -815,9 +815,23 @@ Result: no new function yet, still 17 of the 26 (all passing the difftest), but 
 What stops them now (all with the flat attempt that assumes initial memory):
 - check_license (13 instructions in, 170 s) and checksum (7, 60 s): the jump at 0x720000809004, see above.
 - expected_serial: was a false recursion, fixed: its virtual code enters name_hash's by the same entry code, and only the function's address on the stack tells which one runs. That was taken for a call of itself, and all that differed became untracked (`EntryLoss`). Now another constant where the state at the entry has the function's own address means another function (`ofAnother`; test `fa_loop` in `vm-windows.test`). It evaluates name_hash inline from there and runs past 420 s, so name_hash comes first.
-- name_hash (14 in, 100-150 s): a jump at 0x140195f3c. Traced: the runtime's `free` (0x1401a531f) reads the size in front of the block, and the block's address is a loop header's argument, so the size is unknown, the check for a corrupt block forks, and its other side goes into the runtime's crash path (RtlCaptureContext, RtlLookupFunctionEntry), after which the frame is unknown. To find out next: which constants come into that argument. If the allocator reuses blocks, the address may belong into the key (`blame` on such a load); if each round gets a new one, that would unroll the loop.
+- name_hash (14 in, 100-150 s): stopped at a jump at 0x140195f3c, fixed as far as that goes; now it runs into the operation limit, see "Thread ids and written code" below.
 - mix (14 in, 230 s): "cannot lift continuation at 0x72000080b780".
 - op_xorshift, parse_serial: past 300 s in the second and third round. crc32: still in the unrolling after 290 s, with fewer than 16 branches: a long loop of a known count, probably.
+
+## Thread ids and written code (2026-12-22)
+
+name_hash's jump at 0x140195f3c was in the runtime's crash path. The freed block's unknown size (section above) was a consequence: at 0x1401a5230 the runtime walks a table of thread ids, comparing each with GetCurrentThreadId, and both answers were followed. Two states that have nothing to do with each other then met at 0x1401a5258 and were merged. Two changes in `lib/VM/Devirtualize.cpp`:
+- **One thread**: all results of GetCurrentThreadId in a function count as the same value (`threadIds`, in `numberOf`). With assumptions, a compare of it with a constant uses the id the loader ran with (`BinaryImage::threadId`, from `WinEnvironment::kThreadId`; stated: "runs on the thread the loader ran on"). The value itself stays the call's, so a function that returns it does not show the number.
+- **Written code** is lifted from the bytes the evaluation stored in all places now, not only at plain indirect jumps: behind a jump on a side of a fork, where an import or a flat call goes on, and in the check for unsupported instructions. Before, those lifted what the image had there.
+Tests: `win_same`, `win_owner`, `win_back`, `win_side` in `vm-windows.test`; each fails without its change (no test of its own: flat calls into written code, a fork of an import's return address into it).
+Trace: `vm-stop argument` names the header slot and the constants that come in; `vm-arm` says which terminator ended a side.
+
+Tried and dropped: counting a global that was rewritten with the image's byte as unchanged. Right, but it removed 1,400 of 9,600 differing slots and helped no function.
+
+**Next: junk branches that overlap.** name_hash forks about 100 times a round at each of 0x1403c07cc and 0x1402bf86a (mix the same at 0x1403c07b3 and 0x1402bf86a), and the first round alone reaches the 16M operations. These are junk branches of the machine's entry code, on leftover registers, whose sides jump into the middle of each other (0x1403c07cc goes to 08bd or 07d2; 07d2 to 07f9, that to 0922 or 07ff, that again to 08bd or 0811) before all meet. `evalDiamond` joins only forks nested in each other: an inner one that does not close by itself stops the side. Needed: from the outer fork, follow all paths (a small limit), note the addresses each goes through, and merge at the first one that is on all of them, in the order of the decisions.
+
+Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
 ## Virtual flags in memory, the newer VM version (2026-12-20)
 
@@ -1118,8 +1132,8 @@ What stops them now (all with the flat attempt that assumes initial memory):
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21/22): name_hash's
-   merged heap pointer (expected_serial evaluates name_hash inline), the jump at 0x720000809004 (hex_digit, checksum, check_license), mix
+   enters per virtual instruction (sections of 2026-12-21/22): overlapping
+   junk branches (name_hash, which expected_serial evaluates inline, and mix; "Thread ids and written code"), the jump at 0x720000809004 (hex_digit, checksum, check_license), mix
    ("The loop plan learns in one round"), and time for op_xorshift, parse_serial and crc32.
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into

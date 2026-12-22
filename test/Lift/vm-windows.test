@@ -2,7 +2,7 @@
 # the frame (test/Inputs/vm/winvm.S): what a call may write decides what
 # stays known after it.
 # RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.tramp=0x140030000,--section-start=.ready=0x140028000,--section-start=.rt=0x140040000 %S/../Inputs/vm/winvm.S -o %t.elf
-# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError,EnterCriticalSection,LeaveCriticalSection,ExitProcess,GetProcessHeap,HeapAlloc,TlsAlloc,TlsSetValue,TlsGetValue
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:GetLastError,EnterCriticalSection,LeaveCriticalSection,ExitProcess,GetProcessHeap,HeapAlloc,TlsAlloc,TlsSetValue,TlsGetValue,GetCurrentThreadId
 
 # GetLastError writes no memory of the program: the frame stays known.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_err","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ERR
@@ -44,6 +44,29 @@
 # RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140028000 --func=win_tls --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=TLS
 # TLS: win_tls: devirtualized 5 virtual instructions in 1 run(s)
 # TLS-NEXT: assumed environment: TLS slot 1 holds what the loader left
+
+# Code the evaluation wrote is lifted from the bytes it stored there where an
+# import returns to it and on one side of a branch, too.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_back","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=BACK
+# BACK: ; devirtualized: 5 virtual instructions
+# BACK: GetLastError();
+# BACK: {{^ *}}return rdx + rcx;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_side","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SIDE
+# SIDE: ; devirtualized: 6 virtual instructions
+# SIDE-NOT: if (
+# SIDE: {{^ *}}return rdx + rcx;
+
+# GetCurrentThreadId returns the same each time, in the exact evaluation too.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_same","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SAME
+# SAME: ; devirtualized: 5 virtual instructions
+# SAME-NOT: if (
+# SAME: {{^ *}}return rdx + rcx;
+
+# The thread the loader ran on left its id in memory: a compare with it is
+# decided (stated).
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140028000 --func=win_owner --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=OWNER
+# OWNER: win_owner: devirtualized 5 virtual instructions in 1 run(s)
+# OWNER: runs on the thread the loader ran on
 
 # A known function in another section than the function (a protector's
 # runtime), called after a virtual machine ran: evaluated, not called.
@@ -94,12 +117,14 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
 # DIFF: PASS vm_twice
 # DIFF: PASS win_heap
+# DIFF: PASS win_back
+# DIFF: PASS win_side
 # DIFF: PASS vm_rt
 # DIFF: PASS pi_sum
 # DIFF: PASS pi_deep
@@ -107,5 +132,7 @@
 # DIFF: PASS pi_many
 # DIFF: PASS fa_loop
 # The TLS slot as the loader left it, in the difftest's environment too.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140028000 --devirtualize --abi=win64 --trials=10 --func=win_tls | FileCheck %s --check-prefix=DIFFTLS
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140028000 --devirtualize --abi=win64 --trials=10 --func=win_tls --func=win_same --func=win_owner | FileCheck %s --check-prefix=DIFFTLS
 # DIFFTLS: PASS win_tls
+# DIFFTLS: PASS win_same
+# DIFFTLS: PASS win_owner

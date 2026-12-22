@@ -577,7 +577,8 @@ public:
               // Flat calls: the callee's code goes on in this frame.
               auto [target, state] = std::move(*pendingCall);
               pendingCall.reset();
-              auto frag = liftFragment(target, task.frame.down);
+              auto frag = liftFragment(target, task.frame.down,
+                                       state[arch->memIdx]);
               if (!frag) {
                 failAt(llvm::formatv("a call to {0:x} that cannot be lifted",
                                      target)
@@ -835,8 +836,9 @@ public:
           }
           if (jumped == JumpOutcome::Fork) {
             ForkAfterCall f = std::move(*std::exchange(forkAfterCall, {}));
-            auto onT = liftFragment(f.values.cTrue.getZExtValue(), false);
-            auto onF = liftFragment(f.values.cFalse.getZExtValue(), false);
+            const LV &mem = f.state[arch->memIdx];
+            auto onT = liftFragment(f.values.cTrue.getZExtValue(), false, mem);
+            auto onF = liftFragment(f.values.cFalse.getZExtValue(), false, mem);
             if (!onT || !onF) {
               failAt("cannot lift a continuation of an external call",
                      jmp.getLoc());
@@ -1079,6 +1081,8 @@ public:
       stats.envAssumptions.push_back(
           llvm::formatv("TLS slot {0} holds what the loader left", index)
               .str());
+    if (assumedThread)
+      stats.envAssumptions.push_back("runs on the thread the loader ran on");
     for (const std::string &name : assumedNoBreakpoints)
       stats.envAssumptions.push_back("no 0xCC breakpoint on " + name);
     if (!assumedArgumentStores.empty())
@@ -1971,6 +1975,8 @@ private:
       expandedIn.erase(gone);
       opaque.erase(gone);
       exclusive.erase(gone);
+      freshBlocks.erase(gone);
+      threadIds.erase(gone);
     }
   }
 
@@ -2204,7 +2210,34 @@ private:
     if (imp.summary.allocates && !ci.intRets.empty())
       freshBlocks.insert(call.getResult(ci.intRets[0]));
     tlsCall(imp.name, stateVals, ci, out, loc);
+    if (StringRef(imp.name).rsplit('!').second == "GetCurrentThreadId" &&
+        !ci.intRets.empty())
+      threadIds.insert(call.getResult(ci.intRets[0]));
     return out;
+  }
+  /// What GetCurrentThreadId returned: the same each time (a function runs on
+  /// one thread), and under assumptions what it was for the loader, which a
+  /// runtime's per-thread data has. Only for compares: the value itself stays
+  /// the call's.
+  DenseSet<Value> threadIds;
+  mutable unsigned threadNumber = 0; // of all of them, in `numbers`
+  bool assumedThread = false;
+  /// `v` as a constant, if it is (part of) the current thread's id.
+  std::optional<APInt> loaderThread(Value v) const {
+    auto type = dyn_cast<IntegerType>(v.getType());
+    if (!type || !assume || !image.threadId() || threadIds.empty())
+      return std::nullopt;
+    if (auto ext = v.getDefiningOp<arith::ExtUIOp>()) {
+      auto in = loaderThread(ext.getIn());
+      return in ? std::optional<APInt>(in->zext(type.getWidth()))
+                : std::nullopt;
+    }
+    constexpr unsigned kBits = 32; // a DWORD: the rest is not defined
+    const unsigned w = type.getWidth();
+    unsigned off = 0;
+    if (w > kBits || !threadIds.contains(partOf(v, off, w)) || off + w > kBits)
+      return std::nullopt;
+    return APInt(kBits, *image.threadId()).extractBits(w, off);
   }
   /// TLS / FLS slots: under assumptions, a slot the run has not set holds
   /// what it held when the loader emulation stopped (a runtime's per-thread
@@ -2370,7 +2403,8 @@ private:
         return JumpOutcome::Failed;
       }
       uint64_t nextPc = contPc->getZExtValue();
-      auto frag = liftFragment(nextPc, /*down=*/false);
+      auto frag =
+          liftFragment(nextPc, /*down=*/false, stateVals[arch->memIdx]);
       if (!frag) {
         failAt(llvm::formatv("cannot lift continuation at {0:x}", nextPc).str(),
                loc);
@@ -2390,7 +2424,7 @@ private:
       uint64_t dst = c->getZExtValue();
       // Code lifted as a function stops at `std`, which a fragment follows.
       auto stuck = [&] {
-        auto frag = liftFragment(dst, frame.down);
+        auto frag = liftFragment(dst, frame.down, stateVals[arch->memIdx]);
         if (!frag)
           return true;
         auto jump = dyn_cast<mach::JumpIndirectOp>(frag->front().getTerminator());
@@ -2447,6 +2481,23 @@ private:
              arith::CmpIOp>(op))
       return {};
     Value x = map.lookup(op.getOperand(0));
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
+      // The current thread's id with one the loader's thread left.
+      Value y = map.lookup(op.getOperand(1));
+      APInt k;
+      std::optional<bool> known;
+      if (matchPattern(y, m_ConstantInt(&k))) {
+        if (auto id = loaderThread(x))
+          known = arith::applyCmpPredicate(cmp.getPredicate(), *id, k);
+      } else if (matchPattern(x, m_ConstantInt(&k))) {
+        if (auto id = loaderThread(y))
+          known = arith::applyCmpPredicate(cmp.getPredicate(), k, *id);
+      }
+      if (known) {
+        assumedThread = true;
+        return constant(APInt(1, *known), loc);
+      }
+    }
     if (!sameValue(x, map.lookup(op.getOperand(1))))
       return {};
     if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
@@ -2467,6 +2518,12 @@ private:
       Value v = work.back();
       if (numberIn.count(v)) {
         work.pop_back();
+        continue;
+      }
+      if (threadIds.contains(v)) {
+        if (!threadNumber)
+          threadNumber = nextNumber++;
+        numberIn[v] = threadNumber;
         continue;
       }
       Operation *def = v.getDefiningOp();
@@ -4938,7 +4995,8 @@ private:
              std::binary_search(image.functions().begin(),
                                 image.functions().end(), dst)))
           continue;
-        auto frag = liftFragment(dst, st->sframe.down);
+        auto frag =
+            liftFragment(dst, st->sframe.down, st->vals[arch->memIdx]);
         if (!frag)
           continue;
         st->followed.push_back(dst);
@@ -5001,6 +5059,10 @@ private:
         llvm::errs() << "vm-arm of " << cbr.getLoc() << ": state "
                      << int(st->status) << " at " << st->termLoc << " in "
                      << st->cur->front().getLoc();
+        if (st->status == SideState::Stopped && !st->stopped)
+          llvm::errs() << " at the end of its block, "
+                       << st->cur->getTerminator()->getName() << " at "
+                       << st->cur->getTerminator()->getLoc();
         if (st->stopped)
           llvm::errs() << " stopped by " << st->stopped->getName() << " at "
                        << st->stopped->getLoc();
@@ -5753,7 +5815,7 @@ private:
   uint64_t lastTraced = 0;
   /// With KRAFTWERK_VM_TRACE=1: the ops that compute `lv`, which stopped the
   /// evaluation.
-  static void traceValue(const char *what, const LV &lv) {
+  void traceValue(const char *what, const LV &lv) const {
     static const bool trace = getenv("KRAFTWERK_VM_TRACE");
     if (!trace)
       return;
@@ -5776,6 +5838,7 @@ private:
       if (!def) {
         llvm::errs() << "vm-stop   argument ";
         todo[i].printAsOperand(llvm::errs(), names);
+        traceArgument(cast<BlockArgument>(todo[i]));
         llvm::errs() << "\n";
         continue;
       }
@@ -5802,6 +5865,32 @@ private:
         }
       }
     }
+  }
+  /// Which slot a header's argument stands for, and the constants that come in.
+  void traceArgument(BlockArgument arg) const {
+    auto print = [&](const Header &h) {
+      if (h.block != arg.getOwner())
+        return false;
+      const auto &slot = h.args[arg.getArgNumber()];
+      llvm::errs() << " of the header at data " << llvm::utohexstr(h.base[1])
+                   << (slot.kind == Header::Arg::Reg ? ", register "
+                                                     : ", bytes ")
+                   << llvm::utohexstr(uint64_t(slot.at)) << ", from";
+      for (auto &in : h.incoming) {
+        APInt k;
+        if (matchPattern(in[arg.getArgNumber()], m_ConstantInt(&k)))
+          llvm::errs() << " " << llvm::toString(k, 16, /*Signed=*/false);
+        else
+          llvm::errs() << " (value)";
+      }
+      return true;
+    };
+    for (auto &[key, h] : headers)
+      if (print(h))
+        return;
+    for (const Header &h : widened)
+      if (print(h))
+        return;
   }
   /// With KRAFTWERK_VM_TRACE=1: an operation that made an untracked value from
   /// tracked ones, or put one on the stack.

@@ -12,6 +12,13 @@
 //               HeapAlloc returned, then jumps to the trampoline
 //   win_tls:    a handler keeps the bytecode pointer in the block a TLS slot
 //               holds (set before the stop at `ready`) across TlsGetValue
+//   win_same:   a handler goes on only if GetCurrentThreadId returns the same
+//               twice (it always does)
+//   win_owner:  a handler goes on only on the thread that ran `start`
+//   win_back:   a handler calls GetLastError so that it returns into code the
+//               handler wrote
+//   win_side:   a branch on input data, one side of which goes through code
+//               an earlier handler wrote before both meet
 //   vm_rt:      native code calls a helper in another section (a protector's
 //               runtime) after the virtual machine ran
 //   pi_sum:     a machine entered for each virtual instruction (`push op;
@@ -30,9 +37,14 @@
 .balign 8
 handlers:
   .quad h_x, h_y, h_add, h_exit, h_err, h_lock, h_tramp, h_go, h_heap, h_tls
+  .quad h_same, h_owner, h_back, h_side
 code_err:   .byte 0, 1, 4, 2, 3
 code_heap:  .byte 0, 1, 6, 8, 7, 2, 3
 code_tls:   .byte 0, 1, 9, 2, 3
+code_same:  .byte 0, 1, 10, 2, 3
+code_owner: .byte 0, 1, 11, 2, 3
+code_back:  .byte 0, 1, 12, 2, 3
+code_side:  .byte 0, 1, 6, 13, 2, 3
 code_lock:  .byte 0, 1, 5, 2, 3
 code_tramp: .byte 0, 1, 6, 7, 2, 3
 code_plain: .byte 0, 1, 2, 3
@@ -63,9 +75,12 @@ pi_bytes:             // each branch of pi_many reads its own
 .globl __kraftwerk_iat
 __kraftwerk_iat:
   // GetLastError, EnterCriticalSection, LeaveCriticalSection, ExitProcess,
-  // GetProcessHeap, HeapAlloc, TlsAlloc, TlsSetValue, TlsGetValue
+  // GetProcessHeap, HeapAlloc, TlsAlloc, TlsSetValue, TlsGetValue,
+  // GetCurrentThreadId
   .quad 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 tls_index:
+  .quad 0
+owner:                // the id of the thread that ran `start`
   .quad 0
 .balign 16
 lock:
@@ -78,6 +93,10 @@ pi_entry:             // the entry code's parts, jumped to through these (as
   .quad pi_enter      // through trampolines a runtime wrote)
 pi_entry2:
   .quad pi_fetch
+side_tramp:
+  .quad tramp
+side_dispatch:
+  .quad dispatch
 fa_entry:
   .quad fa_enter
 fa_vip:
@@ -126,6 +145,8 @@ start:
   mov rcx, qword ptr [rip + tls_index]
   mov rdx, rax
   call qword ptr [rip + __kraftwerk_iat + 56]
+  call qword ptr [rip + __kraftwerk_iat + 72]
+  mov dword ptr [rip + owner], eax
   jmp ready
 
 // Where the loader emulation stops for win_tls (its own section, at a fixed
@@ -157,6 +178,10 @@ program win_tramp, code_tramp
 program enter_add, code_plain
 program win_heap, code_heap
 program win_tls, code_tls
+program win_same, code_same
+program win_owner, code_owner
+program win_back, code_back
+program win_side, code_side
 
 dispatch:
   movzx eax, byte ptr [r11]
@@ -261,6 +286,60 @@ h_tls:
   mov r11, qword ptr [rax]
   add rsp, 40
   jmp dispatch
+
+// Another thread would go on at an address nothing is known of.
+h_same:
+  sub rsp, 56
+  mov qword ptr [rsp + 40], r11
+  call qword ptr [rip + __kraftwerk_iat + 72]
+  mov dword ptr [rsp + 48], eax
+  call qword ptr [rip + __kraftwerk_iat + 72]
+  cmp eax, dword ptr [rsp + 48]
+  jne h_other
+  mov r11, qword ptr [rsp + 40]
+  add rsp, 56
+  jmp dispatch
+h_owner:
+  sub rsp, 56
+  mov qword ptr [rsp + 40], r11
+  call qword ptr [rip + __kraftwerk_iat + 72]
+  cmp eax, dword ptr [rip + owner]
+  jne h_other
+  mov r11, qword ptr [rsp + 40]
+  add rsp, 56
+  jmp dispatch
+h_other:
+  lea r10, [rip + context]
+  jmp qword ptr [r10 + c_x]
+
+// Writes `movabs r10, h_back2; jmp r10`, where the import returns; its address is in c_tramp
+// then (not a constant to the lifter, which knows the zeros there).
+h_back:
+  lea rcx, [rip + tramp + 16]
+  mov word ptr [rcx], 0xba49
+  lea rax, [rip + h_back2]
+  mov qword ptr [rcx + 2], rax
+  mov word ptr [rcx + 10], 0xff41
+  mov byte ptr [rcx + 12], 0xe2
+  lea r10, [rip + context]
+  mov qword ptr [r10 + c_tramp], rcx
+  sub rsp, 56
+  mov qword ptr [rsp + 40], r11
+  push qword ptr [r10 + c_tramp]
+  jmp qword ptr [rip + __kraftwerk_iat]
+h_back2:
+  mov r11, qword ptr [rsp + 40]
+  add rsp, 56
+  jmp dispatch
+// (After h_tramp.) Both sides go to `dispatch`, one through the trampoline.
+h_side:
+  lea r10, [rip + context]
+  mov rax, qword ptr [r10 + c_x]
+  cmp rax, qword ptr [r10 + c_y]
+  jb 1f
+  jmp qword ptr [rip + side_tramp]
+1:
+  jmp qword ptr [rip + side_dispatch]
 
 .globl peek
 .type peek, @function

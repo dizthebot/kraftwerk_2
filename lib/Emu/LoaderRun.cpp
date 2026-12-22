@@ -48,6 +48,8 @@ void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {
     image.addCpuid(leaf, regs);
   for (const auto &[index, value] : run.tls)
     image.addTlsValue(index, value);
+  if (run.threadId)
+    image.setThreadId(run.threadId);
   image.addImportThunks(); // thunks through the slots just resolved
   for (const auto &[addr, size] : run.writable)
     image.markWritable(addr, size);

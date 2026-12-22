@@ -211,6 +211,7 @@ struct Emulator {
     run.apiLog = env->apiLog;
     run.thunks = env->thunks();
     run.tls = env->tlsValues();
+    run.threadId = WinEnvironment::kThreadId;
     std::set<uint64_t> iat;
     for (const auto &[slot, name] : image.importSlots())
       iat.insert(slot);

@@ -931,7 +931,7 @@ void WinEnvironment::api(uint64_t addr) {
   } else if (fn == "GetCurrentProcessId") {
     ret = 0x1000;
   } else if (fn == "GetCurrentThreadId") {
-    ret = 0x1004;
+    ret = kThreadId;
   } else if (fn == "GetTickCount" || fn == "GetTickCount64") {
     // A clock that every query moves on by a microsecond (code waiting
     // for it to change gets on), Sleep by what it asks for.

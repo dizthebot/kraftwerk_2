@@ -61,6 +61,8 @@ struct LoaderRun {
   std::vector<std::pair<uint64_t, std::vector<uint8_t>>> otherMemory;
   /// TLS / FLS slot values (index -> value) when emulation stopped.
   std::map<uint64_t, uint64_t> tls;
+  /// The id of the thread it ran on.
+  uint32_t threadId = 0;
   /// CPUID leaf results (eax -> {eax, ebx, ecx, edx}) of the emulated CPU.
   std::map<uint32_t, std::array<uint32_t, 4>> cpuid;
   /// Registers when emulation stopped.

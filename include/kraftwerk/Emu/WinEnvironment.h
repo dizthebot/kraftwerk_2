@@ -57,6 +57,8 @@ public:
   /// snapshot already contains thunk addresses).
   void adoptThunks(const std::map<uint64_t, std::string> &thunks);
   const std::map<uint64_t, std::string> &thunks() const { return names; }
+  /// What GetCurrentThreadId returns.
+  static constexpr uint32_t kThreadId = 0x1004;
   /// TLS and FLS slot values (TlsSetValue / FlsSetValue), by index.
   const std::map<uint64_t, uint64_t> &tlsValues() const { return tls; }
   /// Takes the slots of an earlier run (a loader snapshot continued here).
