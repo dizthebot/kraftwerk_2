@@ -3279,7 +3279,36 @@ private:
                 ArrayRef<LV> state, Location loc) {
     int64_t top = 0;
     std::set<int64_t> moved;
-    return callDepth(e, callee, state, loc, top, moved).has_value();
+    auto deeper = callDepth(e, callee, state, loc, top, moved);
+    return deeper && !ofAnother(e, *deeper, state);
+  }
+
+  /// Whether `state`, `deeper` in the stack than at `e`, has another constant
+  /// where the state at `e` has the function's own address: a machine whose
+  /// entry code is told by it which function runs is in another one.
+  bool ofAnother(const EntryPoint &e, int64_t deeper,
+                 ArrayRef<LV> state) const {
+    using Slot = EntryPoint::Slot;
+    for (auto [r, slot] : llvm::enumerate(e.regs))
+      if (slot.kind == Slot::Const && slot.value == e.function)
+        if (auto now = constOf(state[r]); now && *now != slot.value)
+          return true;
+    const Memory &m = *state[arch->memIdx].mem;
+    for (auto &[at, first] : e.bytes) {
+      bool own = true, known = true, other = false;
+      for (unsigned i = 0; i < arch->pointerBytes && own; ++i) {
+        const uint64_t want = e.function >> (i * 8) & 0xff;
+        auto it = e.bytes.find(at + i);
+        own = it != e.bytes.end() && it->second.kind == Slot::Const &&
+              it->second.value == want;
+        auto now = slotConstant(m, at + i + deeper);
+        known &= now.has_value();
+        other |= now && *now != want;
+      }
+      if (own && known && other)
+        return true;
+    }
+    return false;
   }
 
   /// How much deeper `state` is than at `e`: the stack pointer that has a

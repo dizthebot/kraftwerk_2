@@ -814,8 +814,8 @@ Result: no new function yet, still 17 of the 26 (all passing the difftest), but 
 
 What stops them now (all with the flat attempt that assumes initial memory):
 - check_license (13 instructions in, 170 s) and checksum (7, 60 s): the jump at 0x720000809004, see above.
-- expected_serial: a load through an untracked address at 0x720000808b7c, 4450 operations into the last round: the plan loses something early. The cheapest one to look at next.
-- name_hash (14 in, 145 s): a jump at 0x140195f3c.
+- expected_serial: was a false recursion, fixed: its virtual code enters name_hash's by the same entry code, and only the function's address on the stack tells which one runs. That was taken for a call of itself, and all that differed became untracked (`EntryLoss`). Now another constant where the state at the entry has the function's own address means another function (`ofAnother`; test `fa_loop` in `vm-windows.test`). It evaluates name_hash inline from there and runs past 420 s, so name_hash comes first.
+- name_hash (14 in, 100-150 s): a jump at 0x140195f3c. Traced: the runtime's `free` (0x1401a531f) reads the size in front of the block, and the block's address is a loop header's argument, so the size is unknown, the check for a corrupt block forks, and its other side goes into the runtime's crash path (RtlCaptureContext, RtlLookupFunctionEntry), after which the frame is unknown. To find out next: which constants come into that argument. If the allocator reuses blocks, the address may belong into the key (`blame` on such a load); if each round gets a new one, that would unroll the loop.
 - mix (14 in, 230 s): "cannot lift continuation at 0x72000080b780".
 - op_xorshift, parse_serial: past 300 s in the second and third round. crc32: still in the unrolling after 290 s, with fewer than 16 branches: a long loop of a known count, probably.
 
@@ -1118,8 +1118,8 @@ What stops them now (all with the flat attempt that assumes initial memory):
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21/22): expected_serial's
-   untracked load at 0x720000808b7c, the jump at 0x720000809004 (hex_digit, checksum, check_license), name_hash and mix
+   enters per virtual instruction (sections of 2026-12-21/22): name_hash's
+   merged heap pointer (expected_serial evaluates name_hash inline), the jump at 0x720000809004 (hex_digit, checksum, check_license), mix
    ("The loop plan learns in one round"), and time for op_xorshift, parse_serial and crc32.
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into

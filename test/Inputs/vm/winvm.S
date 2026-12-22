@@ -21,6 +21,9 @@
 //               on its operand stack
 //   pi_many:    the same machine with twenty virtual branches in a row, whose
 //               ways join again
+//   fa_loop:    a machine whose entry code is told by the function's address
+//               which one runs; after a loop its code enters that of another
+//               function, fa_leaf, by the same way
 .intel_syntax noprefix
 
 .section .rodata
@@ -33,6 +36,11 @@ code_tls:   .byte 0, 1, 9, 2, 3
 code_lock:  .byte 0, 1, 5, 2, 3
 code_tramp: .byte 0, 1, 6, 7, 2, 3
 code_plain: .byte 0, 1, 2, 3
+fa_code:
+  .byte 0
+.balign 8
+fa_handlers:
+  .quad fa_first
 pi_handlers:
   .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb
 pi_targets:
@@ -70,6 +78,14 @@ pi_entry:             // the entry code's parts, jumped to through these (as
   .quad pi_enter      // through trampolines a runtime wrote)
 pi_entry2:
   .quad pi_fetch
+fa_entry:
+  .quad fa_enter
+fa_vip:
+  .quad fa_code
+fa_table:
+  .quad fa_handlers
+fa_again:
+  .quad fa_body
 
 .bss
 .balign 16
@@ -295,6 +311,47 @@ rt_twice:
 rt_inc:
   lea rax, [rcx + 1]
   ret
+
+// 3 * x * y + 1 for x >= 1: a loop for the product, then fa_leaf's code.
+.text
+.globl fa_loop
+.type fa_loop, @function
+fa_loop:
+  lea r10, [rip + fa_loop]
+  jmp qword ptr [rip + fa_entry]
+.globl fa_leaf
+.type fa_leaf, @function
+fa_leaf:
+  lea r10, [rip + fa_leaf]
+  jmp qword ptr [rip + fa_entry]
+fa_enter:             // the same for each function, up to r10
+  mov r11, qword ptr [rip + fa_vip]
+  movzx eax, byte ptr [r11]
+  mov r9, qword ptr [rip + fa_table]
+  jmp qword ptr [r9 + rax*8]
+fa_first:
+  lea rax, [rip + fa_leaf]
+  cmp r10, rax
+  je fa_leaf_body
+  xor r8d, r8d
+fa_body:
+  add r8, rdx
+  dec rcx
+  jz fa_call
+  jmp qword ptr [rip + fa_again]
+fa_call:
+  lea rax, [rip + fa_back]
+  push rax
+  mov rcx, r8
+  lea r10, [rip + fa_leaf]
+  jmp qword ptr [rip + fa_entry]
+fa_leaf_body:
+  lea rax, [rcx + rcx*2]
+  ret
+fa_back:
+  inc rax
+  ret
+.section .rt,"ax",@progbits
 
 // The machine entered for each virtual instruction. rbx and rsi are its
 // registers (kept across the import it leaves through), the native stack is
