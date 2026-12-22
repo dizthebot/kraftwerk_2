@@ -783,6 +783,20 @@ What stops at 0x720000809004 (traced, not fixed):
 - check_license, checksum: after one virtual instruction a store goes to `rsp - 2048 + ((a + k) ^ k)` with `a` a loop header's block argument: the flat attempt's loop plan merges the VM's virtual stack offset at a header. A loop-planner matter (these loop over the serial).
 - hex_digit (mix likely the same): virtual branches on the character whose two next addresses are coded once as a bit of a flag expression and once as `(zf | (sf - of) & 1) * k` (a `jle`): neither `matchTwoValued` nor `valuesOf` sees two values. A prover for "always one of two constants" (samples, then Z3 `v == a || v == b`, on a `ForProof` copy with every flag expanded and conditions whole) made those forks happen, but hex_digit still ended at the same jump, and none of the four moved; it was not kept (no gain, many solver calls).
 
+## A machine entered for each instruction: loops, branches, depth (2026-12-22)
+
+In `lib/VM/Devirtualize.cpp` unless named:
+- **Fork after the call**: an exit through an import (`jmp [iat]`) whose return address on the stack is one of two (a virtual branch) emits the call once, then forks with each way starting at its continuation (`JumpOutcome::Fork`, `ForkAfterCall`; only the task loop's own `mach.jump_indirect` asks for it). Forking before the exit instead clashes with stores a merged diamond still holds pending (each way flushed them again onto the older memory).
+- **Shared control values**: between virtual instructions (`lastData` set, not entered) the entry code's points are the same for every instruction; what tells one from the next (blamed control slots), learnt at one of them, now goes into the key at all of them (`pointKey`). Before, the plan learnt them per point at three rounds each and ran out of rounds (22 headers at 64).
+- **Depth**: "ever deeper in the stack" counts depths of the stack pointer only (other registers that point into the stack come and go), up to 32 once the machine has been left (`Frame::exited`): its operand stack may be the native stack. Recursion through a handler's call never leaves it and keeps the limit of 8.
+- **Calls of itself**: the function's first virtual point reached again counts as a virtual call only with a return address deeper in the stack (`isCallOf` / `callDepth`); in this machine the same handler at the same point again is the next instruction.
+- **Bug**: `addSteps` (`simplerStep`) checked its limit only on the way in, so `evaluate` wrote past its 28-entry array on long sums (stack smashing). Limit checked after each step now; `evaluate` sized by the steps.
+- **Lifter**: string instructions with 32-bit addresses (0x67) in 64-bit code go through esi/edi, written back zero-extended (`Lifter.cpp`; rep forms still refused). Junk after a VM entry call decoded as one and failed the whole lift (crc32).
+- Tried and dropped: blaming a merged offset in a store into the frame (`rsp + f(header arg)`) into the key: no gain once control values are shared, and the other protector's check_license (3_7_2) then never settled.
+Tests: `pi_sum`, `pi_deep` in `vm-windows.test` (winvm.S: entry per instruction through `jmp [pi_entry]`, the operand stack on the native stack, left through GetLastError; difftests), `A32`/`REP32` in `strings.test`; each change checked to fail without it.
+
+Result: still 17 of the 26 of the protector entered per instruction (all passing the difftest); the sweep stays at 110, its difftest at 99, same total time. Moved: checksum gets 7 virtual instructions in (1 before) and stops at the jump at 0x720000809004 like hex_digit (the two-valued next address coded in flag arithmetic, see above); crc32 lifts now and runs into the 300 s limit with check_license, mix, expected_serial, name_hash, op_xorshift and parse_serial. check_license's plan now grows by real headers (the loop over the serial: every point of every body instruction), 45 at round 50 at seven seconds a round: rounds that start from what changed, or several discoveries per round, are the next step for all seven.
+
 ## Virtual flags in memory, the newer VM version (2026-12-20)
 
 - All 26 functions of the newer version's samples devirtualize too (0 before), each checked with `kraftwerk-difftest`; numbers in `docs/evaluation/README.md`. What it took, all in `lib/VM/Devirtualize.cpp` (rules in docs/vm-dialect.md): stack alignment on the low byte (`and spl, -16`), bits followed through deep chains of partial register writes (`partOf`, `extractBit` with a memo, `kMaxBitDepth`), masks of a bit a fork has decided (`CondSubst::known`), known bits of loop arguments (`argKnown`, `Slots::open`), never-written stack bytes as `mach.undef` (`neverWritten`), handlers listed as functions, `push handler; ret` as dispatch. Budget 16M operations.
@@ -1082,8 +1096,8 @@ What stops at 0x720000809004 (traced, not fixed):
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21): the jump at 0x720000809004 (four crackme functions), four
-   functions past 300 s (loop-plan cost), crc32.
+   enters per virtual instruction (sections of 2026-12-21/22): the jump at 0x720000809004 (hex_digit, checksum), seven
+   functions past 300 s (loop-plan cost: one discovery per round).
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into
    `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64

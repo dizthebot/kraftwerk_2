@@ -14,6 +14,11 @@
 //               holds (set before the stop at `ready`) across TlsGetValue
 //   vm_rt:      native code calls a helper in another section (a protector's
 //               runtime) after the virtual machine ran
+//   pi_sum:     a machine entered for each virtual instruction (`push op;
+//               push next; jmp [pi_entry]` each), its operand stack the native
+//               stack, left through an import: a virtual loop
+//   pi_deep:    the same machine in a loop whose body goes eleven values deep
+//               on its operand stack
 .intel_syntax noprefix
 
 .section .rodata
@@ -26,6 +31,10 @@ code_tls:   .byte 0, 1, 9, 2, 3
 code_lock:  .byte 0, 1, 5, 2, 3
 code_tramp: .byte 0, 1, 6, 7, 2, 3
 code_plain: .byte 0, 1, 2, 3
+pi_handlers:
+  .quad pi_y, pi_add, pi_dec, pi_jnz
+pi_targets:
+  .quad pi_loop, pi_deep_loop
 
 .data
 .balign 8
@@ -41,6 +50,12 @@ lock:
   .zero 40            // a CRITICAL_SECTION
 lock_vip:
   .quad 0             // what follows it (an allocator's fields, say)
+pi_table:             // in writable data: not a jump table to the lifter
+  .quad pi_handlers
+pi_entry:             // the entry code's parts, jumped to through these (as
+  .quad pi_enter      // through trampolines a runtime wrote)
+pi_entry2:
+  .quad pi_fetch
 
 .bss
 .balign 16
@@ -51,6 +66,12 @@ context:
 .set c_x, 16
 .set c_y, 24
 .set c_tramp, 32      // where h_tramp goes on
+// The machine entered for each instruction: the instruction and where it goes
+// on, written by each (the same bytes read for each).
+pi_code:
+  .quad 0
+pi_next:
+  .quad 0
 
 // Code written at run time: zeros in the file.
 .section .tramp,"awx",@progbits
@@ -260,3 +281,99 @@ rt_twice:
 rt_inc:
   lea rax, [rcx + 1]
   ret
+
+// The machine entered for each virtual instruction. rbx and rsi are its
+// registers (kept across the import it leaves through), the native stack is
+// its operand stack.
+.equ PI_Y, 0          // push rsi
+.equ PI_ADD, 1
+.equ PI_DEC, 2        // rbx -= 1
+.equ PI_JNZ, 3        // if rbx != 0, go on at pi_targets[the next byte]
+.macro pi op, arg=0
+  push \op + (\arg << 8)
+  lea rax, [rip + 1f]
+  push rax
+  jmp qword ptr [rip + pi_entry]
+1:
+.endm
+
+.text
+// r = 0; do r += y; while (--x);   x * y for x >= 1
+.globl pi_sum
+.type pi_sum, @function
+pi_sum:
+  push rbx
+  push rsi
+  sub rsp, 8
+  mov rbx, rcx
+  mov rsi, rdx
+  push 0
+pi_loop:
+  pi PI_Y
+  pi PI_ADD
+  pi PI_DEC
+  pi PI_JNZ, 0
+  pop rax
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+
+// r = 0; do r += 10 * y; while (--x);   10 * x * y for x >= 1, the 10 * y
+// by ten pushes and ten additions.
+.globl pi_deep
+.type pi_deep, @function
+pi_deep:
+  push rbx
+  push rsi
+  sub rsp, 8
+  mov rbx, rcx
+  mov rsi, rdx
+  push 0
+pi_deep_loop:
+  .rept 10
+  pi PI_Y
+  .endr
+  .rept 10
+  pi PI_ADD
+  .endr
+  pi PI_DEC
+  pi PI_JNZ, 1
+  pop rax
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+
+pi_enter:
+  pop qword ptr [rip + pi_next]
+  pop qword ptr [rip + pi_code]
+  // As a runtime saves the last error: the fetch stays a load.
+  call qword ptr [rip + __kraftwerk_iat]
+  jmp qword ptr [rip + pi_entry2]
+pi_fetch:
+  movzx eax, byte ptr [rip + pi_code]
+  mov r9, qword ptr [rip + pi_table]
+  jmp qword ptr [r9 + rax*8]
+pi_y:
+  push rsi
+  jmp pi_leave
+pi_add:
+  pop rax
+  add qword ptr [rsp], rax
+  jmp pi_leave
+pi_dec:
+  dec rbx
+  jmp pi_leave
+pi_jnz:
+  test rbx, rbx
+  jz pi_leave
+  movzx eax, byte ptr [rip + pi_code + 1]
+  lea r9, [rip + pi_targets]
+  mov rax, qword ptr [r9 + rax*8]
+  mov qword ptr [rip + pi_next], rax
+  jmp pi_leave
+// Through GetLastError back to the next instruction.
+pi_leave:
+  push qword ptr [rip + pi_next]
+  jmp qword ptr [rip + __kraftwerk_iat]

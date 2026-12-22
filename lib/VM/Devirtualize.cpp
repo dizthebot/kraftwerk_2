@@ -816,11 +816,32 @@ public:
           bool isRet = jmp->hasAttr("kraftwerk.ret");
           if (auto down = jmp->getAttrOfType<BoolAttr>("kraftwerk.down"))
             task.frame.down = down.getValue();
+          mayForkAfterCall = true;
           auto jumped = handleIndirectJump(jmp.getLoc(), isRet, tgt, stateVals,
                                            task.frame, task.env, task.blk);
+          mayForkAfterCall = false;
           if (jumped == JumpOutcome::Failed) {
             allowSplit = false;
             return false;
+          }
+          if (jumped == JumpOutcome::Fork) {
+            ForkAfterCall f = std::move(*std::exchange(forkAfterCall, {}));
+            auto onT = liftFragment(f.values.cTrue.getZExtValue(), false);
+            auto onF = liftFragment(f.values.cFalse.getZExtValue(), false);
+            if (!onT || !onF) {
+              failAt("cannot lift a continuation of an external call",
+                     jmp.getLoc());
+              allowSplit = false;
+              return false;
+            }
+            task.fetch = lastFetch;
+            if (!forkOnCond(jmp.getLoc(), f.values.cond, task, 0,
+                            &onT->front(), &f.state, &onF->front(), &f.state,
+                            f.cont, &f.values)) {
+              allowSplit = false;
+              return false;
+            }
+            break;
           }
           if (jumped == JumpOutcome::Returned) {
             if (!emitReturn(jmp.getLoc(), stateVals)) {
@@ -1071,9 +1092,20 @@ private:
     bool entered;
     unsigned insns;
     bool down = false; // the direction flag is set (only in fragments)
+    bool exited = false; // the virtual machine was left before
   };
 
-  enum class JumpOutcome { Continue, Returned, Failed };
+  enum class JumpOutcome { Continue, Returned, Failed, Fork };
+  /// JumpOutcome::Fork: an external call returned to one of two places (a
+  /// machine entered for each instruction, at a virtual branch); the call is
+  /// emitted, the ways go on from its state.
+  struct ForkAfterCall {
+    TwoValued values;
+    Value cont;
+    SmallVector<LV> state;
+  };
+  std::optional<ForkAfterCall> forkAfterCall;
+  bool mayForkAfterCall = false; // the caller of handleIndirectJump can
 
   struct DiamondMerge {
     enum Kind { Block, Return, IndirectJump } kind = Block;
@@ -1504,6 +1536,7 @@ private:
   void emitVMExit(Location loc, Frame &frame) {
     ExitOp::create(b, loc, b.getI64IntegerAttr(frame.insns));
     frame.entered = false;
+    frame.exited = true;
     frame.insns = 0;
   }
 
@@ -2283,6 +2316,16 @@ private:
         return JumpOutcome::Returned;
 
       auto contPc = constOf(*contAddr);
+      if (!contPc && mayForkAfterCall && contAddr->kind == LV::Val &&
+          !containsUntracked(contAddr->v))
+        if (auto tv = matchTwoValued(contAddr->v, loc);
+            tv && tv->cond && !containsUntracked(tv->cond) &&
+            tv->cTrue != tv->cFalse &&
+            image.isExecutable(tv->cTrue.getZExtValue()) &&
+            image.isExecutable(tv->cFalse.getZExtValue())) {
+          forkAfterCall = ForkAfterCall{*tv, contAddr->v, stateVals};
+          return JumpOutcome::Fork;
+        }
       if (!contPc || !image.isExecutable(contPc->getZExtValue())) {
         blame(*contAddr);
         failAt("an external call returned to an unknown address", loc);
@@ -2587,20 +2630,35 @@ private:
         base.push_back(uint64_t(lv.off) * 2 + (lv.scale < 0));
       }
     LoopPlan::Key key = base;
-    auto it = plan->control.find(base);
-    if (it == plan->control.end())
+    const LoopPlan::Control *control = nullptr;
+    LoopPlan::Control shared;
+    if (lastData && !frame.entered) {
+      // Between the virtual instructions of a machine that is entered for
+      // each (its entry code runs again and again): what tells one
+      // instruction from the next, learnt at one point of it, counts at all.
+      for (auto &[other, c] : plan->control)
+        if (other.size() >= 3 && other[1] == lastData && other[2] == 0) {
+          shared.regs.insert(c.regs.begin(), c.regs.end());
+          shared.bytes.insert(c.bytes.begin(), c.bytes.end());
+        }
+      if (!shared.regs.empty() || !shared.bytes.empty())
+        control = &shared;
+    } else if (auto it = plan->control.find(base); it != plan->control.end()) {
+      control = &it->second;
+    }
+    if (!control)
       return key;
     auto add = [&](uint64_t slot, std::optional<uint64_t> value) {
       key.push_back(slot);
       key.push_back(value.has_value());
       key.push_back(value.value_or(0));
     };
-    for (unsigned r : it->second.regs) {
+    for (unsigned r : control->regs) {
       auto c = constOf(state[r]);
       add(r, c ? std::optional<uint64_t>(c->getLimitedValue()) : std::nullopt);
     }
     const Memory &m = *state[arch->memIdx].mem;
-    for (int64_t off : it->second.bytes) {
+    for (int64_t off : control->bytes) {
       std::optional<uint64_t> value;
       APInt k;
       if (const Byte *now = slotByte(m, off);
@@ -2639,26 +2697,35 @@ private:
         if (plan->probe)
           return failAt("the first virtual instruction", loc), false;
       } else if (plan->own && plan->own->block == blk &&
-                 plan->own->data == lastData) {
+                 plan->own->data == lastData && isCallOf(*plan->own, nullptr, state, loc)) {
         pathFacts.clear(); // other ways come here too
         return virtualCall(*plan->own, plan->ownLoss, nullptr, state, blk, env,
                            frame, loc);
       }
       for (LoopPlan::Callee &c : plan->callees)
-        if (c.entry.block == blk && c.entry.data == lastData) {
+        if (c.entry.block == blk && c.entry.data == lastData &&
+            isCallOf(c.entry, &c, state, loc)) {
           pathFacts.clear();
           return virtualCall(c.entry, c.loss, &c, state, blk, env, frame, loc);
         }
     }
     LoopPlan::Key base, key = pointKey(state, blk, frame, base);
     if (isVirtual) {
-      constexpr unsigned kMaxDepths = 8;
+      // A machine left and entered again (one entered for each instruction)
+      // may have its operand stack on the native stack: deeper by what it
+      // holds. Recursion through a handler's call does not leave it.
+      constexpr unsigned kRecursive = 4;
+      const unsigned kMaxDepths = !frame.exited ? 2 * kRecursive : 32;
       auto &depths = stackLayouts[{blk, lastData}];
-      depths.insert(LoopPlan::Key(base.begin() + 3, base.end()));
+      // By the depth of the stack pointer: other registers that point into
+      // the stack come and go.
+      for (size_t i = 3; i + 1 < base.size(); i += 2)
+        if (base[i] == arch->spIdx)
+          depths.insert(LoopPlan::Key{base[i + 1]});
       if (depths.size() > kMaxDepths) {
         // Its entry point is among what each activation went through.
         for (auto &[point, layouts] : stackLayouts)
-          if (layouts.size() >= kMaxDepths / 2)
+          if (layouts.size() >= kRecursive)
             plan->recursive.insert(point);
         return failAt("virtual code that runs ever deeper in the stack", loc), false;
       }
@@ -3045,17 +3112,28 @@ private:
   /// `state` is at the first virtual instruction of `e.function` again: emits
   /// a call of it with the inputs for which its state there is this one, and
   /// goes on at the return address. False: the path ends here (or `failure`).
-  bool virtualCall(const EntryPoint &e, EntryLoss &loss, LoopPlan::Callee *callee,
-                   ArrayRef<LV> state, Block *&blk, DenseMap<Value, LV> &env,
-                   Frame &frame, Location loc) {
+  /// Whether `state`, at the point of `e`, is in a call of it: a return
+  /// address deeper in the stack. Not so in a machine entered for each
+  /// instruction, whose points are the same for each run of a handler.
+  bool isCallOf(const EntryPoint &e, const LoopPlan::Callee *callee,
+                ArrayRef<LV> state, Location loc) {
+    int64_t top = 0;
+    std::set<int64_t> moved;
+    return callDepth(e, callee, state, loc, top, moved).has_value();
+  }
+
+  /// How much deeper `state` is than at `e`: the stack pointer that has a
+  /// return address on top; also the slot at `e` it was, and how far each
+  /// pointer into the stack moved.
+  std::optional<int64_t> callDepth(const EntryPoint &e,
+                                   const LoopPlan::Callee *callee,
+                                   ArrayRef<LV> state, Location loc,
+                                   int64_t &top, std::set<int64_t> &moved) {
     using Slot = EntryPoint::Slot;
     const Memory &m = *state[arch->memIdx].mem;
     const unsigned pw = arch->pointerBytes;
     Type word = b.getIntegerType(pw * 8);
-    // How much deeper: the stack pointer that has a return address on top.
     std::optional<int64_t> deeper;
-    int64_t top = 0;
-    std::set<int64_t> moved;
     for (auto [r, slot] : llvm::enumerate(e.regs)) {
       if (slot.kind != Slot::Stack || state[r].kind != LV::Stack ||
           slot.scale != 1 || state[r].scale != 1)
@@ -3074,6 +3152,19 @@ private:
         top = slot.at;
       }
     }
+    return deeper;
+  }
+
+  bool virtualCall(const EntryPoint &e, EntryLoss &loss, LoopPlan::Callee *callee,
+                   ArrayRef<LV> state, Block *&blk, DenseMap<Value, LV> &env,
+                   Frame &frame, Location loc) {
+    using Slot = EntryPoint::Slot;
+    const Memory &m = *state[arch->memIdx].mem;
+    const unsigned pw = arch->pointerBytes;
+    Type word = b.getIntegerType(pw * 8);
+    int64_t top = 0;
+    std::set<int64_t> moved;
+    std::optional<int64_t> deeper = callDepth(e, callee, state, loc, top, moved);
     if (!deeper)
       return failAt("a recursion of virtual code whose return address is not "
                     "found",
@@ -3226,6 +3317,7 @@ private:
     switch (handleIndirectJump(loc, /*isRet=*/true, target, args, frame, env,
                                next)) {
     case JumpOutcome::Failed:
+    case JumpOutcome::Fork: // not asked for here
       return false;
     case JumpOutcome::Returned:
       emitReturn(loc, args);
@@ -7071,6 +7163,10 @@ private:
       steps.push_back(step);
       return at[v] = steps.size() - 1;
     };
+    // The limit is checked on the way in: a step comes after its operands'.
+    auto within = [&](std::optional<unsigned> i) {
+      return steps.size() <= kMaxSteps ? i : std::nullopt;
+    };
     APInt k;
     if (sameValue(v, y))
       return add({Step::Var});
@@ -7089,7 +7185,7 @@ private:
         continue;
       unsigned x = add({var == y ? Step::Var : Step::Var2});
       steps.push_back({Step::Const, ones});
-      return add({Step::Xor, 0, x, unsigned(steps.size() - 1)});
+      return within(add({Step::Xor, 0, x, unsigned(steps.size() - 1)}));
     }
     Operation *def = v.getDefiningOp();
     if (!isa_and_nonnull<arith::AndIOp, arith::OrIOp, arith::XOrIOp,
@@ -7107,14 +7203,15 @@ private:
     if (isa<arith::AndIOp, arith::OrIOp>(def)) {
       if (!bitwise)
         return std::nullopt;
-      return add({isa<arith::AndIOp>(def) ? Step::And : Step::Or, 0, *a, *b2});
+      return within(
+          add({isa<arith::AndIOp>(def) ? Step::And : Step::Or, 0, *a, *b2}));
     }
     if (isa<arith::XOrIOp>(def)) {
       // ~x is -x - 1 of a sum, too.
       if (!bitwise && !(l.op == Step::Const && l.k == ones) &&
           !(r.op == Step::Const && r.k == ones))
         return std::nullopt;
-      return add({Step::Xor, 0, *a, *b2, bitwise});
+      return within(add({Step::Xor, 0, *a, *b2, bitwise}));
     }
     if (isa<arith::MulIOp>(def) && l.op != Step::Const && r.op != Step::Const)
       return std::nullopt;
@@ -7124,12 +7221,12 @@ private:
                   : isa<arith::SubIOp>(def) ? Step::Sub
                   : isa<arith::MulIOp>(def) ? Step::Mul
                                             : Step::Shl;
-    return add({op, 0, *a, *b2, false});
+    return within(add({op, 0, *a, *b2, false}));
   }
 
   static uint64_t evaluate(ArrayRef<Step> steps, uint64_t y, uint64_t ones,
                            uint64_t z = 0) {
-    uint64_t val[kMaxSteps + 4];
+    SmallVector<uint64_t, kMaxSteps + 4> val(steps.size());
     for (auto [i, s] : llvm::enumerate(steps)) {
       uint64_t a = val[s.a], c = val[s.b], r = 0;
       switch (s.op) {

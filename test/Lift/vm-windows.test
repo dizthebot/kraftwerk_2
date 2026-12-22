@@ -51,14 +51,34 @@
 # RT: vm_rt: devirtualized 4 virtual instructions
 # RT-NOT: mach.call
 
+# A machine entered for each virtual instruction, left through an import
+# that returns to the next one: a virtual branch makes that return address
+# one of two (the import is called, then the ways part), and the points
+# between instructions, the same for each, are told apart by what one of
+# them learnt.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"pi_sum","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PI
+# PI: ; devirtualized: 8 virtual instructions in 8 interpreter run(s)
+# PI: for (
+# PI: rdx * rcx;
+
+# Its operand stack on the native stack, eleven deep in the loop: neither
+# recursion nor a call of itself (the same handler at the same point again),
+# and the long sums in it are fine.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"pi_deep","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=DEEP
+# DEEP: ; devirtualized: 44 virtual instructions in 44 interpreter run(s)
+# DEEP: rdx * rcx;
+# DEEP: return {{.*}} * 10;
+
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=vm_rt | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=vm_rt --func=pi_sum --func=pi_deep | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
 # DIFF: PASS vm_twice
 # DIFF: PASS win_heap
 # DIFF: PASS vm_rt
+# DIFF: PASS pi_sum
+# DIFF: PASS pi_deep
 # The TLS slot as the loader left it, in the difftest's environment too.
 # RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140028000 --devirtualize --abi=win64 --trials=10 --func=win_tls | FileCheck %s --check-prefix=DIFFTLS
 # DIFFTLS: PASS win_tls

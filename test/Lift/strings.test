@@ -22,8 +22,23 @@
 # RUN: not kraftwerk-lift --hex="fd a4 c3" 2>&1 | FileCheck %s --check-prefix=STD
 # STD: no semantics for 'std'
 
-# String instructions with 32-bit addresses or fs/gs overrides are refused.
-# RUN: not kraftwerk-lift --hex="67 a4 c3" 2>&1 | FileCheck %s --check-prefix=A32
-# A32: string instruction with 32-bit addresses
+# A string instruction with 32-bit addresses (0x67) in 64-bit code goes
+# through esi and edi, written back zero-extended (junk after a VM entry
+# call decodes as one).
+# RUN: kraftwerk-lift -O --hex="67 a4 c3" | FileCheck %s --check-prefix=A32
+# A32: %[[SI32:.*]] = arith.trunci %arg6 : i64 to i32
+# A32: %[[SI:.*]] = arith.extui %[[SI32]] : i32 to i64
+# A32: %[[DI32:.*]] = arith.trunci %arg7 : i64 to i32
+# A32: %[[DI:.*]] = arith.extui %[[DI32]] : i32 to i64
+# A32: %[[V:.*]] = mach.load %arg56[%[[SI]]] : i8
+# A32: mach.store %[[V]], %arg56[%[[DI]]] : i8
+# A32: %[[NSI:.*]] = arith.addi %[[SI]], %c1_i64
+# A32: %[[NSI32:.*]] = arith.trunci %[[NSI]] : i64 to i32
+# A32: %[[OUT:.*]] = arith.extui %[[NSI32]] : i32 to i64
+# A32: return %arg0, %arg1, %arg2, %arg3, %{{.*}}, %arg5, %[[OUT]],
+
+# rep forms with 32-bit addresses and fs/gs overrides are refused.
+# RUN: not kraftwerk-lift --hex="67 f3 a4 c3" 2>&1 | FileCheck %s --check-prefix=REP32
+# REP32: string instruction with 32-bit addresses
 # RUN: not kraftwerk-lift --hex="64 a4 c3" 2>&1 | FileCheck %s --check-prefix=SEG
 # SEG: string instruction with a segment override

@@ -320,7 +320,9 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
   OpBuilder &b = ctx.builder();
   Location loc = ctx.locFor(addr);
   if (in.insn.meta.category == ZYDIS_CATEGORY_STRINGOP) {
-    if (in.insn.address_width != 64) {
+    // 32-bit addresses in 64-bit code (a 0x67 prefix) without rep: esi and
+    // edi, below.
+    if (in.insn.address_width != 64 && (mode32 || in.isRepString())) {
       err = "string instruction with 32-bit addresses: '" + in.text + "'";
       return Status::Error;
     }
@@ -337,6 +339,17 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
   sb.mode32 = mode32;
   if (in.isRepString())
     return emitRepString(ctx, in, state, sb, err);
+  // A string instruction with 32-bit addresses in 64-bit code addresses
+  // through esi and edi and writes them back zero-extended.
+  const bool addr32 = in.insn.meta.category == ZYDIS_CATEGORY_STRINGOP &&
+                      !mode32 && in.insn.address_width == 32;
+  auto low32 = [&](Value v) {
+    Value t = arith::TruncIOp::create(b, loc, b.getI32Type(), v);
+    return arith::ExtUIOp::create(b, loc, b.getI64Type(), t).getResult();
+  };
+  if (addr32)
+    for (Reg r : {Reg::RSI, Reg::RDI})
+      state.gpr[unsigned(r)] = low32(state.gpr[unsigned(r)]);
   const Value oldSi = state.gpr[unsigned(Reg::RSI)],
               oldDi = state.gpr[unsigned(Reg::RDI)];
   sb.begin(addr, in.insn, in.ops, loc);
@@ -496,6 +509,10 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
     return Status::Failed;
   }
   countDown(in, b, loc, state, oldSi, oldDi);
+  if (addr32)
+    for (auto [r, old] : {std::pair(Reg::RSI, oldSi), {Reg::RDI, oldDi}})
+      if (Value &now = state.gpr[unsigned(r)]; now != old)
+        now = low32(now);
   term = sb.terminator();
   auto out = state.flatten();
   flat.assign(out.begin(), out.end());
