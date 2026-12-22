@@ -414,8 +414,8 @@ CallSummary importSummary(llvm::StringRef name, unsigned pointerBytes) {
 
 class Evaluator {
 public:
-  /// Globals that were stored to before a virtual call.
-  std::set<uint64_t> storedAtCalls;
+  /// Globals that were stored to before a virtual call, and what (if known).
+  std::map<uint64_t, std::optional<uint8_t>> storedAtCalls;
 
   Evaluator(const BinaryImage &image, const common::ArchInfo *arch,
             const DevirtualizeOptions &opts, DevirtualizeStats &stats,
@@ -659,6 +659,8 @@ public:
                     ? condLV.v
                     : Value();
             auto merged = evalDiamond(cbr, condVal, task.env, task.frame, 0);
+            if (!merged)
+              merged = evalWeb(cbr, condVal, task.env, task.frame, 0);
             if (merged) {
               if (merged->kind == DiamondMerge::Block) {
                 next = merged->blk;
@@ -979,6 +981,8 @@ public:
                   ? condLV.v
                   : Value();
           auto merged = evalDiamond(cbr, condVal, env, frame, depth);
+          if (!merged)
+            merged = evalWeb(cbr, condVal, env, frame, depth);
           if (!merged)
             return fail(condVal ? "a branch on input data"
                                 : "a branch on untracked data",
@@ -3427,10 +3431,21 @@ private:
                false;
     }
     for (auto &[at, byte] : m.globals)
-      if (!e.globals.count(at))
-        storedAtCalls.insert(at);
+      if (!e.globals.count(at)) {
+        auto now = constOf(byte);
+        auto [it, fresh] = storedAtCalls.try_emplace(at, now);
+        if (!fresh && it->second != now)
+          it->second = std::nullopt;
+      }
     bool more = false; // something else differs
     static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    if (trace) {
+      auto ret = readStack(m, *deeper, pw, word, loc, nullptr);
+      auto to = ret ? constOf(*ret) : std::nullopt;
+      llvm::errs() << "vm-call " << llvm::utohexstr(e.function) << " at "
+                   << *deeper << ", returns to "
+                   << (to ? llvm::toString(*to, 16, false) : "?") << "\n";
+    }
     auto loseByte = [&](int64_t off) {
       more |= loss.bytes.insert(off).second;
       if (trace)
@@ -4749,6 +4764,232 @@ private:
     return std::nullopt;
   }
 
+  struct SideState {
+    enum Kind { Running, Stopped, Return, IndirectJump } status = Running;
+    Block *cur = nullptr;
+    SmallVector<LV> vals;
+    DenseMap<Value, LV> senv;
+    Frame sframe;
+    Location termLoc;
+    bool isRet = false, cut = false;
+    LV target;
+    std::map<Block *, SmallVector<LV>> visited;
+    std::optional<std::pair<uint64_t, uint64_t>> fetch;
+    uint64_t data = 0; // `lastData` there
+    Operation *stopped = nullptr;
+    // Stopped at a branch on input data whose sides did not join.
+    cf::CondBranchOp split;
+    Value splitOn;
+    // The state at each address jumped to.
+    struct Hop {
+      SmallVector<LV> vals;
+      Location loc;
+      bool isRet, cut;
+      std::optional<std::pair<uint64_t, uint64_t>> fetch;
+      uint64_t data;
+    };
+    std::map<uint64_t, Hop> hops;
+    SmallVector<uint64_t> followed;
+    SideState(Location l, const Frame &f) : sframe(f), termLoc(l) {}
+  };
+
+  void stepSide(SideState &st, unsigned depth) {
+    if (st.status != SideState::Running)
+      return;
+    lastFetch = st.fetch;
+    lastData = st.data;
+    st.visited.try_emplace(st.cur, st.vals);
+    for (auto [arg, lv] : llvm::zip(st.cur->getArguments(), st.vals))
+      st.senv[arg] = lv;
+    for (Operation &op : st.cur->without_terminator()) {
+      if (!evalOp(op, st.senv, st.sframe, depth)) {
+        st.status = SideState::Stopped;
+        st.stopped = &op;
+        return;
+      }
+    }
+    st.fetch = lastFetch;
+    st.data = lastData;
+    Operation *term = st.cur->getTerminator();
+    if (auto ret = dyn_cast<func::ReturnOp>(term)) {
+      st.status = SideState::Return;
+      st.termLoc = ret.getLoc();
+      st.vals.clear();
+      for (Value v : ret.getOperands())
+        st.vals.push_back(st.senv.lookup(v));
+      return;
+    }
+    if (auto jmp = dyn_cast<mach::JumpIndirectOp>(term)) {
+      if (jmp->hasAttr("kraftwerk.down")) {
+        st.status = SideState::Stopped;
+        return;
+      }
+      st.status = SideState::IndirectJump;
+      st.termLoc = jmp.getLoc();
+      st.isRet = jmp->hasAttr("kraftwerk.ret");
+      st.cut = jmp->hasAttr("kraftwerk.cut");
+      st.target = st.senv.lookup(jmp.getTarget());
+      st.vals.clear();
+      for (Value v : jmp.getState())
+        st.vals.push_back(st.senv.lookup(v));
+      return;
+    }
+    if (auto br = dyn_cast<cf::BranchOp>(term)) {
+      st.vals.clear();
+      for (Value v : br.getDestOperands())
+        st.vals.push_back(st.senv.lookup(v));
+      st.cur = br.getDest();
+      return;
+    }
+    if (auto icbr = dyn_cast<cf::CondBranchOp>(term)) {
+      LV clv = st.senv.lookup(icbr.getCondition());
+      auto c = constOf(clv);
+      if (!c && clv.kind == LV::Val && !containsUntracked(clv.v) &&
+          opts.resolve.proveCondition) {
+        if (auto proven = opts.resolve.proveCondition(clv.v))
+          c = APInt(1, *proven ? 1 : 0);
+      }
+      if (c) {
+        bool taken = !c->isZero();
+        st.vals.clear();
+        auto ops = taken ? icbr.getTrueDestOperands()
+                         : icbr.getFalseDestOperands();
+        for (Value v : ops)
+          st.vals.push_back(st.senv.lookup(v));
+        st.cur = taken ? icbr.getTrueDest() : icbr.getFalseDest();
+        return;
+      }
+      Value nestedCond =
+          (clv.kind == LV::Val && !containsUntracked(clv.v)) ? clv.v : Value();
+      if (auto nested =
+              evalDiamond(icbr, nestedCond, st.senv, st.sframe, depth)) {
+          st.fetch = lastFetch;
+          st.data = lastData;
+          if (nested->kind == DiamondMerge::Block) {
+            st.cur = nested->blk;
+            st.vals = std::move(nested->vals);
+            return;
+          }
+          if (nested->kind == DiamondMerge::Return) {
+            st.status = SideState::Return;
+            st.termLoc = nested->loc;
+            st.vals = std::move(nested->vals);
+            return;
+          }
+          st.status = SideState::IndirectJump;
+          st.termLoc = nested->loc;
+          st.isRet = nested->isRet;
+          st.cut = nested->cut;
+          st.target = nested->target;
+          st.vals = std::move(nested->vals);
+          return;
+        }
+      st.status = SideState::Stopped;
+      st.split = nestedCond ? icbr : cf::CondBranchOp();
+      st.splitOn = nestedCond;
+      return;
+    }
+    st.status = SideState::Stopped;
+  }
+
+  /// Code is torn into pieces that jump to each other: goes on behind the jump
+  /// `st` ended at. Not into other handlers, that is, not after reading
+  /// bytecode (`before`: what was read last before the branch).
+  bool followJump(SideState &st,
+                  const std::optional<std::pair<uint64_t, uint64_t>> &before) {
+    constexpr unsigned kMaxHops = 24;
+    auto to = st.status == SideState::IndirectJump ? constOf(st.target)
+                                                    : std::nullopt;
+    if (!to || st.hops.size() > kMaxHops)
+      return false;
+    const uint64_t dst = to->getZExtValue();
+    if (!st.cut &&
+        (st.fetch != before || !image.isExecutable(dst) ||
+         (st.isRet && !flat) || matchImportTarget(st.target) ||
+         llvm::is_contained(st.followed, dst) ||
+         std::binary_search(image.functions().begin(),
+                            image.functions().end(), dst)))
+      return false;
+    auto frag = liftFragment(dst, st.sframe.down, st.vals[arch->memIdx]);
+    if (!frag)
+      return false;
+    st.followed.push_back(dst);
+    st.status = SideState::Running;
+    st.cur = &frag->front();
+    st.cut = false;
+    return true;
+  }
+
+  /// What was emitted and noted since, to take it back.
+  struct Speculation {
+    Evaluator &ev;
+    Block *outBlk;
+    Operation *mark;
+    unsigned evaluated, depth;
+    std::optional<std::pair<uint64_t, uint64_t>> fetch;
+    uint64_t data;
+    std::string failure;
+    decltype(DevirtualizeStats::assumptions) assumptions;
+    explicit Speculation(Evaluator &ev)
+        : ev(ev), outBlk(ev.b.getInsertionBlock()),
+          mark(outBlk->empty() ? nullptr : &outBlk->back()),
+          evaluated(ev.stats.evaluated), depth(ev.diamondDepth),
+          fetch(ev.lastFetch), data(ev.lastData), failure(ev.failure),
+          assumptions(ev.stats.assumptions) {}
+    std::nullopt_t rollback() {
+      while (!outBlk->empty() && &outBlk->back() != mark) {
+        Operation *tail = &outBlk->back();
+        ev.forget(tail);
+        for (Value r : tail->getResults()) {
+          if (r == ev.stackBitsSym)
+            ev.stackBitsSym = Value();
+          if (r == ev.retAddrSym)
+            ev.retAddrSym = Value();
+        }
+        tail->dropAllUses();
+        tail->erase();
+      }
+      ev.argBits.clear(); // of values that may be gone
+      ev.forgetDecisions();
+      ev.forgetAnswers();
+      ev.b.setInsertionPointToEnd(outBlk);
+      ev.stats.evaluated = evaluated;
+      ev.lastFetch = fetch;
+      ev.lastData = data;
+      ev.failure = failure;
+      ev.stats.assumptions = assumptions;
+      ev.diamondDepth = depth;
+      return std::nullopt;
+    }
+  };
+
+  /// The states of two sides as one after both; with stores held back while
+  /// it is not known whether they join, written now unless inside another one.
+  std::optional<SmallVector<LV>> mergeStates(Value cond, ArrayRef<LV> ts,
+                                             ArrayRef<LV> fs, Location loc) {
+    if (ts.size() != fs.size())
+      return std::nullopt;
+    SmallVector<LV> out;
+    out.reserve(ts.size());
+    for (auto [tv, fv] : llvm::zip(ts, fs)) {
+      auto m = mergeLV(cond, tv, fv, loc);
+      if (!m)
+        return std::nullopt;
+      if (diamondDepth == 0 && m->kind == LV::Mem &&
+          !m->mem->pendingStores.empty()) {
+        auto flushed = std::make_shared<Memory>(*m->mem);
+        for (const PendingStore &ps : flushed->pendingStores)
+          flushed->token = mach::StoreOp::create(
+              b, ps.loc, flushed->token.getType(), ps.val, flushed->token,
+              ps.addr);
+        flushed->pendingStores.clear();
+        m = LV::memory(flushed);
+      }
+      out.push_back(std::move(*m));
+    }
+    return out;
+  }
+
   /// Bounded speculative evaluation of a diamond `cf.cond_br` whose condition
   /// is symbolic: if both arms reconverge to the same block (or to the same
   /// `return` / `mach.jump_indirect` target) without side effects, merges
@@ -4759,161 +5000,17 @@ private:
     if (diamondDepth >= 4)
       return std::nullopt;
 
-    Block *outBlk = b.getInsertionBlock();
-    Operation *mark = outBlk->empty() ? nullptr : &outBlk->back();
-    unsigned savedEval = stats.evaluated;
-    auto savedFetch = lastFetch;
-    std::string savedFailure = failure;
-    auto savedAssumptions = stats.assumptions;
-    unsigned savedDepth = diamondDepth;
-
-    auto rollback = [&]() -> std::nullopt_t {
-      while (!outBlk->empty() && &outBlk->back() != mark) {
-        Operation *tail = &outBlk->back();
-        forget(tail);
-        for (Value r : tail->getResults()) {
-          if (r == stackBitsSym)
-            stackBitsSym = Value();
-          if (r == retAddrSym)
-            retAddrSym = Value();
-        }
-        tail->dropAllUses();
-        tail->erase();
-      }
-      argBits.clear(); // of values that may be gone
-      forgetDecisions();
-      forgetAnswers();
-      b.setInsertionPointToEnd(outBlk);
-      stats.evaluated = savedEval;
-      lastFetch = savedFetch;
-      failure = savedFailure;
-      stats.assumptions = savedAssumptions;
-      diamondDepth = savedDepth;
-      return std::nullopt;
-    };
-
-    struct SideState {
-      enum Kind { Running, Stopped, Return, IndirectJump } status = Running;
-      Block *cur = nullptr;
-      SmallVector<LV> vals;
-      DenseMap<Value, LV> senv;
-      Frame sframe;
-      Location termLoc;
-      bool isRet = false, cut = false;
-      LV target;
-      std::map<Block *, SmallVector<LV>> visited;
-      std::optional<std::pair<uint64_t, uint64_t>> fetch;
-      Operation *stopped = nullptr;
-      // The state at each address jumped to.
-      struct Hop {
-        SmallVector<LV> vals;
-        Location loc;
-        bool isRet, cut;
-        std::optional<std::pair<uint64_t, uint64_t>> fetch;
-      };
-      std::map<uint64_t, Hop> hops;
-      SmallVector<uint64_t> followed;
-      SideState(Location l, const Frame &f) : sframe(f), termLoc(l) {}
-    };
-
-    auto stepOneBlock = [&](SideState &st) {
-      if (st.status != SideState::Running)
-        return;
-      lastFetch = st.fetch;
-      st.visited.try_emplace(st.cur, st.vals);
-      for (auto [arg, lv] : llvm::zip(st.cur->getArguments(), st.vals))
-        st.senv[arg] = lv;
-      for (Operation &op : st.cur->without_terminator()) {
-        if (!evalOp(op, st.senv, st.sframe, depth)) {
-          st.status = SideState::Stopped;
-          st.stopped = &op;
-          return;
-        }
-      }
-      st.fetch = lastFetch;
-      Operation *term = st.cur->getTerminator();
-      if (auto ret = dyn_cast<func::ReturnOp>(term)) {
-        st.status = SideState::Return;
-        st.termLoc = ret.getLoc();
-        st.vals.clear();
-        for (Value v : ret.getOperands())
-          st.vals.push_back(st.senv.lookup(v));
-        return;
-      }
-      if (auto jmp = dyn_cast<mach::JumpIndirectOp>(term)) {
-        if (jmp->hasAttr("kraftwerk.down")) {
-          st.status = SideState::Stopped;
-          return;
-        }
-        st.status = SideState::IndirectJump;
-        st.termLoc = jmp.getLoc();
-        st.isRet = jmp->hasAttr("kraftwerk.ret");
-        st.cut = jmp->hasAttr("kraftwerk.cut");
-        st.target = st.senv.lookup(jmp.getTarget());
-        st.vals.clear();
-        for (Value v : jmp.getState())
-          st.vals.push_back(st.senv.lookup(v));
-        return;
-      }
-      if (auto br = dyn_cast<cf::BranchOp>(term)) {
-        st.vals.clear();
-        for (Value v : br.getDestOperands())
-          st.vals.push_back(st.senv.lookup(v));
-        st.cur = br.getDest();
-        return;
-      }
-      if (auto icbr = dyn_cast<cf::CondBranchOp>(term)) {
-        LV clv = st.senv.lookup(icbr.getCondition());
-        auto c = constOf(clv);
-        if (!c && clv.kind == LV::Val && !containsUntracked(clv.v) &&
-            opts.resolve.proveCondition) {
-          if (auto proven = opts.resolve.proveCondition(clv.v))
-            c = APInt(1, *proven ? 1 : 0);
-        }
-        if (c) {
-          bool taken = !c->isZero();
-          st.vals.clear();
-          auto ops = taken ? icbr.getTrueDestOperands()
-                           : icbr.getFalseDestOperands();
-          for (Value v : ops)
-            st.vals.push_back(st.senv.lookup(v));
-          st.cur = taken ? icbr.getTrueDest() : icbr.getFalseDest();
-          return;
-        }
-        Value nestedCond =
-            (clv.kind == LV::Val && !containsUntracked(clv.v)) ? clv.v : Value();
-        if (auto nested =
-                evalDiamond(icbr, nestedCond, st.senv, st.sframe, depth)) {
-            st.fetch = lastFetch;
-            if (nested->kind == DiamondMerge::Block) {
-              st.cur = nested->blk;
-              st.vals = std::move(nested->vals);
-              return;
-            }
-            if (nested->kind == DiamondMerge::Return) {
-              st.status = SideState::Return;
-              st.termLoc = nested->loc;
-              st.vals = std::move(nested->vals);
-              return;
-            }
-            st.status = SideState::IndirectJump;
-            st.termLoc = nested->loc;
-            st.isRet = nested->isRet;
-            st.cut = nested->cut;
-            st.target = nested->target;
-            st.vals = std::move(nested->vals);
-            return;
-          }
-        st.status = SideState::Stopped;
-        return;
-      }
-      st.status = SideState::Stopped;
-    };
+    Speculation spec(*this);
+    auto rollback = [&] { return spec.rollback(); };
+    const auto savedFetch = lastFetch;
+    const uint64_t savedData = lastData;
+    const unsigned savedDepth = diamondDepth;
 
     SideState sideT(cbr.getLoc(), frame);
     sideT.cur = cbr.getTrueDest();
     sideT.senv = env;
     sideT.fetch = savedFetch;
+    sideT.data = savedData;
     for (Value v : cbr.getTrueDestOperands())
       sideT.vals.push_back(env.lookup(v));
 
@@ -4921,13 +5018,14 @@ private:
     sideF.cur = cbr.getFalseDest();
     sideF.senv = env;
     sideF.fetch = savedFetch;
+    sideF.data = savedData;
     for (Value v : cbr.getFalseDestOperands())
       sideF.vals.push_back(env.lookup(v));
 
     ++diamondDepth;
     Block *mergeBlk = nullptr;
     SmallVector<LV> trueMergeVals, falseMergeVals;
-    constexpr unsigned kMaxSteps = 256, kMaxHops = 24;
+    constexpr unsigned kMaxSteps = 256;
     std::optional<uint64_t> joined; // where both arms jump to
     for (unsigned step = 0; step < kMaxSteps; ++step) {
       if (sideT.status == SideState::Running &&
@@ -4944,7 +5042,7 @@ private:
           falseMergeVals = it->second;
           break;
         }
-        stepOneBlock(sideT);
+        stepSide(sideT, depth);
       }
       if (sideF.status == SideState::Running) {
         if (auto it = sideT.visited.find(sideF.cur); it != sideT.visited.end()) {
@@ -4953,14 +5051,13 @@ private:
           falseMergeVals = sideF.vals;
           break;
         }
-        stepOneBlock(sideF);
+        stepSide(sideF, depth);
       }
       if (sideT.status == SideState::Running ||
           sideF.status == SideState::Running)
         continue;
-      // Both end. Code is torn into pieces that jump to each other: an arm goes
-      // on behind a jump until it gets to where the other one has been. Not
-      // into other handlers, that is, not after reading bytecode.
+      // Both end: an arm goes on behind a jump until it gets to where the
+      // other one has been.
       for (SideState *st : {&sideT, &sideF}) {
         auto to = st->status == SideState::IndirectJump ? constOf(st->target)
                                                         : std::nullopt;
@@ -4968,7 +5065,7 @@ private:
           st->hops.try_emplace(to->getZExtValue(),
                                typename SideState::Hop{st->vals, st->termLoc,
                                                        st->isRet, st->cut,
-                                                       st->fetch});
+                                                       st->fetch, st->data});
       }
       for (bool ofT : {true, false}) {
         SideState &st = ofT ? sideT : sideF, &other = ofT ? sideF : sideT;
@@ -4983,27 +5080,7 @@ private:
         break;
       bool resumed = false;
       for (SideState *st : {&sideT, &sideF}) {
-        auto to = st->status == SideState::IndirectJump ? constOf(st->target)
-                                                        : std::nullopt;
-        if (!to || st->hops.size() > kMaxHops)
-          continue;
-        const uint64_t dst = to->getZExtValue();
-        if (!st->cut &&
-            (st->fetch != savedFetch || !image.isExecutable(dst) ||
-             (st->isRet && !flat) || matchImportTarget(st->target) ||
-             llvm::is_contained(st->followed, dst) ||
-             std::binary_search(image.functions().begin(),
-                                image.functions().end(), dst)))
-          continue;
-        auto frag =
-            liftFragment(dst, st->sframe.down, st->vals[arch->memIdx]);
-        if (!frag)
-          continue;
-        st->followed.push_back(dst);
-        st->status = SideState::Running;
-        st->cur = &frag->front();
-        st->cut = false;
-        resumed = true;
+        resumed |= followJump(*st, savedFetch);
       }
       if (!resumed)
         break;
@@ -5018,6 +5095,7 @@ private:
                     sideF.hops.find(*joined)->second.isRet;
         st->cut = hop.cut;
         st->fetch = hop.fetch;
+        st->data = hop.data;
         st->target = LV::val(
             constant(APInt(arch->pointerBytes * 8, *joined), hop.loc));
       }
@@ -5025,31 +5103,7 @@ private:
 
     // Preserve lastFetch if both arms agreed on it.
     lastFetch = (sideT.fetch == sideF.fetch) ? sideT.fetch : savedFetch;
-
-    auto mergeList = [&](ArrayRef<LV> ts, ArrayRef<LV> fs,
-                         Location loc) -> std::optional<SmallVector<LV>> {
-      if (ts.size() != fs.size())
-        return std::nullopt;
-      SmallVector<LV> out;
-      out.reserve(ts.size());
-      for (auto [tv, fv] : llvm::zip(ts, fs)) {
-        auto m = mergeLV(cond, tv, fv, loc);
-        if (!m)
-          return std::nullopt;
-        if (diamondDepth == 0 && m->kind == LV::Mem &&
-            !m->mem->pendingStores.empty()) {
-          auto flushed = std::make_shared<Memory>(*m->mem);
-          for (const PendingStore &ps : flushed->pendingStores)
-            flushed->token = mach::StoreOp::create(
-                b, ps.loc, flushed->token.getType(), ps.val, flushed->token,
-                ps.addr);
-          flushed->pendingStores.clear();
-          m = LV::memory(flushed);
-        }
-        out.push_back(std::move(*m));
-      }
-      return out;
-    };
+    lastData = sideT.data == sideF.data ? sideT.data : savedData;
 
     static const bool trace = getenv("KRAFTWERK_VM_TRACE");
     auto traceArms = [&] {
@@ -5074,7 +5128,8 @@ private:
 
     // Case 1: Both arms reconverged at a common block.
     if (mergeBlk) {
-      auto merged = mergeList(trueMergeVals, falseMergeVals, cbr.getLoc());
+      auto merged =
+          mergeStates(cond, trueMergeVals, falseMergeVals, cbr.getLoc());
       if (!merged)
         return traceArms(), rollback();
       DiamondMerge dm(cbr.getLoc());
@@ -5087,7 +5142,7 @@ private:
     // Case 2: Both arms reached `func.return`.
     if (sideT.status == SideState::Return &&
         sideF.status == SideState::Return) {
-      auto merged = mergeList(sideT.vals, sideF.vals, sideT.termLoc);
+      auto merged = mergeStates(cond, sideT.vals, sideF.vals, sideT.termLoc);
       if (!merged)
         return rollback();
       DiamondMerge dm(sideT.termLoc);
@@ -5118,7 +5173,7 @@ private:
         sameTarget = true;
       }
       if (sameTarget) {
-        auto merged = mergeList(sideT.vals, sideF.vals, sideT.termLoc);
+        auto merged = mergeStates(cond, sideT.vals, sideF.vals, sideT.termLoc);
         if (!merged)
           return rollback();
         DiamondMerge dm(sideT.termLoc);
@@ -5134,6 +5189,200 @@ private:
     traceArms();
     return rollback();
   }
+
+  /// A branch whose sides `evalDiamond` cannot join: the inner branches do not
+  /// close by themselves but jump into the middle of each other (junk that
+  /// overlaps). Follows all paths from it, each with the branches it took, and
+  /// merges the states at the first point that is on all of them: a block of
+  /// the code lifted, or an address jumped to.
+  std::optional<DiamondMerge>
+  evalWeb(cf::CondBranchOp cbr, Value cond, const DenseMap<Value, LV> &env,
+          const Frame &frame, unsigned depth) {
+    constexpr unsigned kMaxPaths = 32, kMaxSteps = 1024, kMaxFailures = 3;
+    if (!cond || diamondDepth || webFailures.lookup(cbr) >= kMaxFailures)
+      return std::nullopt;
+    using Point = std::pair<Block *, uint64_t>; // block, or address jumped to
+    struct Path {
+      SideState st;
+      PathFacts facts;
+      std::map<Point, unsigned> points; // in the order it gets there
+      bool ended = false;
+    };
+    // The branches, as a tree: a path, or a condition and two others.
+    struct Node {
+      Value cond;
+      unsigned sides[2] = {0, 0}; // true, false
+      std::unique_ptr<Path> path;
+    };
+    std::vector<Node> nodes(1);
+    Speculation spec(*this);
+    const PathFacts factsBefore = pathFacts;
+    const auto fetchBefore = lastFetch;
+    unsigned paths = 1;
+    ++diamondDepth;
+    llvm::scope_exit restore([&] { pathFacts = factsBefore; });
+    auto giveUp = [&] {
+      ++webFailures[cbr];
+      return spec.rollback();
+    };
+
+    // `from` goes both ways at `at`.
+    auto split = [&](unsigned node, cf::CondBranchOp at, Value on,
+                     const SideState &from) {
+      std::unique_ptr<Path> before = std::move(nodes[node].path);
+      nodes[node].cond = on;
+      for (bool holds : {true, false}) {
+        auto p = before ? std::make_unique<Path>(*before)
+                        : std::make_unique<Path>(Path{from, {}, {}, false});
+        pathFacts = before ? before->facts : factsBefore;
+        p->facts = withFact(on, holds);
+        SideState &st = p->st;
+        st.status = SideState::Running;
+        st.split = {};
+        st.cur = holds ? at.getTrueDest() : at.getFalseDest();
+        st.vals.clear();
+        for (Value v :
+             holds ? at.getTrueDestOperands() : at.getFalseDestOperands())
+          st.vals.push_back(st.senv.lookup(v));
+        nodes[node].sides[holds ? 0 : 1] = unsigned(nodes.size());
+        nodes.emplace_back();
+        nodes.back().path = std::move(p);
+      }
+      ++paths;
+    };
+    {
+      SideState st(cbr.getLoc(), frame);
+      st.senv = env;
+      st.fetch = fetchBefore;
+      st.data = lastData;
+      split(0, cbr, cond, st);
+    }
+
+    auto step = [&](unsigned node) {
+      Path &p = *nodes[node].path;
+      SideState &st = p.st;
+      pathFacts = p.facts;
+      if (st.status == SideState::Running) {
+        p.points.try_emplace(Point{st.cur, 0}, unsigned(p.points.size()));
+        stepSide(st, depth);
+        return;
+      }
+      if (st.status == SideState::Stopped && st.split) {
+        // Decided by the branches taken before it, on this path?
+        cf::CondBranchOp at = st.split;
+        if (auto known = decidedOnPath(st.splitOn, at.getLoc())) {
+          st.status = SideState::Running;
+          st.split = {};
+          st.cur = *known ? at.getTrueDest() : at.getFalseDest();
+          st.vals.clear();
+          for (Value v :
+               *known ? at.getTrueDestOperands() : at.getFalseDestOperands())
+            st.vals.push_back(st.senv.lookup(v));
+          return;
+        }
+        split(node, at, st.splitOn, st);
+        return;
+      }
+      if (st.status == SideState::IndirectJump)
+        if (auto to = constOf(st.target)) {
+          const uint64_t dst = to->getZExtValue();
+          p.points.try_emplace(Point{nullptr, dst}, unsigned(p.points.size()));
+          st.hops.try_emplace(dst, SideState::Hop{st.vals, st.termLoc, st.isRet,
+                                                  st.cut, st.fetch, st.data});
+          if (followJump(st, fetchBefore))
+            return;
+        }
+      p.ended = true;
+    };
+    auto common = [&]() -> std::optional<Point> {
+      const Path *few = nullptr;
+      for (const Node &n : nodes)
+        if (n.path && (!few || n.path->points.size() < few->points.size()))
+          few = n.path.get();
+      std::optional<Point> best;
+      for (auto &[point, at] : few->points)
+        if ((!best || at < few->points.at(*best)) &&
+            llvm::all_of(nodes, [&, &point = point](const Node &n) {
+              return !n.path || (n.path->points.count(point) &&
+                                 (!point.first ||
+                                  n.path->st.visited.count(point.first)));
+            }))
+          best = point;
+      return best;
+    };
+
+    std::optional<Point> meet;
+    for (unsigned steps = 0; !meet; meet = common()) {
+      bool any = false;
+      for (unsigned i = 0, e = unsigned(nodes.size()); i < e; ++i)
+        if (nodes[i].path && !nodes[i].path->ended) {
+          any = true;
+          step(i);
+          if (paths > kMaxPaths || ++steps > kMaxSteps)
+            return giveUp();
+        }
+      if (!any)
+        return giveUp();
+    }
+
+    pathFacts = factsBefore;
+    std::optional<SideState::Hop> hop; // where they jump there
+    std::function<std::optional<SmallVector<LV>>(unsigned)> merge =
+        [&](unsigned node) -> std::optional<SmallVector<LV>> {
+      Node &n = nodes[node];
+      if (n.path) {
+        const SideState &st = n.path->st;
+        if (meet->first)
+          return st.visited.find(meet->first)->second;
+        const auto &here = st.hops.find(meet->second)->second;
+        if (!hop) {
+          hop = here;
+        } else {
+          hop->isRet &= here.isRet;
+          hop->cut &= here.cut;
+          if (hop->fetch != here.fetch)
+            hop->fetch = fetchBefore;
+          if (hop->data != here.data)
+            hop->data = spec.data;
+        }
+        return here.vals;
+      }
+      auto t = merge(n.sides[0]);
+      auto f = t ? merge(n.sides[1]) : std::nullopt;
+      if (!f)
+        return std::nullopt;
+      if (!node)
+        diamondDepth = spec.depth; // write the stores held back
+      return mergeStates(n.cond, *t, *f, cbr.getLoc());
+    };
+    auto merged = merge(0);
+    if (!merged)
+      return giveUp();
+    failure = spec.failure;
+    lastFetch = hop ? hop->fetch : fetchBefore;
+    lastData = hop ? hop->data : spec.data;
+    webFailures.erase(cbr);
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    if (trace)
+      llvm::errs() << "vm-web " << cbr.getLoc() << ": " << paths
+                   << " paths meet at "
+                   << llvm::utohexstr(meet->second) << "\n";
+    DiamondMerge dm(hop ? hop->loc : cbr.getLoc());
+    dm.vals = std::move(*merged);
+    if (meet->first) {
+      dm.kind = DiamondMerge::Block;
+      dm.blk = meet->first;
+      return dm;
+    }
+    dm.kind = DiamondMerge::IndirectJump;
+    dm.isRet = hop->isRet;
+    dm.cut = hop->cut;
+    dm.target = LV::val(
+        constant(APInt(arch->pointerBytes * 8, meet->second), hop->loc));
+    return dm;
+  }
+  /// How often in a row `evalWeb` failed at a branch.
+  DenseMap<Operation *, unsigned> webFailures;
 
   /// Extracts bit `bit` of integer SSA value `v`, returning either a known
   /// constant bit (`known`), a symbolic i1 `sym`, or neither if unknown.
@@ -8113,10 +8362,19 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
   if (!stats.interpreters)
     return giveUp("no interpreter run (no dispatch over fetched bytecode)");
   // A virtual call enters the function with them changed.
-  for (uint64_t at : ev.storedAtCalls)
-    if (stats.assumptions.count(at))
-      return giveUp("a recursion of virtual code that changes memory the "
-                    "evaluation takes to hold its initial value");
+  bool changed = false;
+  for (auto [at, now] : ev.storedAtCalls)
+    if (auto it = stats.assumptions.find(at); it != stats.assumptions.end()) {
+      changed = true;
+      if (getenv("KRAFTWERK_VM_TRACE"))
+        llvm::errs() << "vm-call changes " << llvm::utohexstr(at) << " from "
+                     << unsigned(it->second) << " to "
+                     << (now ? std::to_string(*now) : "something unknown")
+                     << "\n";
+    }
+  if (changed)
+    return giveUp("a recursion of virtual code that changes memory the "
+                  "evaluation takes to hold its initial value");
   ev.recordEnvAssumptions();
   fn.getBody().dropAllReferences();
   fn.getBody().getBlocks().clear();

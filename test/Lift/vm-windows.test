@@ -56,6 +56,15 @@
 # SIDE-NOT: if (
 # SIDE: {{^ *}}return rdx + rcx;
 
+# Branches on input data that go deeper than sides joined one in the other:
+# all ways are followed to the first point they share, and go on as one.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_web","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=WEB
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_webj","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=WEB
+# WEB: ; devirtualized: 5 virtual instructions
+# RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=win_web --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=WAYS
+# RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=win_webj --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=WAYS
+# WAYS: vm-web {{.*}}: 4 paths meet at
+
 # GetCurrentThreadId returns the same each time, in the exact evaluation too.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_same","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=SAME
 # SAME: ; devirtualized: 5 virtual instructions
@@ -80,7 +89,7 @@
 # between instructions, the same for each, are told apart by what one of
 # them learnt.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"pi_sum","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=PI
-# PI: ; devirtualized: 8 virtual instructions in 8 interpreter run(s)
+# PI: ; devirtualized: 5 virtual instructions in 5 interpreter run(s)
 # PI: for (
 # PI: rdx * rcx;
 
@@ -88,17 +97,19 @@
 # recursion nor a call of itself (the same handler at the same point again),
 # and the long sums in it are fine.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"pi_deep","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=DEEP
-# DEEP: ; devirtualized: 44 virtual instructions in 44 interpreter run(s)
-# DEEP: rdx * rcx;
-# DEEP: return {{.*}} * 10;
+# DEEP: ; devirtualized: 23 virtual instructions in 23 interpreter run(s)
+# DEEP: for (
+# DEEP: return rcx * 10 * rdx;
 
 # The loop plan learns all of it in one evaluation (it goes on from where the
-# plan changed) and checks it in the next, not in a round for each header and
-# each value that tells instructions apart.
+# plan changed) and checks it in the next ones, not in a round for each header
+# and each value that tells instructions apart. One loop, not one for each
+# instruction that a side of a branch happened to read last.
 # RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=pi_deep --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | grep -E 'vm-loops|devirtualized' | FileCheck %s --check-prefix=ROUNDS
-# ROUNDS: round 0: {{.*}} 4 with control values
+# ROUNDS: round 0: 3 headers, 2 with control values
 # ROUNDS-NEXT: round 1:
-# ROUNDS-NEXT: pi_deep: devirtualized 44 virtual instructions
+# ROUNDS-NEXT: round 2:
+# ROUNDS-NEXT: pi_deep: devirtualized 23 virtual instructions
 
 # Twenty virtual branches in a row whose ways join again, each with bytecode
 # of its own: unrolling is given up early in a machine that was left, and the
@@ -117,7 +128,7 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -125,6 +136,8 @@
 # DIFF: PASS win_heap
 # DIFF: PASS win_back
 # DIFF: PASS win_side
+# DIFF: PASS win_web
+# DIFF: PASS win_webj
 # DIFF: PASS vm_rt
 # DIFF: PASS pi_sum
 # DIFF: PASS pi_deep

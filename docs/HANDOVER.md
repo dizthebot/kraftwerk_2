@@ -829,9 +829,20 @@ Trace: `vm-stop argument` names the header slot and the constants that come in; 
 
 Tried and dropped: counting a global that was rewritten with the image's byte as unchanged. Right, but it removed 1,400 of 9,600 differing slots and helped no function.
 
-**Next: junk branches that overlap.** name_hash forks about 100 times a round at each of 0x1403c07cc and 0x1402bf86a (mix the same at 0x1403c07b3 and 0x1402bf86a), and the first round alone reaches the 16M operations. These are junk branches of the machine's entry code, on leftover registers, whose sides jump into the middle of each other (0x1403c07cc goes to 08bd or 07d2; 07d2 to 07f9, that to 0922 or 07ff, that again to 08bd or 0811) before all meet. `evalDiamond` joins only forks nested in each other: an inner one that does not close by itself stops the side. Needed: from the outer fork, follow all paths (a small limit), note the addresses each goes through, and merge at the first one that is on all of them, in the order of the decisions.
-
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
+
+## Branches that overlap (2026-12-22)
+
+name_hash and mix forked about 100 times a round at each of two places of the machine's entry code: junk branches on leftover registers that jump into the middle of each other before all ways meet. `evalDiamond` joins two sides, and inner branches only if they close by themselves (four deep). In `lib/VM/Devirtualize.cpp`:
+- **`evalWeb`**, tried where `evalDiamond` fails: follows all ways from the branch (at most 32, 1024 blocks), each knowing the branches it took (`decidedOnPath` drops the impossible ones), up to the first point that is on all of them: a block of the lifted piece, or an address jumped to. The states are merged there in the order of the branches (`mergeStates`). A branch where it failed three times in a row is not tried again. What both share is out of `evalDiamond` now: `SideState`, `stepSide`, `followJump`, `Speculation` (what to take back).
+- **`lastData` belongs to a side** (as `lastFetch` did): the last bytecode address read tells program points apart, and it stayed as an abandoned side had left it. One loop was then seen as two and unrolled once: `pi_sum` takes 5 virtual instructions now instead of 8, `pi_deep` 23 instead of 44, both with shorter output.
+Tests: `win_web`, `win_webj` (six branches, each way with another result; meeting at a block and through jumps), and the numbers of `pi_sum` and `pi_deep`, in `vm-windows.test`.
+Trace: `vm-web` (how many ways met where), `vm-call ... at ..., returns to` and `vm-call changes` (memory that stops a recursion).
+
+Result: 19 of the 26 functions of the machine entered per instruction, checksum and op_xorshift new, all passing the difftest (10 trials; checksum with `:int,int,int,small` and stopped at 0x140001250). The sweep: 115 instead of 112 (op_mixed, op_xorshift, name_hash of another family), its difftest 100 (op_mixed new); op_xorshift there needs more than the script's 120 s, and name_hash takes a string: both pass when run with a longer limit and with `:str` (all six name_hash builds do, so the sweep's failures for them are its integer arguments). crc32 of that family is at the 300 s limit: sometimes a timeout, sometimes an unresolved jump.
+Still open, at 600 s: check_license (now after 31 s) and hex_digit (not run again) at the jump at 0x720000809004; mix (below); name_hash, expected_serial, parse_serial and crc32 out of time.
+
+**mix is recursive** (its source calls itself with `rounds - 1`), and the evaluation gets to the end and makes a call of it. It is refused by the check of `storedAtCalls`, rightly: the machine decrypts each handler at its first use and keeps the address in a table (12 entries, 0 before, 0x1403cxxxx after); the allocator's lists and a seed at 0x1402b6e80 have changed, too. So the inner call does not enter with the memory the evaluation assumed. Next for it: evaluate again from the memory as it was at the call (the table filled), stated as "the machine ran before", until what the call enters with is what was assumed; the seed and the allocator's counters may not settle and need another answer (what reads them?).
 
 ## Virtual flags in memory, the newer VM version (2026-12-20)
 
@@ -1132,9 +1143,9 @@ Known gaps: code is taken as written only if its first byte was (`liftFragment`)
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21/22): overlapping
-   junk branches (name_hash, which expected_serial evaluates inline, and mix; "Thread ids and written code"), the jump at 0x720000809004 (hex_digit, checksum, check_license), mix
-   ("The loop plan learns in one round"), and time for op_xorshift, parse_serial and crc32.
+   enters per virtual instruction (sections of 2026-12-21/22; 19 of 26): mix (a recursion that enters with the handler
+   table filled, "Branches that overlap"), the jump at 0x720000809004 (hex_digit, check_license), and time for name_hash
+   (expected_serial evaluates it inline), parse_serial and crc32.
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into
    `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64
