@@ -1,0 +1,5 @@
+# The devirtualizer's memory (lib/VM/ByteMap.h) against std::map: random
+# changes to copies that share chunks, each seen by its own copy only.
+# RUN: clang++ -std=c++20 -O1 -I %S/../../lib/VM %S/../Inputs/vm/byte-map.cpp -o %t
+# RUN: %t | FileCheck %s
+# CHECK: ok

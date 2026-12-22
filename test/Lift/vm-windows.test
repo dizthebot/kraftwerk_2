@@ -69,8 +69,24 @@
 # DEEP: rdx * rcx;
 # DEEP: return {{.*}} * 10;
 
+# The loop plan learns all of it in one evaluation (it goes on from where the
+# plan changed) and checks it in the next, not in a round for each header and
+# each value that tells instructions apart.
+# RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=pi_deep --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | grep -E 'vm-loops|devirtualized' | FileCheck %s --check-prefix=ROUNDS
+# ROUNDS: round 0: {{.*}} 4 with control values
+# ROUNDS-NEXT: round 1:
+# ROUNDS-NEXT: pi_deep: devirtualized 44 virtual instructions
+
+# Twenty virtual branches in a row whose ways join again, each with bytecode
+# of its own: unrolling is given up early in a machine that was left, and the
+# plan settles.
+# RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=pi_many --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | grep -E 'vm-unroll|vm-loops|devirtualized' | FileCheck %s --check-prefix=MANY
+# MANY: vm-unroll {{.*}} stopped: more than 16 virtual branches
+# MANY-NOT: round 5:
+# MANY: pi_many: devirtualized
+
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=vm_rt --func=pi_sum --func=pi_deep | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -79,6 +95,8 @@
 # DIFF: PASS vm_rt
 # DIFF: PASS pi_sum
 # DIFF: PASS pi_deep
+# DIFF: PASS pi_many
+# DIFF: PASS pi_many
 # The TLS slot as the loader left it, in the difftest's environment too.
 # RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140028000 --devirtualize --abi=win64 --trials=10 --func=win_tls | FileCheck %s --check-prefix=DIFFTLS
 # DIFFTLS: PASS win_tls

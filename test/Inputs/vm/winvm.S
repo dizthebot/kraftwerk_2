@@ -19,6 +19,8 @@
 //               stack, left through an import: a virtual loop
 //   pi_deep:    the same machine in a loop whose body goes eleven values deep
 //               on its operand stack
+//   pi_many:    the same machine with twenty virtual branches in a row, whose
+//               ways join again
 .intel_syntax noprefix
 
 .section .rodata
@@ -32,9 +34,21 @@ code_lock:  .byte 0, 1, 5, 2, 3
 code_tramp: .byte 0, 1, 6, 7, 2, 3
 code_plain: .byte 0, 1, 2, 3
 pi_handlers:
-  .quad pi_y, pi_add, pi_dec, pi_jnz
+  .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb
 pi_targets:
   .quad pi_loop, pi_deep_loop
+.altmacro
+.macro pi_step n
+  .quad pi_many_\n
+.endm
+.set i, 0
+.rept 20
+  pi_step %i
+  .set i, i + 1
+.endr
+.noaltmacro
+pi_bytes:             // each branch of pi_many reads its own
+  .byte 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
 
 .data
 .balign 8
@@ -289,6 +303,7 @@ rt_inc:
 .equ PI_ADD, 1
 .equ PI_DEC, 2        // rbx -= 1
 .equ PI_JNZ, 3        // if rbx != 0, go on at pi_targets[the next byte]
+.equ PI_JNZB, 4       // the same with the byte at pi_bytes[the next byte]
 .macro pi op, arg=0
   push \op + (\arg << 8)
   lea rax, [rip + 1f]
@@ -345,6 +360,33 @@ pi_deep_loop:
   pop rbx
   ret
 
+// Twenty times: x -= x ? 1 : 2;   the ways of each branch join again.
+.altmacro
+.macro pi_many_step n
+  pi PI_JNZB, \n
+  pi PI_DEC
+pi_many_\n:
+  pi PI_DEC
+.endm
+.globl pi_many
+.type pi_many, @function
+pi_many:
+  push rbx
+  push rsi
+  sub rsp, 8
+  mov rbx, rcx
+  .set i, 0
+  .rept 20
+  pi_many_step %i
+  .set i, i + 1
+  .endr
+  mov rax, rbx
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+.noaltmacro
+
 pi_enter:
   pop qword ptr [rip + pi_next]
   pop qword ptr [rip + pi_code]
@@ -369,6 +411,16 @@ pi_jnz:
   test rbx, rbx
   jz pi_leave
   movzx eax, byte ptr [rip + pi_code + 1]
+  lea r9, [rip + pi_targets]
+  mov rax, qword ptr [r9 + rax*8]
+  mov qword ptr [rip + pi_next], rax
+  jmp pi_leave
+pi_jnzb:
+  movzx eax, byte ptr [rip + pi_code + 1]
+  lea r9, [rip + pi_bytes]
+  movzx eax, byte ptr [r9 + rax]
+  test rbx, rbx
+  jz pi_leave
   lea r9, [rip + pi_targets]
   mov rax, qword ptr [r9 + rax*8]
   mov qword ptr [rip + pi_next], rax

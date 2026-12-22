@@ -64,6 +64,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "ByteMap.h"
 #include "kraftwerk/VM/Devirtualize.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
@@ -89,6 +90,7 @@
 #include "llvm/Support/KnownBits.h"
 
 #include <functional>
+#include <list>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -136,8 +138,8 @@ struct PendingStore {
   Location loc;
 };
 struct Memory {
-  std::map<int64_t, Byte> bytes;    // the stack: entry sp + offset
-  std::map<uint64_t, Byte> globals; // stored at constant addresses
+  ByteMap<int64_t, Byte> bytes;    // the stack: entry sp + offset
+  ByteMap<uint64_t, Byte> globals; // stored at constant addresses
   std::set<uint64_t> addresses;     // where stack addresses were stored there
   std::vector<PendingStore> pendingStores; // deferred stores inside evalDiamond
   bool unknownStore = false;        // a store through an unknown address
@@ -451,6 +453,7 @@ public:
       uint64_t data = 0;
       bool dispatched = false; // at the start of the code a jump went to
       PathFacts facts = {};    // what the branches taken to here decided
+      int path = -1;           // the last arrival on the way here
     };
 
     DenseMap<Value, LV> initEnv;
@@ -503,7 +506,7 @@ public:
             nextEnv[a] = sub.substLV(lv);
         return Task{dstOut, srcBlk, srcArgs ? 0u : resumeOpIdx,
                     std::move(nextEnv), cur.frame, cur.fetch, lastData,
-                    false, withFact(cond, val)};
+                    false, withFact(cond, val), onPath};
       };
       // A condition the path decides (junk on the stack pointer's alignment,
       // or a test a branch taken to here made): only that way.
@@ -517,9 +520,16 @@ public:
       }
       if (keepsSplitting(loc))
         return false;
-      if (++splits > kMaxSplits) {
+      // A machine that is entered for each instruction runs its whole entry
+      // code on each way: unrolling it is given up early (the loop plan, which
+      // merges the ways, comes next).
+      constexpr unsigned kMaxExitedSplits = 16;
+      const unsigned most =
+          cur.frame.exited && !plan ? kMaxExitedSplits : kMaxSplits;
+      if (++splits > most) {
         unrolled = true;
-        failAt("too many virtual branches", loc);
+        failAt(llvm::formatv("more than {0} virtual branches", most).str(),
+               loc);
         return false;
       }
       traceValue((addrOf(loc) ? llvm::formatv("fork at {0:x} on", *addrOf(loc)).str()
@@ -538,14 +548,13 @@ public:
       return true;
     };
 
-    allowSplit = true;
-    while (!worklist.empty()) {
-      Task task = std::move(worklist.back());
-      worklist.pop_back();
+    // Evaluates one way until it ends or forks; false: a failure.
+    auto runTask = [&](Task task) -> bool {
       b.setInsertionPointToEnd(task.outBlk);
       lastFetch = task.fetch;
       lastData = task.data;
       pathFacts = task.facts;
+      onPath = task.path;
 
       while (true) {
         if (std::exchange(task.dispatched, false) && plan &&
@@ -866,6 +875,36 @@ public:
           task.env[arg] = lv;
         task.blk = next;
         task.startOpIdx = 0;
+      }
+      return true;
+    };
+
+    while (!worklist.empty()) {
+      allowSplit = true;
+      Task task = std::move(worklist.back());
+      worklist.pop_back();
+      if (task.path >= 0 && outdated[task.path])
+        continue;
+      if (runTask(std::move(task)))
+        continue;
+      if (resume.empty())
+        return false;
+      // It failed on a value merged from constants, which now tells the ways
+      // into that header apart: the plan has changed and this evaluation does
+      // not count, but it goes on with those ways, to learn what is behind.
+      failure.clear();
+      stats.failure.clear();
+      pendingCall.reset();
+      pendingSplit = Value();
+      forkAfterCall.reset();
+      std::vector<Arrival> again = std::exchange(resume, {});
+      for (Arrival &a : llvm::reverse(again)) {
+        DenseMap<Value, LV> env;
+        for (auto [arg, lv] : llvm::zip(a.blk->getArguments(), a.state))
+          env[arg] = lv;
+        worklist.push_back(Task{out.addBlock(), a.blk, 0, std::move(env),
+                                a.frame, a.fetch, a.data,
+                                /*dispatched=*/true, {}, a.path});
       }
     }
     allowSplit = false;
@@ -1433,10 +1472,9 @@ private:
         return LV::val(substVal(lv.v));
       case LV::Mem: {
         auto m = std::make_shared<Memory>(*lv.mem);
-        for (auto &[off, byte] : m->bytes)
-          byte = substByte(byte);
-        for (auto &[addr, byte] : m->globals)
-          byte = substByte(byte);
+        auto subst = [&](const Byte &byte) { return substByte(byte); };
+        m->bytes.update(subst);
+        m->globals.update(subst);
         return LV::memory(m);
       }
       }
@@ -2507,13 +2545,76 @@ private:
       unsigned bytes = 0; // Bytes: how many
     };
     LoopPlan::Key base; // the key without control values
+    LoopPlan::Key key;
     Block *block = nullptr;
     SmallVector<LV> state; // in the block, arguments in place
     SmallVector<Arg> args;
     SmallVector<SmallVector<Value>> incoming; // for each way in
   };
   std::map<LoopPlan::Key, Header> headers;
-  std::set<LoopPlan::Key> visited;
+  /// Headers opened again since (`explore`): their blocks' arguments are still
+  /// in values.
+  std::list<Header> widened;
+  std::map<LoopPlan::Key, SmallVector<LV>> visited; // the state at the first
+  /// How often each header was opened again in this evaluation.
+  std::map<LoopPlan::Key, unsigned> explored;
+  /// The operations evaluated when the plan last changed in this evaluation.
+  std::optional<uint64_t> lastLearnt;
+  /// Whether an evaluation that no longer counts has gone on long enough
+  /// without learning anything: with states not settled yet it may not end.
+  bool learntEnough() const {
+    constexpr uint64_t kAtLeast = 200'000;
+    return lastLearnt && stats.evaluated > 2 * *lastLearnt + kAtLeast;
+  }
+  /// A way into a program point, as it came.
+  struct Arrival {
+    int path; // its number among all, in `cameFrom`
+    Block *blk;
+    SmallVector<LV> state;
+    Frame frame;
+    std::optional<std::pair<uint64_t, uint64_t>> fetch;
+    uint64_t data;
+  };
+  std::map<LoopPlan::Key, std::vector<Arrival>> arrivals;
+  std::vector<int> cameFrom;  // for each arrival: the last one before it
+  std::vector<bool> outdated; // by a change of the plan before it
+  int onPath = -1;            // the last arrival on the path evaluated now
+
+  /// The header `key` is entered in another way than before: what was
+  /// evaluated behind it is outdated.
+  void forgetBehind(const LoopPlan::Key &key) {
+    std::set<int> of;
+    for (const Arrival &a : arrivals[key])
+      of.insert(a.path);
+    if (of.empty())
+      return;
+    for (int i = *of.begin() + 1, e = int(cameFrom.size()); i < e; ++i)
+      if (cameFrom[i] >= 0 && !of.count(i) &&
+          (outdated[cameFrom[i]] || of.count(cameFrom[i])))
+        outdated[i] = true;
+    for (auto it = arrivals.begin(); it != arrivals.end();) {
+      llvm::erase_if(it->second,
+                     [&](const Arrival &a) { return bool(outdated[a.path]); });
+      if (it->second.empty()) {
+        if (auto h = headers.find(it->first); h != headers.end()) {
+          retire(std::move(h->second));
+          headers.erase(h);
+        }
+        visited.erase(it->first);
+        it = arrivals.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  /// Keeps of a header what `blame` needs.
+  void retire(Header h) {
+    if (!h.block)
+      return;
+    h.state.clear();
+    widened.push_back(std::move(h));
+  }
+  std::vector<Arrival> resume; // set by `blame`: where to go on
   std::map<std::pair<Block *, uint64_t>, std::set<LoopPlan::Key>> stackLayouts;
   bool sawEntry = false;
   std::optional<ImportTarget> forcedCall; // for handleIndirectJump
@@ -2659,15 +2760,18 @@ private:
     }
     const Memory &m = *state[arch->memIdx].mem;
     for (int64_t off : control->bytes) {
-      std::optional<uint64_t> value;
-      APInt k;
-      if (const Byte *now = slotByte(m, off);
-          now && now->v && !now->stackOff &&
-          matchPattern(now->v, m_ConstantInt(&k)))
-        value = k.extractBitsAsZExtValue(8, now->idx * 8);
-      add(uint64_t(off), value);
+      add(uint64_t(off), slotConstant(m, off));
     }
     return key;
+  }
+  /// The byte at a slot, if it is a constant.
+  std::optional<uint64_t> slotConstant(const Memory &m, int64_t off) const {
+    APInt k;
+    if (const Byte *now = slotByte(m, off);
+        now && now->v && !now->stackOff &&
+        matchPattern(now->v, m_ConstantInt(&k)))
+      return k.extractBitsAsZExtValue(8, now->idx * 8);
+    return std::nullopt;
   }
 
   /// At the start `blk` of code a jump went to: merges with an earlier
@@ -2730,18 +2834,31 @@ private:
         return failAt("virtual code that runs ever deeper in the stack", loc), false;
       }
     }
+    auto &here = arrivals[key];
+    // (Another way into the same point starts where the first one did: it is
+    // not behind it even if it came from there.)
+    cameFrom.push_back(here.empty() ? onPath : cameFrom[here.front().path]);
+    outdated.push_back(false);
+    onPath = int(cameFrom.size()) - 1;
+    here.push_back({onPath, blk, state, frame, lastFetch, lastData});
     auto slots = plan->headers.find(key);
     if (slots == plan->headers.end()) {
-      if (visited.insert(key).second)
+      auto [first, fresh] = visited.try_emplace(key, state);
+      if (fresh)
         return true;
-      plan->headers[key];
+      // What differs from the first arrival; `first` has no block to join.
+      LoopPlan::Slots &found = plan->headers[key];
       plan->dirty = true;
-      return false;
+      Header before;
+      before.state = first->second;
+      (void)joinHeader(out, before, found, state, loc);
+      return explore(out, key, base, found, std::move(state), blk, env, loc);
     }
     auto it = headers.find(key);
     if (it == headers.end()) {
       Header &h = headers[key];
       h.base = base;
+      h.key = key;
       // A loop header: the ways back in did not take the branches to here.
       pathFacts.clear();
       openHeader(out, h, slots->second, std::move(state), loc);
@@ -2749,9 +2866,46 @@ private:
         env[a] = lv;
       return true;
     }
-    if (!joinHeader(out, it->second, slots->second, state, loc))
-      plan->dirty = true;
-    return false;
+    if (joinHeader(out, it->second, slots->second, state, loc))
+      return false;
+    plan->dirty = true;
+    return explore(out, key, base, slots->second, std::move(state), blk, env,
+                   loc);
+  }
+
+  /// The plan has changed at the header `key`, so this evaluation does not
+  /// count. Goes on from there all the same, with the header opened again as
+  /// the plan has it now: what else is to be learnt behind it is then learnt
+  /// in this round, not in one round each. False: enough of that.
+  bool explore(func::FuncOp out, const LoopPlan::Key &key,
+               const LoopPlan::Key &base, LoopPlan::Slots &slots,
+               SmallVector<LV> state, Block *blk, DenseMap<Value, LV> &env,
+               Location loc) {
+    // Loops in loops settle in rounds: opening the outer one again would
+    // evaluate the inner ones as often each time.
+    constexpr unsigned kMaxExplored = 2;
+    lastLearnt = stats.evaluated;
+    if (++explored[key] > kMaxExplored)
+      return false;
+    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    if (trace)
+      llvm::errs() << "vm-explore "
+                   << llvm::utohexstr(
+                          addrOf(blk->getParentOp()->getLoc()).value_or(0))
+                   << " data " << llvm::utohexstr(base[1]) << ", "
+                   << slots.regs.size() << " registers, " << slots.bytes.size()
+                   << " bytes\n";
+    forgetBehind(key);
+    Header &h = headers[key];
+    retire(std::move(h));
+    h = Header();
+    h.base = base;
+    h.key = key;
+    pathFacts.clear();
+    openHeader(out, h, slots, std::move(state), loc);
+    for (auto [a, lv] : llvm::zip(blk->getArguments(), h.state))
+      env[a] = lv;
+    return true;
   }
 
   static constexpr unsigned kMaxRegBytes = 64;
@@ -2911,23 +3065,27 @@ private:
     for (LV &lv : state)
       if (lv.kind == LV::Val)
         here(lv.v);
-    for (auto *bytes : {&m->bytes})
-      for (auto &[at, byte] : *bytes)
-        here(byte.v);
-    for (auto &[at, byte] : m->globals)
+    auto anew = [&](Byte byte) {
       here(byte.v);
+      return byte;
+    };
+    m->bytes.update(anew);
+    m->globals.update(anew);
     state[arch->memIdx] = LV::memory(m);
     h.state = std::move(state);
   }
 
   /// Another way into a header: a branch to it if the state there covers
-  /// `state`; else notes what differs and returns false.
+  /// `state`; else notes what differs and returns false. A header without a
+  /// block is only compared with.
   bool joinHeader(func::FuncOp out, Header &h, LoopPlan::Slots &slots,
                   ArrayRef<LV> state, Location loc) {
     Block *from = b.getInsertionBlock();
     DominanceInfo dom(out);
     auto there = [&](Value v) {
+      // (A header has its constants made anew.)
       return !v || v.getParentBlock() == h.block ||
+             (!h.block && matchPattern(v, m_Constant())) ||
              dom.dominates(v.getParentBlock(), from);
     };
     const Memory &hm = *h.state[arch->memIdx].mem;
@@ -3035,6 +3193,8 @@ private:
       covered = false, slots.escapedFloor = m.escapedFloor;
     if (!covered)
       return false;
+    if (!h.block)
+      return true;
     cf::BranchOp::create(b, loc, h.block, values);
     h.incoming.push_back(values);
     return true;
@@ -3382,10 +3542,15 @@ private:
   /// `lv` was needed as a constant: the constants merged into it belong into
   /// the keys of the points that merged them.
   void blame(const LV &lv) {
-    if (!plan || plan->dirty || !lv.v)
+    if (!plan || !lv.v)
       return;
+    const Header *first = nullptr; // of those with something new to tell apart
+    typename Header::Arg firstSlot;
+    resume.clear();
     DenseMap<Block *, Header *> byBlock;
     for (auto &[key, h] : headers)
+      byBlock[h.block] = &h;
+    for (Header &h : widened)
       byBlock[h.block] = &h;
     SmallVector<Value> work{lv.v};
     DenseSet<Value> seen;
@@ -3410,11 +3575,55 @@ private:
         continue;
       const auto &slot = h->args[arg.getArgNumber()];
       LoopPlan::Control &c = plan->control[h->base];
+      bool fresh = false;
       if (slot.kind == Header::Arg::Reg)
-        plan->dirty |= c.regs.insert(unsigned(slot.at)).second;
+        fresh |= c.regs.insert(unsigned(slot.at)).second;
       else
         for (unsigned i = 0; i < slot.bytes; ++i)
-          plan->dirty |= c.bytes.insert(slot.at + i).second;
+          fresh |= c.bytes.insert(slot.at + i).second;
+      if (!fresh)
+        continue;
+      plan->dirty = true;
+      static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+      if (trace)
+        llvm::errs() << "vm-blame data " << llvm::utohexstr(h->base[1])
+                     << (slot.kind == Header::Arg::Reg ? " register "
+                                                       : " byte ")
+                     << llvm::utohexstr(uint64_t(slot.at)) << "\n";
+      auto since = [&](const Header &of) {
+        auto it = arrivals.find(of.key);
+        return it == arrivals.end() ? INT_MAX : it->second.front().path;
+      };
+      if (since(*h) != INT_MAX && (!first || since(*h) < since(*first))) {
+        first = h;
+        firstSlot = slot;
+      }
+    }
+    if (!first)
+      return;
+    lastLearnt = stats.evaluated;
+    // The ways into it, now told apart. (Those that have a merged value
+    // there already come again from the others.)
+    const LoopPlan::Key key = first->key;
+    forgetBehind(key);
+    for (Arrival &a : arrivals[key]) {
+      bool constant = true;
+      if (firstSlot.kind == Header::Arg::Reg)
+        constant = constOf(a.state[firstSlot.at]).has_value();
+      else
+        for (unsigned i = 0; i < firstSlot.bytes; ++i)
+          constant &= slotConstant(*a.state[arch->memIdx].mem, firstSlot.at + i)
+                          .has_value();
+      if (!constant)
+        continue;
+      resume.push_back(a);
+      resume.back().path = cameFrom[a.path];
+    }
+    arrivals.erase(key);
+    visited.erase(key);
+    if (auto h = headers.find(key); h != headers.end()) {
+      retire(std::move(h->second));
+      headers.erase(h);
     }
   }
 
@@ -4248,15 +4457,9 @@ private:
           a.mem->addresses != b.mem->addresses ||
           !equalPendingStores(a.mem->pendingStores, b.mem->pendingStores))
         return false;
-      for (auto itA = a.mem->bytes.begin(), itB = b.mem->bytes.begin();
-           itA != a.mem->bytes.end(); ++itA, ++itB)
-        if (itA->first != itB->first || !equalByte(itA->second, itB->second))
-          return false;
-      for (auto itA = a.mem->globals.begin(), itB = b.mem->globals.begin();
-           itA != a.mem->globals.end(); ++itA, ++itB)
-        if (itA->first != itB->first || !equalByte(itA->second, itB->second))
-          return false;
-      return true;
+      auto same = [&](const Byte &x, const Byte &y) { return equalByte(x, y); };
+      return a.mem->bytes.equals(b.mem->bytes, same) &&
+             a.mem->globals.equals(b.mem->globals, same);
     }
     }
     return false;
@@ -4320,14 +4523,16 @@ private:
       auto it = ranges.upper_bound(at);
       return it != ranges.begin() && (--it, at < it->first + it->second);
     };
-    for (const Memory *side : {&t, &f})
-      for (auto &[at, byte] : side->globals) {
-        const Memory &other = side == &t ? f : t;
-        auto there = other.globals.find(at);
-        if (!covered(at) && (there == other.globals.end() ||
-                             !equalByte(byte, there->second)))
-          return false;
-      }
+    for (const Memory *side : {&t, &f}) {
+      const Memory &other = side == &t ? f : t;
+      if (!side->globals.eachNotShared(
+              other.globals, [&](uint64_t at, const Byte &byte) {
+                auto there = other.globals.find(at);
+                return covered(at) || (there != other.globals.end() &&
+                                       equalByte(byte, there->second));
+              }))
+        return false;
+    }
     out.addresses.insert(f.addresses.begin(), f.addresses.end());
     auto valueOn = [&](const Memory &side, uint64_t at,
                        unsigned n) -> std::optional<LV> {
@@ -4391,7 +4596,7 @@ private:
       DenseMap<std::pair<Value, Value>, Value> wholes;
       // Written on one arm only: on the other it is as before both, which is
       // not how it is after them.
-      auto oneArm = [&](const std::pair<const int64_t, Byte> &at, bool inTrue) {
+      auto oneArm = [&](const std::pair<int64_t, Byte> &at, bool inTrue) {
         const auto &[off, byte] = at;
         Byte &out = merged->bytes[off];
         if (!cond || !byte.v || byte.stackOff || containsUntracked(byte.v) ||
@@ -4405,7 +4610,11 @@ private:
       auto itT = t.mem->bytes.begin(), endT = t.mem->bytes.end();
       auto itF = f.mem->bytes.begin(), endF = f.mem->bytes.end();
       while (itT != endT && itF != endF) {
-        if (itT->first < itF->first) {
+        if (itT.sameChunk(itF)) {
+          merged->bytes.appendChunk(itT);
+          itT.skipChunk();
+          itF.skipChunk();
+        } else if (itT->first < itF->first) {
           oneArm(*itT++, true);
         } else if (itF->first < itT->first) {
           oneArm(*itF++, false);
@@ -5606,6 +5815,9 @@ private:
   std::optional<std::pair<uint64_t, SmallVector<LV>>> pendingCall;
   bool evalOp(Operation &op, DenseMap<Value, LV> &env, Frame &frame,
               unsigned depth) {
+    if (learntEnough())
+      return failAt("nothing more to learn for the loop plan", op.getLoc()),
+             false;
     if (++stats.evaluated > opts.maxEvaluated) {
       // Perhaps a loop that is long before it has repeated often, or
       // branches that join again: their paths multiply.
@@ -7987,6 +8199,10 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
             return finish(true);
           if (!unrolled)
             return finish(false);
+          if (trace)
+            llvm::errs() << "vm-unroll " << llvm::utohexstr(addr) << ": "
+                         << stats.evaluated << " ops, stopped: "
+                         << stats.failure << "\n";
         }
         DevirtualizeStats first = stats;
         // Program points are where jumps go to: the code without the tables
