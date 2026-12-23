@@ -831,6 +831,22 @@ Tried and dropped: counting a global that was rewritten with the image's byte as
 
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
+## Speculations without copies (2026-12-22)
+
+80% of the time went into `Speculation`: each try of a branch copied `stats.assumptions` (an entry per byte assumed, tens of thousands with decrypted code) to be able to take back what it added. Now `assumedInOrder` lists the addresses as they come, and a rollback removes the last ones. Same operations, same output:
+
+| function | before | now |
+|---|---|---|
+| hex_digit | 91 s | 16 s |
+| name_hash | 1164 s | 68 s |
+| check_license (refused) | 1645 s | 88 s |
+| op_xorshift | 116 s | 27 s |
+
+Test: `pi_took` in `vm-windows.test` (an assumption of a side that was given up must not stay). The sweep takes as long as before (its functions assume little).
+With that, no function is stopped by time any more. The five left: **check_license (88 s), parse_serial (46 s) and expected_serial (551 s) all at the jump at 0x720000809004** (the bytecode address merged at a header, see the next section), crc32 at the limit of 16,000,000 operations (26 s), mix (42 s; see "Branches that overlap").
+Known gap: a branch on `x >= y` does not decide a value that was made of `x < y` (`CondSubst` knows `!c`, not the opposite comparison).
+Profiling without perf (not permitted here): `LD_PRELOAD=/usr/lib/libprofiler.so CPUPROFILE=file`, gperftools' format is easy to read with `nm`.
+
 ## Values by two conditions (2026-12-22)
 
 hex_digit and check_license stopped at the jump at 0x720000809004: its target had two values, but by `a < k | a == k`, two conditions. In `lib/VM/Devirtualize.cpp`:
@@ -1159,8 +1175,8 @@ Still open, at 600 s: check_license (now after 31 s) and hex_digit (not run agai
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
    enters per virtual instruction (sections of 2026-12-21/22; 21 of 26): mix (a recursion that enters with the handler
-   table filled, "Branches that overlap"), check_license ("Values by two conditions"), and time: name_hash takes
-   19 minutes, expected_serial (evaluates it inline), parse_serial and crc32 do not end in 10.
+   table filled, "Branches that overlap"), check_license, parse_serial and expected_serial (the bytecode address merged at
+   a header, "Values by two conditions"), crc32 (the limit of operations).
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into
    `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64

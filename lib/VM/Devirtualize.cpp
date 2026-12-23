@@ -4962,6 +4962,10 @@ private:
     return true;
   }
 
+  /// The addresses in `stats.assumptions` in the order they came, to take the
+  /// last ones back (there are many, and speculations are frequent).
+  std::vector<uint64_t> assumedInOrder;
+
   /// What was emitted and noted since, to take it back.
   struct Speculation {
     Evaluator &ev;
@@ -4971,13 +4975,13 @@ private:
     std::optional<std::pair<uint64_t, uint64_t>> fetch;
     uint64_t data;
     std::string failure;
-    decltype(DevirtualizeStats::assumptions) assumptions;
+    size_t assumed;
     explicit Speculation(Evaluator &ev)
         : ev(ev), outBlk(ev.b.getInsertionBlock()),
           mark(outBlk->empty() ? nullptr : &outBlk->back()),
           evaluated(ev.stats.evaluated), depth(ev.diamondDepth),
           fetch(ev.lastFetch), data(ev.lastData), failure(ev.failure),
-          assumptions(ev.stats.assumptions) {}
+          assumed(ev.assumedInOrder.size()) {}
     std::nullopt_t rollback() {
       while (!outBlk->empty() && &outBlk->back() != mark) {
         Operation *tail = &outBlk->back();
@@ -4999,7 +5003,9 @@ private:
       ev.lastFetch = fetch;
       ev.lastData = data;
       ev.failure = failure;
-      ev.stats.assumptions = assumptions;
+      for (auto &order = ev.assumedInOrder; order.size() > assumed;
+           order.pop_back())
+        ev.stats.assumptions.erase(order.back());
       ev.diamondDepth = depth;
       return std::nullopt;
     }
@@ -8183,7 +8189,8 @@ private:
           Byte{constant(APInt(8, init[0]), loc), std::nullopt, 0, 0, 0, false});
     }
     for (auto [a, v] : assumed)
-      stats.assumptions.try_emplace(a, v);
+      if (stats.assumptions.try_emplace(a, v).second)
+        assumedInOrder.push_back(a);
     return compose(raw, type, loc);
   }
 

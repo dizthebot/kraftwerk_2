@@ -31,6 +31,8 @@
 //               on its operand stack
 //   pi_le:      the same machine with a branch by two conditions, which each
 //               way uses again for the address of a stack slot, outside
+//   pi_took:    after the same machine, a branch one side of which reads one of
+//               two numbers by the condition and then calls an import
 //   pi_many:    the same machine with twenty virtual branches in a row, whose
 //               ways join again
 //   fa_loop:    a machine whose entry code is told by the function's address
@@ -103,6 +105,8 @@ pi_entry2:
   .quad pi_fetch
 web_end:
   .quad h_web_end
+took_numbers:         // for x >= y (not read), x < y
+  .quad 5, 7
 side_tramp:
   .quad tramp
 side_dispatch:
@@ -589,6 +593,32 @@ pi_le_low:
   pop rsi
   pop rbx
   ret
+
+// x - 1 < y (unsigned) ? y + 7 : y
+.globl pi_took
+.type pi_took, @function
+pi_took:
+  push rbx
+  push rsi
+  sub rsp, 40
+  mov rbx, rcx
+  mov rsi, rdx
+  pi PI_DEC
+  xor ecx, ecx
+  cmp rbx, rsi
+  setb cl
+  jb 2f
+1:
+  mov rax, rsi
+  add rsp, 40
+  pop rsi
+  pop rbx
+  ret
+2:
+  lea r9, [rip + took_numbers]
+  add rsi, qword ptr [r9 + rcx*8]
+  call qword ptr [rip + __kraftwerk_iat]
+  jmp 1b
 
 // Twenty times: x -= x ? 1 : 2;   the ways of each branch join again.
 .altmacro
