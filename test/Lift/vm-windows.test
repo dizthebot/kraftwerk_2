@@ -126,6 +126,13 @@
 # FINDS: vm-loops {{.*}} round 0: 9 headers
 # FINDS: pi_finds: devirtualized 4 virtual instructions
 
+# Of three stores to one slot, the first is dead and not evaluated (the number
+# of operations tells); the second is read by another pointer.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_alias","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=ALIAS
+# ALIAS: ; devirtualized: 5 virtual instructions in 1 interpreter run(s), 0 callee(s) evaluated, 94 operations
+# ALIAS: t1 = rcx + 1;
+# ALIAS: return t1 + rcx;
+
 # The loop plan learns all of it in one evaluation (it goes on from where the
 # plan changed) and checks it in the next ones, not in a round for each header
 # and each value that tells instructions apart. One loop, not one for each
@@ -153,7 +160,10 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# What is unused is erased as the evaluation goes, for large functions; here from
+# the start.
+# RUN: env KRAFTWERK_VM_ERASE_AFTER=0 kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -165,6 +175,7 @@
 # DIFF: PASS win_webj
 # DIFF: PASS pi_le
 # DIFF: PASS pi_le
+# DIFF: PASS win_alias
 # DIFF: PASS pi_took
 # DIFF: PASS pi_sel
 # DIFF: PASS pi_finds

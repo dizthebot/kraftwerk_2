@@ -831,6 +831,25 @@ Tried and dropped: counting a global that was rewritten with the image's byte as
 
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
+## Less to evaluate, less to keep (2026-12-23)
+
+Counted first: 99.5% of what the evaluator emitted was dead at the end of a round (name_hash: 2.1 million operations, 11,000 used), 27% of the operations evaluated were constants, 22% of the stores were overwritten before a read.
+
+- Constants are not evaluated: `valueIn` gives them, `constant` keeps one of each at the start of the function (`isShared`; a rollback stops at them).
+- `computed`: an operation on numbers only gives the number, without cloning, folding and forgetting an operation.
+- `eraseOverwrittenStores(f, based)` also on the lifted code, once for each fragment and for the function: stores by an offset from any value. A load by another base keeps everything before it.
+- `eraseUnused`: at a jump to other code, before the point is entered, what was emitted since the last one and is in nothing that `env` holds goes. `ByteMap::forChanged` skips the memory that is as it was. Values held elsewhere: `kept`, `pathFacts`, conditions in `atomOrder`. Only from 1,000,000 operations on (`KRAFTWERK_VM_ERASE_AFTER`): decisions are made again after it, and small functions got slower.
+
+| function | before | now |
+|---|---|---|
+| name_hash | 57 s, 2.4 GB | 41 s, 1.0 GB |
+| op_xorshift | 28 s | 19 s |
+| hex_digit | 16 s | 14 s |
+| crc32 (refused) | 25 s, 2.2 GB | 24 s, 0.9 GB |
+
+About 10 s of each is the emulation of the loader. The profile is flat now. The evaluator without assertions is 7% faster (tried on its own file; LLVM is built with assertions too, not tried without). Test: `win_alias`, and the difftests of `vm-windows.test` with `KRAFTWERK_VM_ERASE_AFTER=0`.
+parse_serial and check_license still stop at the limit of operations, later (206 and 231 headers). With 200,000,000 operations parse_serial has 257 headers after round 5 (not run to its end), check_license needs more than 14 GB in round 3, and crc32 uses all of them in round 1 with 36 headers. That looks like loops with a constant count being unrolled in the plan too (its table: 256 times 8 steps; not verified). **Next: keep such loops as loops**, once a point was reached often enough with only a counter different.
+
 ## Loops that go on at one of two merged addresses (2026-12-23)
 
 check_license, parse_serial and expected_serial stopped at the jump at 0x720000809004: the bytecode address in a header's argument came in as `c ? A : zext(!c) * B`, so `blame`, which looked for constants, found nothing to put into the keys.

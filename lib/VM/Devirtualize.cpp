@@ -295,6 +295,86 @@ struct LiftedCode {
   std::optional<BinaryImage> writtenImage;
 };
 
+/// Erases stores that are overwritten before anything can read them (a VM
+/// context in a global is written all the time), and what was only computed
+/// for them. By constant addresses, or (`based`) by an offset from any value:
+/// a push of junk and the next one.
+void eraseOverwrittenStores(func::FuncOp fn, bool based = false) {
+  struct Range {
+    Value base; // null: absolute
+    int64_t from, to;
+  };
+  auto rangeOf = [&](Value addr, Type type) -> std::optional<Range> {
+    const unsigned bits = type.isIntOrFloat() ? type.getIntOrFloatBitWidth() : 0;
+    if (!bits || bits % 8)
+      return std::nullopt;
+    const int64_t n = bits / 8;
+    APInt k;
+    uint64_t off = 0;
+    while (Operation *def = addr.getDefiningOp()) {
+      if (matchPattern(addr, m_ConstantInt(&k))) {
+        off += k.getZExtValue();
+        return Range{Value(), int64_t(off), int64_t(off) + n};
+      }
+      if (!based || addr.getType().getIntOrFloatBitWidth() != 64 ||
+          !isa<arith::AddIOp, arith::SubIOp>(def) ||
+          !matchPattern(def->getOperand(1), m_ConstantInt(&k)))
+        break;
+      off += isa<arith::AddIOp>(def) ? k.getZExtValue() : -k.getZExtValue();
+      addr = def->getOperand(0);
+    }
+    if (!based)
+      return std::nullopt;
+    return Range{addr, int64_t(off), int64_t(off) + n};
+  };
+  for (Block &block : fn.getBody()) {
+    // From the last store up: the bytes written after `state` and not read in
+    // between, as long as the states follow each other.
+    std::map<void *, std::set<int64_t>> overwritten; // by the base
+    mach::StoreOp next;
+    for (Operation &op : llvm::make_early_inc_range(llvm::reverse(block))) {
+      auto store = dyn_cast<mach::StoreOp>(op);
+      if (!store) {
+        if (isOpTriviallyDead(&op))
+          op.erase();
+        continue;
+      }
+      Value state = store.getResult();
+      if (!next || next.getMem() != state)
+        overwritten.clear();
+      for (Operation *user : state.getUsers()) {
+        if (user == next)
+          continue;
+        auto load = dyn_cast<mach::LoadOp>(user);
+        auto read = load ? rangeOf(load.getAddr(), load.getType()) : std::nullopt;
+        if (!read) {
+          overwritten.clear();
+          break;
+        }
+        // Another base may be anywhere.
+        void *base = read->base.getAsOpaquePointer();
+        std::set<int64_t> rest = std::move(overwritten[base]);
+        overwritten.clear();
+        rest.erase(rest.lower_bound(read->from), rest.lower_bound(read->to));
+        overwritten[base] = std::move(rest);
+      }
+      auto written = rangeOf(store.getAddr(), store.getValue().getType());
+      bool dead = written.has_value();
+      if (written)
+        for (int64_t at = written->from; at < written->to; ++at)
+          dead &= !overwritten[written->base.getAsOpaquePointer()]
+                       .insert(at)
+                       .second;
+      if (dead) {
+        state.replaceAllUsesWith(store.getMem());
+        store.erase(); // `next` follows the one before now
+        continue;
+      }
+      next = store;
+    }
+  }
+}
+
 /// Lifts a threaded-dispatch handler/fragment on demand, keeping `ret` as
 /// `mach.jump_indirect {kraftwerk.ret}` so VM exit returns can dispatch to
 /// imports, continuations, or the caller's return address. `down`: the
@@ -316,6 +396,7 @@ std::optional<func::FuncOp> liftFragmentNamed(LiftedCode &code,
   pm.addPass(createCSEPass());
   pm.addPass(createCanonicalizerPass());
   (void)pm.run(*f);
+  eraseOverwrittenStores(*f, /*based=*/true);
   return *f;
 }
 
@@ -554,11 +635,19 @@ public:
       lastData = task.data;
       pathFacts = task.facts;
       onPath = task.path;
+      Emitted emitted{task.outBlk};
 
       while (true) {
         pendingSplit = Value();
-        if (std::exchange(task.dispatched, false) && plan &&
-            !enterPoint(out, task.blk, task.env, task.frame)) {
+        const bool dispatched = std::exchange(task.dispatched, false);
+        if (dispatched && stats.evaluated >= eraseAfter())
+          eraseUnused(emitted, task.env);
+        const bool goesOn = !dispatched || !plan ||
+                            enterPoint(out, task.blk, task.env, task.frame);
+        if (dispatched && goesOn)
+          emitted.startAt(b.getInsertionBlock(), arch->memIdx, task.env,
+                          task.blk);
+        if (!goesOn) {
           if (pendingSplit) {
             task.fetch = lastFetch;
             const size_t before = worklist.size();
@@ -635,7 +724,7 @@ public:
         if (auto ret = dyn_cast<func::ReturnOp>(term)) {
           SmallVector<LV> outVals;
           for (Value v : ret.getOperands())
-            outVals.push_back(task.env.lookup(v));
+            outVals.push_back(valueIn(task.env, v));
           if (task.frame.entered)
             emitVMExit(term->getLoc(), task.frame);
           if (!emitReturn(term->getLoc(), outVals)) {
@@ -650,9 +739,9 @@ public:
         if (auto br = dyn_cast<cf::BranchOp>(term)) {
           next = br.getDest();
           for (Value v : br.getDestOperands())
-            nextVals.push_back(task.env.lookup(v));
+            nextVals.push_back(valueIn(task.env, v));
         } else if (auto cbr = dyn_cast<cf::CondBranchOp>(term)) {
-          LV condLV = task.env.lookup(cbr.getCondition());
+          LV condLV = valueIn(task.env, cbr.getCondition());
           auto c = constOf(condLV);
           if (!c && condLV.kind == LV::Val && !containsUntracked(condLV.v) &&
               opts.resolve.proveCondition) {
@@ -665,7 +754,7 @@ public:
             auto ops =
                 taken ? cbr.getTrueDestOperands() : cbr.getFalseDestOperands();
             for (Value v : ops)
-              nextVals.push_back(task.env.lookup(v));
+              nextVals.push_back(valueIn(task.env, v));
           } else {
             Value condVal =
                 (condLV.kind == LV::Val && !containsUntracked(condLV.v))
@@ -768,9 +857,9 @@ public:
             } else if (condVal) {
               SmallVector<LV> tOps, fOps;
               for (Value v : cbr.getTrueDestOperands())
-                tOps.push_back(task.env.lookup(v));
+                tOps.push_back(valueIn(task.env, v));
               for (Value v : cbr.getFalseDestOperands())
-                fOps.push_back(task.env.lookup(v));
+                fOps.push_back(valueIn(task.env, v));
               if (!forkOnCond(cbr.getLoc(), condVal, task, 0,
                               cbr.getTrueDest(), &tOps, cbr.getFalseDest(),
                               &fOps)) {
@@ -785,9 +874,9 @@ public:
             }
           }
         } else if (auto sw = dyn_cast<cf::SwitchOp>(term)) {
-          auto c = constOf(task.env.lookup(sw.getFlag()));
+          auto c = constOf(valueIn(task.env, sw.getFlag()));
           if (!c) {
-            LV flv = task.env.lookup(sw.getFlag());
+            LV flv = valueIn(task.env, sw.getFlag());
             if (flv.kind == LV::Val && !containsUntracked(flv.v)) {
               if (auto tv = matchTwoValued(flv.v, sw.getLoc());
                   tv && tv->cond && !containsUntracked(tv->cond)) {
@@ -817,11 +906,11 @@ public:
             }
           }
           for (Value v : ops)
-            nextVals.push_back(task.env.lookup(v));
+            nextVals.push_back(valueIn(task.env, v));
           if (isDispatch(sw.getFlag()))
             noteDispatch(term, *c, task.frame);
         } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(term)) {
-          LV tgt = task.env.lookup(jmp.getTarget());
+          LV tgt = valueIn(task.env, jmp.getTarget());
           if (tgt.kind == LV::Val && !constOf(tgt) && !containsUntracked(tgt.v) &&
               !matchImportTarget(tgt)) {
             if (auto tv = matchTwoValued(tgt.v, jmp.getLoc());
@@ -837,7 +926,7 @@ public:
           }
           SmallVector<LV> stateVals;
           for (Value v : jmp.getState())
-            stateVals.push_back(task.env.lookup(v));
+            stateVals.push_back(valueIn(task.env, v));
           bool isRet = jmp->hasAttr("kraftwerk.ret");
           if (auto down = jmp->getAttrOfType<BoolAttr>("kraftwerk.down"))
             task.frame.down = down.getValue();
@@ -960,7 +1049,7 @@ public:
       if (auto ret = dyn_cast<func::ReturnOp>(term)) {
         SmallVector<LV> out;
         for (Value v : ret.getOperands())
-          out.push_back(env.lookup(v));
+          out.push_back(valueIn(env, v));
         if (!returns(out, term->getLoc()))
           return std::nullopt;
         if (frame.entered)
@@ -972,9 +1061,9 @@ public:
       if (auto br = dyn_cast<cf::BranchOp>(term)) {
         next = br.getDest();
         for (Value v : br.getDestOperands())
-          nextVals.push_back(env.lookup(v));
+          nextVals.push_back(valueIn(env, v));
       } else if (auto cbr = dyn_cast<cf::CondBranchOp>(term)) {
-        LV condLV = env.lookup(cbr.getCondition());
+        LV condLV = valueIn(env, cbr.getCondition());
         auto c = constOf(condLV);
         if (!c && condLV.kind == LV::Val && !containsUntracked(condLV.v) &&
             opts.resolve.proveCondition) {
@@ -987,7 +1076,7 @@ public:
           auto ops =
               taken ? cbr.getTrueDestOperands() : cbr.getFalseDestOperands();
           for (Value v : ops)
-            nextVals.push_back(env.lookup(v));
+            nextVals.push_back(valueIn(env, v));
         } else {
           Value condVal =
               (condLV.kind == LV::Val && !containsUntracked(condLV.v))
@@ -1025,7 +1114,7 @@ public:
           }
         }
       } else if (auto sw = dyn_cast<cf::SwitchOp>(term)) {
-        auto c = constOf(env.lookup(sw.getFlag()));
+        auto c = constOf(valueIn(env, sw.getFlag()));
         if (!c)
           return fail("a switch on input data", term);
         next = sw.getDefaultDestination();
@@ -1042,14 +1131,14 @@ public:
           }
         }
         for (Value v : ops)
-          nextVals.push_back(env.lookup(v));
+          nextVals.push_back(valueIn(env, v));
         if (isDispatch(sw.getFlag()))
           noteDispatch(term, *c, frame);
       } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(term)) {
-        LV tgt = env.lookup(jmp.getTarget());
+        LV tgt = valueIn(env, jmp.getTarget());
         SmallVector<LV> stateVals;
         for (Value v : jmp.getState())
-          stateVals.push_back(env.lookup(v));
+          stateVals.push_back(valueIn(env, v));
         bool isRet = jmp->hasAttr("kraftwerk.ret");
         if (auto down = jmp->getAttrOfType<BoolAttr>("kraftwerk.down"))
           frame.down = down.getValue();
@@ -1472,8 +1561,7 @@ private:
         if (auto fv = dyn_cast<Value>(folded[0]))
           res = fv;
         else if (auto attr = dyn_cast<Attribute>(folded[0]))
-          res = arith::ConstantOp::create(ev.b, loc, v.getType(),
-                                          cast<TypedAttr>(attr));
+          res = ev.constant(cast<TypedAttr>(attr), loc);
         if (res) {
           ev.forget(c);
           c->erase();
@@ -1633,9 +1721,33 @@ private:
   }
 
   Value constant(const APInt &v, Location loc) {
-    return arith::ConstantOp::create(
-        b, loc, b.getIntegerType(v.getBitWidth()),
-        b.getIntegerAttr(b.getIntegerType(v.getBitWidth()), v));
+    return constant(b.getIntegerAttr(b.getIntegerType(v.getBitWidth()), v),
+                    loc);
+  }
+  /// One for each value, at the start of the function: evaluating would make
+  /// millions, of a few different ones.
+  Value constant(TypedAttr attr, Location loc) const {
+    Value &known = constants[attr];
+    if (!known) {
+      Block *entry = Value(entrySp).getParentBlock();
+      OpBuilder start(entry, entry->begin());
+      known = arith::ConstantOp::create(start, loc, attr.getType(), attr);
+    }
+    return known;
+  }
+  mutable DenseMap<Attribute, Value> constants;
+
+  bool isShared(Operation *op) const {
+    auto c = dyn_cast<arith::ConstantOp>(op);
+    return c && constants.lookup(c.getValue()) == c.getResult();
+  }
+
+  /// What the evaluated code's value `v` is: `env` has it unless it is a
+  /// constant (a quarter of all operations), which is not evaluated.
+  LV valueIn(const DenseMap<Value, LV> &env, Value v) const {
+    if (auto c = v.getDefiningOp<arith::ConstantOp>())
+      return LV::val(constant(c.getValue(), entrySp.getLoc()));
+    return env.lookup(v);
   }
 
   Value makeUntrackedUndef(Type ty, Location loc) {
@@ -2018,6 +2130,7 @@ private:
       expandedIn.erase(gone);
       opaque.erase(gone);
       exclusive.erase(gone);
+      kept.erase(gone);
       freshBlocks.erase(gone);
       threadIds.erase(gone);
     }
@@ -2948,7 +3061,7 @@ private:
                   Frame &frame) {
     SmallVector<LV> state;
     for (Value a : blk->getArguments())
-      state.push_back(env.lookup(a));
+      state.push_back(valueIn(env, a));
     if (state.size() <= arch->memIdx || state[arch->memIdx].kind != LV::Mem ||
         state[arch->spIdx].kind != LV::Stack)
       return true;
@@ -4541,6 +4654,7 @@ private:
           for (Value base : bases)
             if ((out.by = copy.constant(v, base))) {
               out.base = base;
+              kept.insert(base);
               break;
             }
         }
@@ -4978,7 +5092,7 @@ private:
       st.termLoc = ret.getLoc();
       st.vals.clear();
       for (Value v : ret.getOperands())
-        st.vals.push_back(st.senv.lookup(v));
+        st.vals.push_back(valueIn(st.senv, v));
       return;
     }
     if (auto jmp = dyn_cast<mach::JumpIndirectOp>(term)) {
@@ -4990,21 +5104,21 @@ private:
       st.termLoc = jmp.getLoc();
       st.isRet = jmp->hasAttr("kraftwerk.ret");
       st.cut = jmp->hasAttr("kraftwerk.cut");
-      st.target = st.senv.lookup(jmp.getTarget());
+      st.target = valueIn(st.senv, jmp.getTarget());
       st.vals.clear();
       for (Value v : jmp.getState())
-        st.vals.push_back(st.senv.lookup(v));
+        st.vals.push_back(valueIn(st.senv, v));
       return;
     }
     if (auto br = dyn_cast<cf::BranchOp>(term)) {
       st.vals.clear();
       for (Value v : br.getDestOperands())
-        st.vals.push_back(st.senv.lookup(v));
+        st.vals.push_back(valueIn(st.senv, v));
       st.cur = br.getDest();
       return;
     }
     if (auto icbr = dyn_cast<cf::CondBranchOp>(term)) {
-      LV clv = st.senv.lookup(icbr.getCondition());
+      LV clv = valueIn(st.senv, icbr.getCondition());
       auto c = constOf(clv);
       if (!c && clv.kind == LV::Val && !containsUntracked(clv.v) &&
           opts.resolve.proveCondition) {
@@ -5017,7 +5131,7 @@ private:
         auto ops = taken ? icbr.getTrueDestOperands()
                          : icbr.getFalseDestOperands();
         for (Value v : ops)
-          st.vals.push_back(st.senv.lookup(v));
+          st.vals.push_back(valueIn(st.senv, v));
         st.cur = taken ? icbr.getTrueDest() : icbr.getFalseDest();
         return;
       }
@@ -5086,6 +5200,84 @@ private:
   /// last ones back (there are many, and speculations are frequent).
   std::vector<uint64_t> assumedInOrder;
 
+  /// What was emitted since the last jump to other code (all of the block, if
+  /// `last` is null), and the memory as it was there.
+  struct Emitted {
+    Block *block = nullptr;
+    Operation *last = nullptr;
+    MemoryPtr memory;
+    void startAt(Block *now, unsigned memIdx, const DenseMap<Value, LV> &env,
+                 Block *code) {
+      block = now;
+      last = now->empty() ? nullptr : &now->back();
+      memory = env.lookup(code->getArgument(memIdx)).mem;
+    }
+  };
+
+  /// From how many operations on that is worth its time (decisions already
+  /// made are made again after it): memory is short for large functions only.
+  /// KRAFTWERK_VM_ERASE_AFTER: another number, for tests.
+  static uint64_t eraseAfter() {
+    static const uint64_t after = [] {
+      const char *given = getenv("KRAFTWERK_VM_ERASE_AFTER");
+      return given ? strtoull(given, nullptr, 10) : 1'000'000;
+    }();
+    return after;
+  }
+
+  /// At a jump to other code, `env` is all that goes on: erases what was
+  /// emitted for the code before and is in nothing it holds. (99 of 100
+  /// operations; before the point is entered, as that keeps the state.)
+  void eraseUnused(const Emitted &emitted, const DenseMap<Value, LV> &env) {
+    Block *block = b.getInsertionBlock();
+    if (block != emitted.block)
+      return;
+    DenseSet<Value> held;
+    auto hold = [&](Value v) {
+      if (v)
+        held.insert(v);
+    };
+    for (auto &[of, lv] : env) {
+      hold(lv.v);
+      if (!lv.mem)
+        continue;
+      const Memory *before = emitted.memory.get();
+      auto byte = [&](const Byte &one) { hold(one.v); };
+      lv.mem->bytes.forChanged(before ? &before->bytes : nullptr, byte);
+      lv.mem->globals.forChanged(before ? &before->globals : nullptr, byte);
+      for (const PendingStore &ps : lv.mem->pendingStores)
+        hold(ps.addr), hold(ps.val);
+      hold(lv.mem->token);
+    }
+    for (auto &[cond, holds] : pathFacts)
+      hold(cond);
+    hold(stackBitsSym);
+    hold(retAddrSym);
+    bool erased = false;
+    for (Operation *op = block->empty() ? nullptr : &block->back();
+         op && op != emitted.last;) {
+      Operation *before = op->getPrevNode();
+      if (op->use_empty() && !op->hasTrait<OpTrait::IsTerminator>() &&
+          isMemoryEffectFree(op) && !isShared(op) &&
+          llvm::none_of(op->getResults(), [&](Value v) {
+            return held.contains(v) || kept.contains(v) || atomOrder.count(v);
+          })) {
+        if (!std::exchange(erased, true)) {
+          // These have values that are in no operation.
+          argBits.clear();
+          forgetDecisions();
+          forgetAnswers();
+        }
+        forget(op);
+        op->erase();
+      }
+      op = before;
+    }
+    b.setInsertionPointToEnd(block);
+  }
+  /// Values that are known of others, for as long as these are there.
+  DenseSet<Value> kept;
+
   /// What was emitted and noted since, to take it back.
   struct Speculation {
     Evaluator &ev;
@@ -5105,6 +5297,8 @@ private:
     std::nullopt_t rollback() {
       while (!outBlk->empty() && &outBlk->back() != mark) {
         Operation *tail = &outBlk->back();
+        if (ev.isShared(tail)) // these come first
+          break;
         ev.forget(tail);
         for (Value r : tail->getResults()) {
           if (r == ev.stackBitsSym)
@@ -5180,7 +5374,7 @@ private:
     sideT.fetch = savedFetch;
     sideT.data = savedData;
     for (Value v : cbr.getTrueDestOperands())
-      sideT.vals.push_back(env.lookup(v));
+      sideT.vals.push_back(valueIn(env, v));
 
     SideState sideF(cbr.getLoc(), frame);
     sideF.cur = cbr.getFalseDest();
@@ -5188,7 +5382,7 @@ private:
     sideF.fetch = savedFetch;
     sideF.data = savedData;
     for (Value v : cbr.getFalseDestOperands())
-      sideF.vals.push_back(env.lookup(v));
+      sideF.vals.push_back(valueIn(env, v));
 
     ++diamondDepth;
     Block *mergeBlk = nullptr;
@@ -5411,7 +5605,7 @@ private:
         st.vals.clear();
         for (Value v :
              holds ? at.getTrueDestOperands() : at.getFalseDestOperands())
-          st.vals.push_back(st.senv.lookup(v));
+          st.vals.push_back(valueIn(st.senv, v));
         nodes[node].sides[holds ? 0 : 1] = unsigned(nodes.size());
         nodes.emplace_back();
         nodes.back().path = std::move(p);
@@ -5445,7 +5639,7 @@ private:
           st.vals.clear();
           for (Value v :
                *known ? at.getTrueDestOperands() : at.getFalseDestOperands())
-            st.vals.push_back(st.senv.lookup(v));
+            st.vals.push_back(valueIn(st.senv, v));
           return;
         }
         split(node, at, st.splitOn, st);
@@ -6315,6 +6509,89 @@ private:
     llvm::errs() << ") " << def->getAttrDictionary() << " : " << v.getType();
   }
 
+  /// The result of an operation on numbers only (about half of them are):
+  /// without making an operation of it to fold.
+  std::optional<APInt> computed(Operation &op,
+                                const DenseMap<Value, LV> &env) const {
+    if (op.getNumResults() != 1 || op.getNumRegions() || !op.getNumOperands() ||
+        op.getNumOperands() > 8 || !isa<IntegerType>(op.getResult(0).getType()) ||
+        isa<mach::LoadOp>(op))
+      return std::nullopt;
+    SmallVector<APInt, 4> k;
+    for (Value v : op.getOperands()) {
+      APInt one;
+      if (auto c = v.getDefiningOp<arith::ConstantOp>()) {
+        auto attr = dyn_cast<IntegerAttr>(c.getValue());
+        if (!attr)
+          return std::nullopt;
+        one = attr.getValue();
+      } else {
+        auto it = env.find(v);
+        if (it == env.end() || it->second.kind != LV::Val || !it->second.v ||
+            !matchPattern(it->second.v, m_ConstantInt(&one)))
+          return std::nullopt;
+      }
+      k.push_back(std::move(one));
+    }
+    const unsigned w = op.getResult(0).getType().getIntOrFloatBitWidth();
+    if (isa<arith::AddIOp>(op))
+      return k[0] + k[1];
+    if (isa<arith::SubIOp>(op))
+      return k[0] - k[1];
+    if (isa<arith::MulIOp>(op))
+      return k[0] * k[1];
+    if (isa<arith::XOrIOp>(op))
+      return k[0] ^ k[1];
+    if (isa<arith::OrIOp>(op))
+      return k[0] | k[1];
+    if (isa<arith::AndIOp>(op))
+      return k[0] & k[1];
+    if (isa<arith::ShLIOp, arith::ShRUIOp, arith::ShRSIOp>(op)) {
+      if (k[1].uge(w))
+        return std::nullopt;
+      const unsigned n = k[1].getZExtValue();
+      return isa<arith::ShLIOp>(op)   ? k[0].shl(n)
+             : isa<arith::ShRUIOp>(op) ? k[0].lshr(n)
+                                       : k[0].ashr(n);
+    }
+    if (isa<arith::ExtUIOp>(op))
+      return k[0].zext(w);
+    if (isa<arith::ExtSIOp>(op))
+      return k[0].sext(w);
+    if (isa<arith::TruncIOp>(op))
+      return k[0].trunc(w);
+    if (isa<arith::SelectOp>(op))
+      return k[0].isZero() ? k[2] : k[1];
+    if (auto cmp = dyn_cast<arith::CmpIOp>(op))
+      return APInt(1, arith::applyCmpPredicate(cmp.getPredicate(), k[0], k[1]));
+    if (auto slice = dyn_cast<mach::SliceOp>(op))
+      return k[0].extractBits(w, slice.getOffset());
+    if (isa<mach::InsertOp>(op)) { // value, into
+      k[1].insertBits(k[0], cast<mach::InsertOp>(op).getOffset());
+      return k[1];
+    }
+    if (isa<mach::ConcatOp>(op)) {
+      APInt whole(w, 0);
+      unsigned at = 0;
+      for (const APInt &part : k) {
+        whole.insertBits(part, at);
+        at += part.getBitWidth();
+      }
+      return whole;
+    }
+    if (isa<mach::FlagOpOp>(op)) {
+      SmallVector<Attribute, 4> in;
+      for (auto [v, one] : llvm::zip(op.getOperands(), k))
+        in.push_back(IntegerAttr::get(v.getType(), one));
+      SmallVector<OpFoldResult, 1> out;
+      if (succeeded(op.fold(in, out)) && out.size() == 1)
+        if (auto attr = dyn_cast<Attribute>(out[0]))
+          if (auto number = dyn_cast<IntegerAttr>(attr))
+            return number.getValue();
+    }
+    return std::nullopt;
+  }
+
   uint64_t lastTraced = 0;
   /// With KRAFTWERK_VM_TRACE=1: the ops that compute `lv`, which stopped the
   /// evaluation.
@@ -6422,16 +6699,16 @@ private:
     static const bool trace = getenv("KRAFTWERK_VM_TRACE");
     if (!trace)
       return;
-    auto lost = [&](Value v) { return env.lookup(v).kind == LV::None; };
+    auto lost = [&](Value v) { return valueIn(env, v).kind == LV::None; };
     auto st = dyn_cast<mach::StoreOp>(op);
     if (st ? !lost(st.getValue()) &&
-                 !containsUntracked(env.lookup(st.getValue()).v)
+                 !containsUntracked(valueIn(env, st.getValue()).v)
            : llvm::none_of(op.getResults(), lost) ||
                  llvm::any_of(op.getOperands(), lost))
       return;
     llvm::errs() << "vm-lost " << op.getName();
     for (Value o : op.getOperands()) {
-      LV lv = env.lookup(o);
+      LV lv = valueIn(env, o);
       llvm::errs() << " [kind " << int(lv.kind) << " at " << lv.off;
       if (lv.kind == LV::Val)
         llvm::errs() << " " << lv.v;
@@ -6440,7 +6717,7 @@ private:
     // Where the bytes of a load came from: written by nothing, the return
     // address, a stack address (or one of two), a value.
     if (auto ld = dyn_cast<mach::LoadOp>(op)) {
-      LV mem = env.lookup(ld.getMem()), addr = env.lookup(ld.getAddr());
+      LV mem = valueIn(env, ld.getMem()), addr = valueIn(env, ld.getAddr());
       if (mem.kind == LV::Mem && addr.kind == LV::Stack)
         for (unsigned i = 0; i < ld.getType().getIntOrFloatBitWidth() / 8; ++i) {
           auto it = mem.mem->bytes.find(addr.off + i);
@@ -6457,6 +6734,8 @@ private:
   std::optional<std::pair<uint64_t, SmallVector<LV>>> pendingCall;
   bool evalOp(Operation &op, DenseMap<Value, LV> &env, Frame &frame,
               unsigned depth) {
+    if (isa<arith::ConstantOp>(op))
+      return true; // see valueIn
     if (learntEnough())
       return failAt("nothing more to learn for the loop plan", op.getLoc()),
              false;
@@ -6475,12 +6754,16 @@ private:
         llvm::StringRef(getenv("KRAFTWERK_VM_TRACE")) != "stops";
     if (trace)
       if (auto at = addrOf(loc);
-          at && *at != lastTraced && !isa<arith::ConstantOp>(op)) {
+          at && *at != lastTraced) {
         lastTraced = *at;
         llvm::errs() << "vm " << depth << " " << llvm::utohexstr(*at)
                      << (isa<mach::CallOp>(op) ? " call\n" : "\n");
       }
-    auto get = [&](Value v) { return env.lookup(v); };
+    auto get = [&](Value v) { return valueIn(env, v); };
+    if (auto known = computed(op, env)) {
+      env[op.getResult(0)] = LV::val(constant(*known, loc));
+      return true;
+    }
 
     if (auto ld = dyn_cast<mach::LoadOp>(op)) {
       LV mem = get(ld.getMem()), addr = provenConstant(get(ld.getAddr()), loc);
@@ -7564,10 +7847,9 @@ private:
           ok = false;
           break;
         }
-        vals.push_back(arith::ConstantOp::create(
-            b, loc, r.getType(),
-            b.getIntegerAttr(r.getType(), attr.getValue().zextOrTrunc(
-                                              r.getType().getIntOrFloatBitWidth()))));
+        vals.push_back(constant(attr.getValue().zextOrTrunc(
+                                    r.getType().getIntOrFloatBitWidth()),
+                                loc));
       }
       if (ok) {
         for (auto [orig, v] : llvm::zip(op.getResults(), vals))
@@ -7813,9 +8095,13 @@ private:
       out = arith::XOrIOp::create(b, loc, atom, other ? other : lo);
       if (other) {
         exclusive[out] = {atom, lo, hi};
+        kept.insert(hi);
+        kept.insert(lo);
         out = arith::XOrIOp::create(b, loc, out, smallConstant(1, 1, loc));
       }
       exclusive[out] = {atom, hi, lo};
+      kept.insert(hi);
+      kept.insert(lo);
       return out;
     }
     return out = arith::SelectOp::create(b, loc, atom, hi, lo);
@@ -8541,60 +8827,6 @@ struct StripVMPass : PassWrapper<StripVMPass, OperationPass<>> {
 
 namespace {
 
-/// Erases stores to constant addresses that are overwritten before anything
-/// can read them (a VM context in a global is written all the time), and what
-/// was only computed for them.
-void eraseOverwrittenStores(func::FuncOp fn) {
-  auto rangeOf = [](Value addr, Type type)
-      -> std::optional<std::pair<uint64_t, uint64_t>> {
-    APInt at;
-    const unsigned bits = type.isIntOrFloat() ? type.getIntOrFloatBitWidth() : 0;
-    if (!bits || bits % 8 || !matchPattern(addr, m_ConstantInt(&at)))
-      return std::nullopt;
-    return std::make_pair(at.getZExtValue(), at.getZExtValue() + bits / 8);
-  };
-  for (Block &block : fn.getBody()) {
-    // From the last store up: the bytes written after `state` and not read in
-    // between, as long as the states follow each other.
-    std::set<uint64_t> overwritten;
-    mach::StoreOp next;
-    for (Operation &op : llvm::make_early_inc_range(llvm::reverse(block))) {
-      auto store = dyn_cast<mach::StoreOp>(op);
-      if (!store) {
-        if (isOpTriviallyDead(&op))
-          op.erase();
-        continue;
-      }
-      Value state = store.getResult();
-      if (!next || next.getMem() != state)
-        overwritten.clear();
-      for (Operation *user : state.getUsers()) {
-        if (user == next)
-          continue;
-        auto load = dyn_cast<mach::LoadOp>(user);
-        auto read = load ? rangeOf(load.getAddr(), load.getType()) : std::nullopt;
-        if (!read) {
-          overwritten.clear();
-          break;
-        }
-        overwritten.erase(overwritten.lower_bound(read->first),
-                          overwritten.lower_bound(read->second));
-      }
-      auto written = rangeOf(store.getAddr(), store.getValue().getType());
-      bool dead = written.has_value();
-      if (written)
-        for (uint64_t at = written->first; at < written->second; ++at)
-          dead &= !overwritten.insert(at).second;
-      if (dead) {
-        state.replaceAllUsesWith(store.getMem());
-        store.erase(); // `next` follows the one before now
-        continue;
-      }
-      next = store;
-    }
-  }
-}
-
 /// Erases `rdtsc` whose result nothing uses (junk between handlers, seeds
 /// of decisions that turned out constant): reading the counter changes no
 /// state.
@@ -8808,6 +9040,7 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
     pm.addPass(createCSEPass());
     pm.addPass(createCanonicalizerPass());
     (void)pm.run(workFn);
+    eraseOverwrittenStores(workFn, /*based=*/true);
   }
 
   // Exact first; then, if allowed, with writable memory read before it is

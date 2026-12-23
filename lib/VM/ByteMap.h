@@ -122,6 +122,22 @@ public:
     return chunk.entries[e].second;
   }
 
+  /// Calls `fn` for the values in chunks that `before` does not share.
+  template <typename Fn> void forChanged(const ByteMap *before, Fn fn) const {
+    size_t other = 0;
+    for (const ChunkPtr &c : chunks) {
+      if (before) {
+        while (other < before->chunks.size() &&
+               before->chunks[other]->id < c->id)
+          ++other;
+        if (other < before->chunks.size() && before->chunks[other] == c)
+          continue;
+      }
+      for (const value_type &e : c->entries)
+        fn(e.second);
+    }
+  }
+
   size_t erase(K key) {
     const_iterator it = find(key);
     if (it == end())

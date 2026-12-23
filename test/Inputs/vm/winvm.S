@@ -22,6 +22,8 @@
 //   win_web, win_webj: a handler with six branches on input data, one behind
 //               the other, whose ways all meet at one block, or through jumps
 //               at one address; each adds another number to y
+//   win_alias:  a handler writes a stack slot three times; what it wrote second
+//               is read before the third, by another pointer
 //   vm_rt:      native code calls a helper in another section (a protector's
 //               runtime) after the virtual machine ran
 //   pi_sum:     a machine entered for each virtual instruction (`push op;
@@ -48,7 +50,7 @@
 .balign 8
 handlers:
   .quad h_x, h_y, h_add, h_exit, h_err, h_lock, h_tramp, h_go, h_heap, h_tls
-  .quad h_same, h_owner, h_back, h_side, h_web, h_webj
+  .quad h_same, h_owner, h_back, h_side, h_web, h_webj, h_alias
 code_err:   .byte 0, 1, 4, 2, 3
 code_heap:  .byte 0, 1, 6, 8, 7, 2, 3
 code_tls:   .byte 0, 1, 9, 2, 3
@@ -58,6 +60,7 @@ code_back:  .byte 0, 1, 12, 2, 3
 code_side:  .byte 0, 1, 6, 13, 2, 3
 code_web:   .byte 14, 0, 1, 2, 3
 code_webj:  .byte 15, 0, 1, 2, 3
+code_alias: .byte 16, 0, 1, 2, 3
 code_lock:  .byte 0, 1, 5, 2, 3
 code_tramp: .byte 0, 1, 6, 7, 2, 3
 code_plain: .byte 0, 1, 2, 3
@@ -212,6 +215,7 @@ program win_back, code_back
 program win_side, code_side
 program win_web, code_web
 program win_webj, code_webj
+program win_alias, code_alias
 
 dispatch:
   movzx eax, byte ptr [r11]
@@ -370,6 +374,19 @@ h_side:
   jmp qword ptr [rip + side_tramp]
 1:
   jmp qword ptr [rip + side_dispatch]
+
+// y = x + 1
+h_alias:
+  lea r10, [rip + context]
+  mov r9, qword ptr [r10 + c_vsp] // rsp + 128
+  mov rcx, qword ptr [r10 + c_x]
+  mov qword ptr [rsp + 120], r11
+  mov qword ptr [rsp + 120], rcx
+  mov rdx, qword ptr [r9 - 8]
+  mov qword ptr [rsp + 120], r10
+  inc rdx
+  mov qword ptr [r10 + c_y], rdx
+  jmp dispatch
 
 // Adds to y the number of the lowest set bit of x among six, else 7.
 .macro web_ways name, to:vararg
