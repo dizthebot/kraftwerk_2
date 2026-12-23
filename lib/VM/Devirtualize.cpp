@@ -3879,6 +3879,38 @@ private:
     return v;
   }
 
+  /// The slots of the address in the image that the byte at `off` is of, on a
+  /// way into `key`. The ways met so far may differ in its lowest bytes only
+  /// (the next instruction of a machine); by these alone, others that are
+  /// 64 KB apart would be one.
+  SmallVector<int64_t> addressAround(const LoopPlan::Key &key, int64_t off) {
+    SmallVector<int64_t> out;
+    auto it = arrivals.find(key);
+    if (it == arrivals.end())
+      return out;
+    for (Arrival &a : it->second) {
+      const Memory &m = *a.state[arch->memIdx].mem;
+      const Byte *now = slotByte(m, off);
+      APInt k;
+      if (!now || !now->v || now->stackOff ||
+          !matchPattern(now->v, m_ConstantInt(&k)) ||
+          k.getBitWidth() != arch->pointerBytes * 8u ||
+          image.mappedBytes(k.getZExtValue(), 1).empty())
+        continue;
+      const int64_t start = off - int64_t(now->idx);
+      for (unsigned i = 0; i < arch->pointerBytes; ++i) {
+        const Byte *other = slotByte(m, start + i);
+        if (!other || other->v != now->v || other->idx != i)
+          break;
+        out.push_back(start + i);
+      }
+      if (out.size() == arch->pointerBytes)
+        return out;
+      out.clear();
+    }
+    return out;
+  }
+
   /// `lv` was needed as a constant: the constants merged into it belong into
   /// the keys of the points that merged them.
   void blame(const LV &lv) {
@@ -3917,11 +3949,15 @@ private:
       const auto &slot = h->args[arg.getArgNumber()];
       LoopPlan::Control &c = plan->control[h->base];
       bool fresh = false;
+      const size_t had = c.bytes.size();
       if (slot.kind == Header::Arg::Reg)
         fresh |= c.regs.insert(unsigned(slot.at)).second;
       else
-        for (unsigned i = 0; i < slot.bytes; ++i)
+        for (unsigned i = 0; i < slot.bytes; ++i) {
           fresh |= c.bytes.insert(slot.at + i).second;
+          for (int64_t off : addressAround(h->key, slot.at + i))
+            fresh |= c.bytes.insert(off).second;
+        }
       if (!fresh)
         continue;
       plan->dirty = true;
@@ -3930,7 +3966,8 @@ private:
         llvm::errs() << "vm-blame data " << llvm::utohexstr(h->base[1])
                      << (slot.kind == Header::Arg::Reg ? " register "
                                                        : " byte ")
-                     << llvm::utohexstr(uint64_t(slot.at)) << "\n";
+                     << llvm::utohexstr(uint64_t(slot.at)) << ", "
+                     << c.bytes.size() - had << " bytes more\n";
       auto since = [&](const Header &of) {
         auto it = arrivals.find(of.key);
         return it == arrivals.end() ? INT_MAX : it->second.front().path;
@@ -6739,10 +6776,12 @@ private:
     if (learntEnough())
       return failAt("nothing more to learn for the loop plan", op.getLoc()),
              false;
-    if (++stats.evaluated > opts.maxEvaluated) {
+    if (++stats.evaluated >
+        (plan ? opts.maxEvaluated
+              : std::min(opts.maxUnrolled, opts.maxEvaluated))) {
       // Perhaps a loop that is long before it has repeated often, or
       // branches that join again: their paths multiply.
-      unrolled |= mostSplits >= 3 || splits >= 8;
+      unrolled |= mostSplits >= 3 || splits >= 8 || lastData != 0;
       return fail("the evaluation budget ran out"), false;
     }
     Location loc = op.getLoc();
@@ -9089,6 +9128,11 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
                      unsigned depth) {
         // `f` is kept until the result is known to hold.
         func::FuncOp result;
+        DevirtualizeOptions limits = options;
+        // For tests: other limits to begin with.
+        if (const char *given = getenv("KRAFTWERK_VM_EVALUATED"))
+          limits.maxUnrolled = limits.maxEvaluated =
+              std::max(1ull, strtoull(given, nullptr, 10));
         auto once = [&](func::FuncOp from, LoopPlan *plan, bool &unrolled) {
           stats = DevirtualizeStats();
           if (result)
@@ -9096,7 +9140,7 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           result = cast<func::FuncOp>(OpBuilder::atBlockEnd(tmpMod->getBody())
                                           .clone(*from.getOperation()));
           result.setName(f.getName());
-          return succeeded(attempt(result, image, options, stats, arch, addr,
+          return succeeded(attempt(result, image, limits, stats, arch, addr,
                                    assume, flat, code, plan, unrolled));
         };
         auto finish = [&](bool done) {
@@ -9139,12 +9183,18 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           plan = *given;
         bool everything = false; // what calls of itself do: from everything
                                  // down, instead of from nothing up
+        uint64_t inRounds = 0; // operations
         constexpr unsigned kMaxRounds = 64;
         for (unsigned round = 0; round < kMaxRounds; ++round) {
           plan.dirty = false;
           plan.recursive.clear();
           plan.calledItself = false;
           bool done = once(source, &plan, unrolled);
+          inRounds += stats.evaluated;
+          if (stats.evaluated > limits.maxEvaluated)
+            limits.maxEvaluated = std::max(
+                limits.maxEvaluated,
+                std::min(2 * limits.maxEvaluated, options.maxRound));
           if (trace)
             llvm::errs() << "vm-loops " << llvm::utohexstr(addr) << " round "
                          << round << ": " << plan.headers.size()
@@ -9232,6 +9282,10 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
             return finish(true);
           if (!plan.dirty)
             break;
+          if (inRounds > options.maxAllRounds) {
+            stats.failure = "the evaluation budget of all rounds ran out";
+            break;
+          }
           if (round + 1 == kMaxRounds)
             stats.failure = llvm::formatv("the loop plan does not settle in {0} "
                                           "rounds ({1} headers)",

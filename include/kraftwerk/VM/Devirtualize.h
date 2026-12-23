@@ -45,7 +45,15 @@ struct DevirtualizeOptions {
   /// How callees (the interpreter) are lifted: resolution of their jump
   /// tables (the handler dispatch) with these options.
   x86::ResolveOptions resolve;
-  unsigned maxEvaluated = 16'000'000; // IR operations, all frames together
+  // IR operations, all frames together. First loops are unrolled, which is
+  // over soon where it works (the longest seen: 7.5 million).
+  uint64_t maxUnrolled = 8'000'000;
+  // Then they are kept, in rounds: of the first one. A round that runs out has
+  // learnt little for its time, so the next one gets twice as many, up to
+  // `maxRound` (more need more than 14 GB for some functions).
+  uint64_t maxEvaluated = 16'000'000;
+  uint64_t maxRound = 128'000'000;
+  uint64_t maxAllRounds = 600'000'000;
   unsigned maxDepth = 8;             // nested calls evaluated inline
   /// If the exact evaluation fails, retry with writable memory that is
   /// read before it is written holding its initial (image) value; each

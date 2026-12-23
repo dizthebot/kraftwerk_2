@@ -125,6 +125,23 @@
 # RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=FINDS
 # FINDS: vm-loops {{.*}} round 0: 9 headers
 # FINDS: pi_finds: devirtualized 4 virtual instructions
+# Where it is in a list tells the ways apart by the whole address: by the lowest
+# byte alone, in which the first ones differ, those 64 KB apart would be one.
+# RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_walks --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=WALKS
+# WALKS: vm-blame data {{.*}} byte {{.*}}, 8 bytes more
+# WALKS-NOT: byte {{.*}}, 1 bytes more
+# WALKS: vm-loops {{.*}} round 0: 8 headers
+# WALKS: pi_walks: devirtualized 4 virtual instructions
+
+# A round that runs out of operations is followed by one with twice as many, also
+# if the attempt to unroll everything ran out before it met many branches.
+# RUN: env KRAFTWERK_VM_EVALUATED=2000 KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=GROWS
+# GROWS: vm-unroll {{.*}}: 2001 ops, stopped: the evaluation budget ran out
+# GROWS: round 0: {{.*}}, 2001 ops
+# GROWS: round 1: {{.*}}, 3344 ops
+# GROWS: pi_finds: devirtualized 4 virtual instructions
+# RUN: env KRAFTWERK_VM_EVALUATED=1000 kraftwerk-lift %t.exe --func=pi_deep --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=FEW
+# FEW: pi_deep: devirtualized
 
 # Of three stores to one slot, the first is dead and not evaluated (the number
 # of operations tells); the second is read by another pointer.
@@ -160,10 +177,10 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_walks:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # What is unused is erased as the evaluation goes, for large functions; here from
 # the start.
-# RUN: env KRAFTWERK_VM_ERASE_AFTER=0 kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: env KRAFTWERK_VM_ERASE_AFTER=0 kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_walks:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -176,6 +193,7 @@
 # DIFF: PASS pi_le
 # DIFF: PASS pi_le
 # DIFF: PASS win_alias
+# DIFF: PASS pi_walks
 # DIFF: PASS pi_took
 # DIFF: PASS pi_sel
 # DIFF: PASS pi_finds

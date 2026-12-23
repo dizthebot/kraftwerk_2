@@ -831,6 +831,16 @@ Tried and dropped: counting a global that was rewritten with the image's byte as
 
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
+## The whole address, and limits that grow (2026-12-23)
+
+`kLiftFormat` is 39. crc32 devirtualizes (22 of 26; 11 virtual instructions, about 6 minutes, difftest passes with `:str,8`). It was no table loop, as guessed below: the bytecode is entries of 12 bytes, thousands of them, read through a pointer in the frame.
+
+- **What tells ways apart is the whole address** (`addressAround`, used by `blame`): only the bytes in which the first ways met differ were taken, for a bytecode pointer the lowest one or two. Entries 64 KB apart then were one point, wrongly merged, and all behind it was evaluated again. Test: `pi_walks`.
+- **Limits**: `maxUnrolled` (8 million) for the attempt that unrolls, after which the loop plan always gets its turn if there is a virtual machine (before: only after 8 branches). The rounds start with `maxEvaluated` (16 million); one that runs out doubles it for the next, up to `maxRound` (128 million; parse_serial ran out of 14 GB with 256) and `maxAllRounds` (600 million, about what 34 rounds took before) in total. `KRAFTWERK_VM_EVALUATED` sets the first two, for tests.
+- **Without assertions**: `~/llvm/23.1.6/install-noassert` (build tree `build-noassert`, otherwise as `install-full`), used by Kraftwerk's tree `build-fast`: 8 to 10% faster, same output, same sweep and difftests. Kraftwerk's own assertions follow LLVM's setting. Use `build-fast` for real work and measurements, `build` and `build-full` (with assertions) for the tests.
+
+check_license no longer runs out: its plan settles with 334 headers and it stops at an unresolved jump at 0x1403c5f1a, the next thing to look at. expected_serial (41 minutes): its plan settles too; it stops at a recursive function that does not devirtualize ("no interpreter run" with the callee). parse_serial had 226 headers after 11 rounds.
+
 ## Less to evaluate, less to keep (2026-12-23)
 
 Counted first: 99.5% of what the evaluator emitted was dead at the end of a round (name_hash: 2.1 million operations, 11,000 used), 27% of the operations evaluated were constants, 22% of the stores were overwritten before a read.
@@ -848,7 +858,7 @@ Counted first: 99.5% of what the evaluator emitted was dead at the end of a roun
 | crc32 (refused) | 25 s, 2.2 GB | 24 s, 0.9 GB |
 
 About 10 s of each is the emulation of the loader. The profile is flat now. The evaluator without assertions is 7% faster (tried on its own file; LLVM is built with assertions too, not tried without). Test: `win_alias`, and the difftests of `vm-windows.test` with `KRAFTWERK_VM_ERASE_AFTER=0`.
-parse_serial and check_license still stop at the limit of operations, later (206 and 231 headers). With 200,000,000 operations parse_serial has 257 headers after round 5 (not run to its end), check_license needs more than 14 GB in round 3, and crc32 uses all of them in round 1 with 36 headers. That looks like loops with a constant count being unrolled in the plan too (its table: 256 times 8 steps; not verified). **Next: keep such loops as loops**, once a point was reached often enough with only a counter different.
+parse_serial and check_license still stop at the limit of operations, later (206 and 231 headers). With 200,000,000 operations parse_serial has 257 headers after round 5 (not run to its end), check_license needs more than 14 GB in round 3, and crc32 uses all of them in round 1 with 36 headers. (Solved since, see above.)
 
 ## Loops that go on at one of two merged addresses (2026-12-23)
 
