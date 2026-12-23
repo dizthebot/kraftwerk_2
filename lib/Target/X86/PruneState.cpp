@@ -14,6 +14,8 @@
 //   An operand stays if the code needs the register's value after the call:
 //   then the callee does hand it back (a compiler that sees the whole
 //   program keeps values in volatile registers its callees do not touch).
+//   So do those the callee is seen to read against the convention
+//   (`kraftwerk.reads`, `kraftwerk.carries`, see SavedChanges.cpp).
 // - jump_indirect through a fixed address (a tail call, see
 //   PromoteStack.cpp): like a call's operands, since the target returns to
 //   this function's caller.
@@ -183,6 +185,27 @@ struct TailCallsPass
 /// The values something needs under a convention: what reaches a return's or
 /// a call's live state, a branch condition, or an operation with an effect.
 /// A call's result needs the register's value before the call as well.
+/// `live`, and the registers the callee of `op` is seen to read.
+static llvm::BitVector withReads(Operation *op, llvm::BitVector live) {
+  if (auto reads = op->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.reads"))
+    for (int32_t i : reads.asArrayRef())
+      if (unsigned(i) < live.size())
+        live.set(unsigned(i));
+  return live;
+}
+
+/// The registers result `i` of `call` comes from, besides itself.
+static void forCarried(mach::CallOp call, unsigned i,
+                       llvm::function_ref<void(unsigned)> with) {
+  auto carries = call->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.carries");
+  if (!carries)
+    return;
+  ArrayRef<int32_t> pairs = carries.asArrayRef();
+  for (size_t p = 0; p + 1 < pairs.size(); p += 2)
+    if (unsigned(pairs[p]) == i && unsigned(pairs[p + 1]) < call.getArgs().size())
+      with(unsigned(pairs[p + 1]));
+}
+
 class NeededValues {
 public:
   NeededValues(func::FuncOp fn, const llvm::BitVector &liveAtReturn,
@@ -197,7 +220,8 @@ public:
         state(ret.getOperands(), &liveAtReturn);
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
         need(call.getTarget());
-        state(call.getArgs(), &liveAtCall);
+        llvm::BitVector live = withReads(call, liveAtCall);
+        state(call.getArgs(), &live);
       } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
         llvm::BitVector forwarded(op->getNumOperands());
         for (unsigned s = 0; s < op->getNumSuccessors(); ++s) {
@@ -234,9 +258,11 @@ private:
       return;
     }
     Operation *op = v.getDefiningOp();
-    if (auto call = dyn_cast<mach::CallOp>(op))
-      need(call.getArgs()[cast<OpResult>(v).getResultNumber()]);
-    else
+    if (auto call = dyn_cast<mach::CallOp>(op)) {
+      const unsigned i = cast<OpResult>(v).getResultNumber();
+      need(call.getArgs()[i]);
+      forCarried(call, i, [&](unsigned from) { need(call.getArgs()[from]); });
+    } else
       for (Value o : op->getOperands())
         need(o);
   }
@@ -328,10 +354,12 @@ struct PruneStatePass
       if (auto ret = dyn_cast<func::ReturnOp>(op)) {
         undefize(ret, 0, liveAtReturn);
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
-        llvm::BitVector live = liveAtCall;
+        llvm::BitVector live = withReads(call, liveAtCall);
         for (unsigned i = 0; i < n; ++i)
-          if (needed.contains(call.getResult(i)))
+          if (needed.contains(call.getResult(i))) {
             live.set(i);
+            forCarried(call, i, [&](unsigned from) { live.set(from); });
+          }
         // What it does with a register it changes is not known.
         if (auto changes =
                 call->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.changes"))
@@ -344,7 +372,8 @@ struct PruneStatePass
         bool tailCall = matchPattern(t, m_Constant()) ||
                         (ld && matchPattern(ld.getAddr(), m_Constant()));
         if (tailCall)
-          undefize(jmp, jmp.getState().getBeginOperandIndex(), liveAtCall);
+          undefize(jmp, jmp.getState().getBeginOperandIndex(),
+                   withReads(jmp, liveAtCall));
       }
     });
   }

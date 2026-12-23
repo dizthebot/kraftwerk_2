@@ -31,6 +31,13 @@ struct CallSummary {
   bool returnsPair = false;
   unsigned returnsFP = 0; // float (32) or double (64) in xmm0, if not rax
   bool complete = false;  // trustworthy: lifted without gaps, convention kept
+  /// x86: the general-purpose registers (bit i: state value i) it reads
+  /// although they pass no argument, if that is all that keeps it from being
+  /// complete: a helper with instructions of its caller. Callers pass them
+  /// behind the arguments.
+  uint32_t alsoReads = 0;
+  /// Everything it reads is known.
+  bool argumentsKnown() const { return complete || alsoReads; }
   /// A variadic function (SysV va_start save area): intArgs and fpArgs are
   /// the named arguments; a caller passes more (the GPRs it sets, al
   /// vector registers).

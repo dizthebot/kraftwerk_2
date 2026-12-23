@@ -1,5 +1,6 @@
 # With a convention, calls keep the callee-saved registers, unless the callee
-# is seen to change one (markSavedChanges).
+# is seen to change one (markSavedChanges). What it reads that passes no
+# argument is passed on, too.
 # RUN: clang -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/saved-changes.s -o %t
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"moved","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=MOVED
 # MOVED: uint64_t moved()
@@ -10,6 +11,36 @@
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"kept","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=KEPT
 # KEPT: ret = keeps(rdi, rsi);
 # KEPT: return ret + rdi;
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=50 --func=moved --func=kept 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-lift %t --func=stores --resolve --abi=sysv --emit=mach | FileCheck %s --check-prefix=READS
+# READS: mach.call {{.*}}kraftwerk.reads = array<i32: 10>
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"stores","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=SHOWN
+# SHOWN: put_r10(rdi, rsi + 5);
+# RUN: kraftwerk-lift %t --func=hands --resolve --abi=sysv --emit=mach | FileCheck %s --check-prefix=CARRIES
+# CARRIES: mach.call {{.*}}kraftwerk.carries = array<i32: 9, 10
+# RUN: kraftwerk-lift %t --func=plain --resolve --abi=sysv --emit=mach | FileCheck %s --check-prefix=PLAIN
+# PLAIN: mach.call
+# PLAIN-NOT: kraftwerk.reads
+# RUN: kraftwerk-lift %t --func=around --resolve --abi=sysv --emit=mach | FileCheck %s --check-prefix=AROUND
+# AROUND: mach.call
+# AROUND-NOT: kraftwerk.changes
+# RUN: kraftwerk-lift %t --func=swapped --resolve --abi=sysv --emit=mach | FileCheck %s --check-prefix=SWAPPED
+# SWAPPED: mach.call {{.*}}kraftwerk.changes = array<i32: 3>
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"branches","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=BRANCHES
+# BRANCHES: zf_after = zf_after_is_zero();
+# BRANCHES: = zf_after ? 0xde : 0x6f;
+# BRANCHES: return zf_after ? 2 : 1;
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"through","view":"c","abi":"sysv","resolve":true}' | FileCheck %s --check-prefix=THROUGH
+# THROUGH: get_rcx(
+# THROUGH: rcx_after = rcx_after_get_rcx();
+# THROUGH: rcx_after)()
+# THROUGH: = 0x14d;
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --bridge-calls --trials=50 --func=moved --func=kept --func=stores:ptr,any --func=hands --func=jumps:ptr,any --func=plain --func=around --func=swapped --func=branches:ptr 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS moved (50 trials)
 # DIFF: PASS kept (50 trials)
+# DIFF: PASS stores (50 trials)
+# DIFF: PASS hands (50 trials)
+# DIFF: PASS jumps (50 trials)
+# DIFF: PASS plain (50 trials)
+# DIFF: PASS around (50 trials)
+# DIFF: PASS swapped (50 trials)
+# DIFF: PASS branches (50 trials)

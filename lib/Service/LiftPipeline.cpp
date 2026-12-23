@@ -512,6 +512,7 @@ struct CSignature {
   std::vector<std::pair<std::string, CType>> stackParamTypes;
   bool complete = true;
   std::string reason;
+  uint32_t alsoReads = 0; // see CallSummary
   /// The function's own prototype, if it has one (mangling, headers).
   std::string prototype;
   /// With a prototype: name and C type per parameter (parallel to params;
@@ -2037,7 +2038,26 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   };
   auto pushCallInputs = [&](Operation *callOp, Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
-    const bool complete = s && s->complete;
+    const bool complete = s && s->argumentsKnown();
+    // What it reads against the convention.
+    if (s)
+      for (unsigned i = 0; i < arch->numGPRs && i < 32; ++i)
+        if (s->alsoReads >> i & 1)
+          push(state[i]);
+    if (callOp) {
+      // (`push rax` to make room counts as a read there; a summary knows
+      // better.)
+      if (auto reads = callOp->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.reads");
+          reads && !complete)
+        for (int32_t i : reads.asArrayRef())
+          if (unsigned(i) < arch->numGPRs)
+            push(state[i]);
+      if (auto carries = callOp->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.carries"))
+        for (size_t p = 0; p + 1 < size_t(carries.size()); p += 2)
+          if (unsigned(carries[p + 1]) < arch->numGPRs &&
+              !callOp->getResult(carries[p]).use_empty())
+            push(state[carries[p + 1]]);
+    }
     // Its stack arguments (and Win64 home space) from the call's rsp;
     // without a complete summary anything above it.
     // Apple arm64: a variadic callee's extra arguments are the 8-byte
@@ -2518,6 +2538,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   auto defaultCw = [&](unsigned i) {
     return arch->arch == common::Arch::X86_32 && i == 8;
   };
+  const bool onlyReads = sig.complete && arch->arch == common::Arch::X86_64;
+  bool allGPRs = true;
   for (unsigned i = 0; i < kNumStateValues; ++i)
     if (used.test(i) && !taken.test(i) && i != kMemIdx &&
         !(i == rsp && sig.ownStack) && !(special(0) == i && sig.fsGlobal) &&
@@ -2525,9 +2547,16 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       sig.params.push_back(i);
       // i386 fastcall (ecx, edx) and thiscall (ecx) pass arguments there.
       bool regArg = arch->arch == common::Arch::X86_32 && (i == 1 || i == 2);
-      if (i != rsp && !regArg)
+      if (i != rsp && !regArg) {
         incomplete("reads " + valueName(i) + " on entry");
+        if (i < arch->numGPRs)
+          sig.alsoReads |= 1u << i;
+        else
+          allGPRs = false;
+      }
     }
+  if (!onlyReads || !allGPRs)
+    sig.alsoReads = 0;
 
   // 4. The function's own prototype (its C++ mangling, or a C name from the
   // platform headers) is what its callers rely on: it decides the argument
@@ -2889,14 +2918,27 @@ static bool preservesReturnReg(llvm::StringRef name) {
 /// result register it leaves, xmm0 after a function returning in rax): what
 /// the callee's own calls left there, unknown. Poison lets LLVM drop junk
 /// built on it, but a value that reaches memory or the return would print as
-/// a made-up constant (poison folds to 0): such a value becomes an opaque
+/// a made-up constant (poison folds to 0), and for one that decides a branch
+/// (also an address, a divisor or the target of a call) LLVM would pick a side
+/// and drop the code on the other. Such a value becomes an opaque
 /// `<reg>_after_<callee>()` instead, one per call (inaccessible memory only,
 /// so neither merged nor in the way of other folds). Null if not observable.
 static llvm::Value *clobberedAfterCall(llvm::IRBuilder<> &b, llvm::ExtractValueInst *ev,
                                        const common::ArchInfo &arch, llvm::StringRef callee) {
   if (ev->use_empty() || !ev->getType()->isIntegerTy())
     return nullptr;
-  // Observable: reaches a store's value or a return through arithmetic.
+  // Observable: reaches a store, a return, a branch, an address, a divisor or
+  // the target of a call through arithmetic.
+  auto isCallTarget = [](llvm::User *u, llvm::Value *v) {
+    auto *c = llvm::dyn_cast<llvm::CallBase>(u);
+    if (!c)
+      return false;
+    llvm::Function *f = c->getCalledFunction();
+    return c->getCalledOperand() == v ||
+           (f && c->arg_size() && c->getArgOperand(0) == v &&
+            (f->getName().starts_with("__kraftwerk_call") ||
+             f->getName().starts_with("__kraftwerk_jump_indirect")));
+  };
   llvm::SmallVector<std::pair<llvm::Value *, unsigned>, 16> work{{ev, 0}};
   llvm::SmallPtrSet<llvm::Value *, 32> seen;
   bool observable = false;
@@ -2905,12 +2947,13 @@ static llvm::Value *clobberedAfterCall(llvm::IRBuilder<> &b, llvm::ExtractValueI
     if (!seen.insert(v).second || depth > 8)
       continue;
     for (llvm::User *u : v->users()) {
-      if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u)) {
-        if (st->getValueOperand() == v)
-          observable = true;
-      } else if (llvm::isa<llvm::ReturnInst>(u)) {
+      auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(u);
+      if (llvm::isa<llvm::StoreInst, llvm::LoadInst>(u) ||
+          llvm::cast<llvm::Instruction>(u)->isTerminator() ||
+          (bin && bin->isIntDivRem() && bin->getOperand(1) == v) || isCallTarget(u, v)) {
         observable = true;
       } else if (llvm::isa<llvm::CastInst, llvm::BinaryOperator, llvm::SelectInst, llvm::PHINode,
+                           llvm::ICmpInst, llvm::FreezeInst, llvm::GetElementPtrInst,
                            llvm::InsertValueInst, llvm::ExtractValueInst>(u)) {
         work.push_back({u, depth + 1});
       }
@@ -5044,9 +5087,23 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     llvm::Value *target = c->getArgOperand(0);
     auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
     // Callee-saved registers the callee is seen to change (markSavedChanges):
-    // their values after the call are not known.
+    // their values after the call are not known. Those it reads although they
+    // pass no argument are shown behind the arguments, as in its signature.
+    std::vector<unsigned> alsoRead, maybeRead;
     if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target)) {
-      auto changed = x86::savedChangesOf(image, k->getZExtValue(), conv);
+      auto breaks = x86::conventionBreaksOf(image, k->getZExtValue(), conv);
+      auto read = [&](unsigned i) {
+        if (i < archI.numGPRs && !llvm::is_contained(alsoRead, i))
+          alsoRead.push_back(i);
+      };
+      maybeRead = breaks.reads; // unless a summary knows better
+      for (auto [after, before] : breaks.carries)
+        if (after != before)
+          for (llvm::User *u : c->users())
+            if (!u->use_empty() &&
+                llvm::cast<llvm::ExtractValueInst>(u)->getIndices()[0] == after)
+              read(before);
+      const std::vector<unsigned> &changed = breaks.changed;
       llvm::SmallVector<llvm::ExtractValueInst *> lost;
       for (llvm::User *u : c->users())
         if (auto *ev = llvm::cast<llvm::ExtractValueInst>(u);
@@ -5196,7 +5253,15 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         }
       }
     unsigned partialStackArgs = 0;
-    if (s && !s->complete) {
+    if (s)
+      for (unsigned i = 0; i < archI.numGPRs && i < 32; ++i)
+        if ((s->alsoReads >> i & 1) && !llvm::is_contained(alsoRead, i))
+          alsoRead.push_back(i);
+    if (!s || !s->argumentsKnown())
+      for (unsigned i : maybeRead)
+        if (i < archI.numGPRs && !llvm::is_contained(alsoRead, i))
+          alsoRead.push_back(i);
+    if (s && !s->argumentsKnown()) {
       // An incomplete summary cannot drop register arguments or fix the
       // return type, but its stackArgs count comes purely from explicit
       // [entryRsp + firstArgSlot + ...] loads observed in the callee.
@@ -5433,6 +5498,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         add(loadStackArg(state(kSp),
                          firstArgSlot + int64_t(archI.pointerBytes) * j, j));
     }
+    llvm::sort(alsoRead);
+    for (unsigned i : alsoRead)
+      add(state(i));
     std::vector<llvm::ExtractValueInst *> uses;
     bool usesIntRet = false, usesFpRet = false;
     unsigned inferredFpBits = 0;
@@ -6792,6 +6860,7 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   out.returnsPair = sig->returnsPair;
   out.returnsFP = sig->returnsFP;
   out.complete = sig->complete;
+  out.alsoReads = sig->complete ? 0 : sig->alsoReads;
   out.variadic = sig->variadic;
   if (conv == x86::Convention::Win64) {
     std::vector<unsigned> ir, fr;

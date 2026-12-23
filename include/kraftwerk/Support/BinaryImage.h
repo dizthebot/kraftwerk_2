@@ -370,8 +370,15 @@ public:
   /// Facts about functions of the image that lifts of their callers reuse
   /// (x86::markSavedChanges): by address and calling convention.
   struct CalleeFacts {
+    /// Where a function does not keep to its calling convention.
+    struct Breaks {
+      std::vector<unsigned> changed; // callee-saved, not as at entry (sorted)
+      std::vector<unsigned> reads;   // passes no argument, but used (sorted)
+      /// Volatile registers after it, and what of the entry they come from.
+      std::vector<std::pair<unsigned, unsigned>> carries;
+    };
     std::mutex mu;
-    std::map<std::pair<uint64_t, int>, std::vector<unsigned>> savedChanged;
+    std::map<std::pair<uint64_t, int>, Breaks> breaks;
   };
   CalleeFacts &calleeFacts() const { return *facts; }
 

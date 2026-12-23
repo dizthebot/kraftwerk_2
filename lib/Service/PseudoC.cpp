@@ -1956,6 +1956,8 @@ class Printer {
     if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x);
         add && add->getOpcode() == llvm::Instruction::Add)
       if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+        if (!k->getValue().isSignedIntN(64)) // i128: x + 2^63
+          return std::nullopt;
         off = k->getSExtValue();
         x = add->getOperand(0);
       }

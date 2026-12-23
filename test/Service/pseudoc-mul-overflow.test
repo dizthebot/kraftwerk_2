@@ -1,0 +1,7 @@
+# Pseudo C: a sum in 128 bits whose constant does not fit 64 (the overflow
+# check of a product) is no stack address; with assertions this crashed.
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/mul-overflow.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"checked_mul","view":"c"}' | FileCheck %s
+# CHECK: checked_mul(uint64_t rdi, uint64_t rsi) {
+# CHECK: fill(
+# CHECK: return {{.*}}__int128{{.*}} + (unsigned __int128)0x8000000000000000 <

@@ -102,14 +102,17 @@ void addAbiPipeline(mlir::OpPassManager &pm,
 /// Marks calls to functions of `image` that are seen to return with a
 /// register `convention` calls callee-saved changed (some protectors move a
 /// function's own instructions into helpers it calls): `kraftwerk.changes`
-/// lists them, and x86-prune-state does not carry them across such calls.
+/// lists them, and x86-prune-state does not carry them across such calls. Also
+/// marks what callees read that passes no argument (`kraftwerk.reads`), or hand
+/// on in a volatile register (`kraftwerk.carries`): it is passed to them.
 void markSavedChanges(mlir::Operation *root, const BinaryImage &image,
                       Convention convention);
 
-/// The callee-saved registers markSavedChanges found the function at `entry`
-/// to change (only what it found already: nothing is lifted).
-std::vector<unsigned> savedChangesOf(const BinaryImage &image, uint64_t entry,
-                                     Convention convention);
+/// What markSavedChanges found the function at `entry` to do against the
+/// convention (only what it found already: nothing is lifted).
+BinaryImage::CalleeFacts::Breaks conventionBreaksOf(const BinaryImage &image,
+                                                    uint64_t entry,
+                                                    Convention convention);
 
 /// markSavedChanges as a pass.
 std::unique_ptr<mlir::Pass> createMarkSavedChangesPass(const BinaryImage &image,

@@ -346,7 +346,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       return a.intArgs == b.intArgs && a.fpArgs == b.fpArgs &&
              a.stackArgs == b.stackArgs && a.returnsRax == b.returnsRax &&
              a.returnsPair == b.returnsPair && a.returnsFP == b.returnsFP &&
-             a.complete == b.complete;
+             a.complete == b.complete && a.alsoReads == b.alsoReads;
     };
     for (unsigned round = 0; round < 4 && !todo.empty() && !progress.cancel;
          ++round) {
