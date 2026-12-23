@@ -120,6 +120,11 @@
 # OUTSEL-NOT: if (
 # OUTSEL: [[SUM:t[0-9]+]] = rsi + rdi;
 # OUTSEL: {{^ *}}return [[SUM]];
+# Or to one of two globals that many nested decisions choose from: each part of
+# these is looked at once, not once for every way that leads to it.
+# RUN: kraftwerk-lift %t --func=ctx_outmany --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=OUTMANY
+# OUTMANY: ctx_outmany: devirtualized 5 virtual instructions
+# OUTMANY: stores through pointers passed in registers do not write the image (1 store
 # Exact functions state no such assumption.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"ctx_plain","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=EXACT
 # EXACT-NOT: assuming
@@ -129,7 +134,7 @@
 # STORES-COUNT-5: mach.store
 # STORES-NOT: mach.store
 
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_twice --func=ctx_again --func=ctx_bit --func=ctx_turn --func=ctx_pick --func=ctx_pick2 --func=ctx_spread --func=ctx_escape --func=ctx_out:any,any,ptr --func=ctx_outsel:any,any,ptr 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=ctx_plain --func=ctx_slot --func=ctx_ones --func=ctx_wide --func=ctx_copy --func=ctx_paths --func=ctx_hidden --func=ctx_narrow --func=ctx_many --func=ctx_same --func=ctx_align --func=ctx_far --func=ctx_twice --func=ctx_again --func=ctx_bit --func=ctx_turn --func=ctx_pick --func=ctx_pick2 --func=ctx_spread --func=ctx_escape --func=ctx_out:any,any,ptr --func=ctx_outsel:any,any,ptr --func=ctx_outmany:any,any,ptr 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS ctx_plain (200 trials)
 # DIFF: PASS ctx_slot (200 trials)
 # DIFF: PASS ctx_ones (200 trials)
@@ -152,6 +157,7 @@
 # DIFF: PASS ctx_escape (200 trials)
 # DIFF: PASS ctx_out (200 trials)
 # DIFF: PASS ctx_outsel (200 trials)
+# DIFF: PASS ctx_outmany (200 trials)
 
 # Junk branches on SF, OF and ZF of `rsp + 32`: a user-mode stack is in the
 # lower half above the first megabyte, so the proof decides them and the

@@ -11,6 +11,7 @@ handlers:
   .quad h_hidden, h_narrow, h_many, h_one, h_two, h_same, h_align, h_far
   .quad h_zero, h_twice, h_again, h_bit, h_nop, h_turn, h_pick, h_pick2
   .quad h_spread, h_out, h_outsel, h_spflags, h_onejump, h_onego
+  .quad h_outmany
 code_plain:  .byte 0, 1, 2, 3            // x + y
 code_slot:   .byte 0, 1, 4, 2, 3         // the top goes through a slot
 code_ones:   .byte 0, 1, 5, 2, 3
@@ -34,6 +35,7 @@ code_out:    .byte 0, 1, 2, 26, 3      // x + y, also written to [rdx + 2]
 code_outsel: .byte 0, 1, 2, 27, 3      // ... or to `far`, by the low bit
 code_spflags: .byte 0, 1, 28, 2, 3
 code_onejump: .byte 0, 1, 29, 30, 2, 3
+code_outmany: .byte 0, 1, 2, 31, 3     // ... or to one of two globals
 
 .bss
 .balign 16
@@ -93,6 +95,7 @@ program ctx_out, code_out
 program ctx_outsel, code_outsel
 program ctx_spflags, code_spflags
 program ctx_onejump, code_onejump
+program ctx_outmany, code_outmany
 
 // After the virtual machine: a function finds the frame by the context and
 // writes to it.
@@ -179,6 +182,29 @@ h_outsel:
   mov rax, qword ptr [r9]
   mov rcx, qword ptr [r10 + c_junk]
   lea r8, [rip + far - 2]
+  test cl, 1
+  cmovnz rcx, r8
+  mov qword ptr [rcx + 2], rax
+  jmp dispatch
+
+// The same, or to one of two globals when the pointer is odd: the parity of
+// 48 bits of x says which one, so there are 2^48 ways through the choices, of
+// which every two share what follows.
+h_outmany:
+  mov r9, qword ptr [r10 + c_vsp]
+  mov rax, qword ptr [r9]
+  mov rdx, qword ptr [r10 + c_x]
+  lea r8, [rip + far - 2]
+  lea r9, [rip + far + 6]
+  .set bit, 0
+  .rept 48
+  bt rdx, bit
+  mov rsi, r8
+  cmovc r8, r9
+  cmovc r9, rsi
+  .set bit, bit + 1
+  .endr
+  mov rcx, qword ptr [r10 + c_junk]
   test cl, 1
   cmovnz rcx, r8
   mov qword ptr [rcx + 2], rax

@@ -1328,8 +1328,11 @@ private:
     // The choices the address is, each with what is added to it.
     SmallVector<Value> arms;
     SmallVector<std::pair<Value, uint64_t>> choices{{addr, 0}};
+    DenseSet<std::pair<Value, uint64_t>> listed; // nested ones share parts
     while (!choices.empty()) {
       auto [x, plus] = choices.pop_back_val();
+      if (!listed.insert({x, plus}).second)
+        continue;
       APInt k;
       if (auto sel = x.getDefiningOp<arith::SelectOp>()) {
         choices.push_back({sel.getTrueValue(), plus});
@@ -2175,7 +2178,9 @@ private:
       twoValued.erase(gone.getAsOpaquePointer());
       bitsIn.bits.erase(gone);
       decidedBits.bits.erase(gone);
-      if (inIteDone.contains(gone))
+      if (takesBack)
+        inIteDone.erase(gone); // what it is in went first (takeBack)
+      else if (inIteDone.contains(gone))
         forgetAnswers();
       expandedIn.erase(gone);
       opaque.erase(gone);
@@ -2183,6 +2188,57 @@ private:
       kept.erase(gone);
       freshBlocks.erase(gone);
       threadIds.erase(gone);
+    }
+  }
+
+  /// What was found out and decided during a speculation, in order: it may be
+  /// about operations that go with it. What is older is not, and stays: large
+  /// decisions take long to make again. (An older search in `iteDone` costs
+  /// nothing, so those that use it get further, and a result may grow. Paying
+  /// for it was tried: see the handover.)
+  struct Found {
+    enum Kind { Ite, Two, Bit, DecidedBit, Expanded, ArgBit } kind;
+    std::array<uintptr_t, 3> key;
+  };
+  std::vector<Found> found;
+  unsigned speculations = 0; // under way
+  bool takesBack = false;
+  void note(typename Found::Kind kind, uintptr_t a, uintptr_t b = 0,
+            uintptr_t c = 0) {
+    if (speculations)
+      found.push_back({kind, {a, b, c}});
+  }
+  static uintptr_t keyOf(Value v) { return uintptr_t(v.getAsOpaquePointer()); }
+  /// Drops what was found since there were `count`.
+  void takeBack(size_t count) {
+    for (; found.size() > count; found.pop_back()) {
+      const auto &k = found.back().key;
+      auto ptr = [&](unsigned i) { return reinterpret_cast<void *>(k[i]); };
+      const Value v = found.back().kind == Found::Ite
+                          ? Value()
+                          : Value::getFromOpaquePointer(ptr(0));
+      switch (found.back().kind) {
+      case Found::Ite:
+        iteDone.erase({unsigned(k[0]), unsigned(k[1]), unsigned(k[2])});
+        break;
+      case Found::Two:
+        twoValued.erase(ptr(0));
+        break;
+      case Found::Bit:
+      case Found::DecidedBit: {
+        auto &bits =
+            (found.back().kind == Found::Bit ? bitsIn : decidedBits).bits;
+        if (auto it = bits.find(v); it != bits.end())
+          it->second.erase(unsigned(k[1]));
+        break;
+      }
+      case Found::Expanded:
+        expandedIn.erase(v);
+        break;
+      case Found::ArgBit:
+        argBits.erase({v, unsigned(k[1])});
+        break;
+      }
     }
   }
 
@@ -2719,6 +2775,8 @@ private:
   /// A number per way to compute a value: numbers are not used again, so what
   /// is in `numbers` holds when the operations are gone.
   unsigned numberOf(Value root) const {
+    if (auto it = numberIn.find(root); it != numberIn.end())
+      return it->second;
     SmallVector<Value> work{root};
     while (!work.empty()) {
       Value v = work.back();
@@ -4121,6 +4179,12 @@ private:
   Values valuesOf(Value v) const {
     return valuesOf(v, valuesIn, 0);
   }
+  /// Whether these are known, without a copy of them.
+  bool hasFewValues(Value v) const {
+    if (auto it = valuesIn.find(v); it != valuesIn.end())
+      return it->second.has_value();
+    return valuesOf(v).has_value();
+  }
   mutable DenseMap<Value, Values> valuesIn; // kept: see forget
   Values valuesOf(Value v, DenseMap<Value, Values> &done, unsigned depth) const {
     if (auto it = done.find(v); it != done.end())
@@ -5401,14 +5465,23 @@ private:
     std::optional<std::pair<uint64_t, uint64_t>> fetch;
     uint64_t data;
     std::string failure;
-    size_t assumed;
+    size_t assumed, found;
     explicit Speculation(Evaluator &ev)
         : ev(ev), outBlk(ev.b.getInsertionBlock()),
           mark(outBlk->empty() ? nullptr : &outBlk->back()),
           evaluated(ev.stats.evaluated), depth(ev.diamondDepth),
           fetch(ev.lastFetch), data(ev.lastData), failure(ev.failure),
-          assumed(ev.assumedInOrder.size()) {}
+          assumed(ev.assumedInOrder.size()), found(ev.found.size()) {
+      ++ev.speculations;
+    }
+    Speculation(const Speculation &) = delete;
+    ~Speculation() {
+      if (!--ev.speculations)
+        ev.found.clear();
+    }
     std::nullopt_t rollback() {
+      ev.takeBack(found);
+      ev.takesBack = true;
       while (!outBlk->empty() && &outBlk->back() != mark) {
         Operation *tail = &outBlk->back();
         if (ev.isShared(tail)) // these come first
@@ -5423,9 +5496,8 @@ private:
         tail->dropAllUses();
         tail->erase();
       }
-      ev.argBits.clear(); // of values that may be gone
-      ev.forgetDecisions();
-      ev.forgetAnswers();
+      ev.takesBack = false;
+      ev.forgetDecisions(); // the older ones as well: much faster
       ev.b.setInsertionPointToEnd(outBlk);
       ev.stats.evaluated = evaluated;
       ev.lastFetch = fetch;
@@ -6035,6 +6107,7 @@ private:
           OpBuilder::InsertionGuard g(b);
           b.setInsertionPointToStart(arg.getOwner());
           sym = mach::SliceOp::create(b, arg.getLoc(), b.getI1Type(), v, bit);
+          note(Found::ArgBit, keyOf(v), bit);
         }
         out.sym = sym;
       } else {
@@ -6043,6 +6116,7 @@ private:
       }
     }
     search.bits[v][bit] = out;
+    note(search.selects ? Found::DecidedBit : Found::Bit, keyOf(v), bit);
     return out;
   }
   BitSearch bitsIn{false}, decidedBits{true};
@@ -6303,6 +6377,7 @@ private:
           out = TwoValued{is, APInt(w, *all->begin()), APInt(w, *all->rbegin())};
       }
     twoValued[v.getAsOpaquePointer()] = out;
+    note(Found::Two, keyOf(v));
     return out;
   }
   /// What the condition `c` is where `known` is `holds`, if that decides it.
@@ -8007,8 +8082,8 @@ private:
   DenseMap<Value, unsigned> atomOrder;
   std::map<std::pair<Block *, unsigned>, Value> atoms; // by number
   unsigned nextAtom = 0;
-  std::map<std::tuple<Block *, void *, void *, void *>, Value> decisions;
-  std::map<std::tuple<Block *, unsigned, uint64_t>, Value> smallConstants;
+  DenseMap<std::tuple<Block *, void *, void *, void *>, Value> decisions;
+  DenseMap<std::tuple<Block *, unsigned, uint64_t>, Value> smallConstants;
 
   void forgetDecision(Value gone) {
     if (atomOrder.erase(gone))
@@ -8048,7 +8123,7 @@ private:
     unsigned budget;
   };
   /// What was decided before, by the numbers of condition and sides.
-  std::unordered_map<std::vector<uintptr_t>, Value, KeyHash> iteDone;
+  DenseMap<std::tuple<unsigned, unsigned, unsigned>, Value> iteDone;
   DenseSet<Value> inIteDone;
 
   /// Answers that may be operations of their own hold in the block these are
@@ -8134,6 +8209,7 @@ private:
     }
     if (!search.budget)
       out = v; // too much
+    note(Found::Expanded, keyOf(v));
     return expandedIn[v] = out;
   }
   DenseMap<Value, Value> expandedIn; // kept: see forget
@@ -8239,7 +8315,7 @@ private:
     if (t.getType().isInteger(1) && matchPattern(t, m_One()) &&
         matchPattern(f, m_Zero()))
       return c;
-    std::vector<uintptr_t> key{numberOf(c), numberOf(t), numberOf(f)};
+    const auto key = std::make_tuple(numberOf(c), numberOf(t), numberOf(f));
     if (auto it = iteDone.find(key); it != iteDone.end())
       return it->second;
     if (!search.budget)
@@ -8262,7 +8338,8 @@ private:
                    search, loc);
     Value out = decide(top, hi, lo, loc);
     if (search.budget) { // else it may be less than it could be
-      iteDone[std::move(key)] = out;
+      note(Found::Ite, std::get<0>(key), std::get<1>(key), std::get<2>(key));
+      iteDone[key] = out;
       inIteDone.insert(out);
     }
     return out;
@@ -8280,7 +8357,7 @@ private:
       return arith::SelectOp::create(b, loc, c, t, f);
     checkAnswers();
     // Data merges many times, and only now and then is the same on both sides.
-    const bool few = valuesOf(t) && valuesOf(f);
+    const bool few = hasFewValues(t) && hasFewValues(f);
     DecisionSearch search{few ? 4096u : 64u};
     Value out = ite(c, t, f, search, loc);
     if (search.budget || few)
@@ -8292,7 +8369,7 @@ private:
 
   /// An operation on one value, done on what the decisions in it lead to.
   struct Sides {
-    std::map<void *, std::pair<Value, bool>> done;
+    llvm::SmallDenseMap<void *, std::pair<Value, bool>, 8> done;
     unsigned budget = 1024;
   };
   /// The result, and whether its decisions are in the order of those of `v`.
@@ -8377,7 +8454,7 @@ private:
     if (cmp)
       if (Value v = decidedCompare(cmp.getPredicate(), x, y, loc))
         return v;
-    if (from > 64 || !valuesOf(x) || !valuesOf(y))
+    if (from > 64 || !hasFewValues(x) || !hasFewValues(y))
       return {};
     return onSides(
         x,

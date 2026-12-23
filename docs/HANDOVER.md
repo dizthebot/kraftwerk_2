@@ -831,6 +831,27 @@ Tried and dropped: counting a global that was rewritten with the image's byte as
 
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
+## What a rollback forgets, and choices looked at once (2026-12-23)
+
+Three functions of the private samples ran out of the five minutes with few operations (0.3 to 1.2 million; one took 195 µs per operation, others 1). Two of them devirtualize now, in 55 and 109 s, and the slowest one of the others takes 64 s instead of 163. The sweep: 117 instead of 115 of 156, no function lost, 633 s instead of 791 for those that worked before.
+
+- **A speculation taken back (every 200 operations there) dropped all that was known of decisions**, also what is older than it. Now what is found during one is noted (`Found`, `note`), and `takeBack` drops only that. `decisions` still goes entirely: with the older ones kept, that slowest one (a crc32) takes 200 s instead of 64. Why is not understood.
+- **`fromEntryRegisters` went through every way to a choice** instead of every choice: exponential in nested decisions, which share their parts. Test: `ctx_outmany` (2^48 ways; 0.15 s).
+- Tables of decisions by `DenseMap`, `numberOf` and `valuesOf` without work or copies for what is known.
+- `kLiftFormat` is 41.
+
+**A drawback**: an answer of an older search in `iteDone` costs nothing of a search's budget, so searches get further and decisions grow. 83 of 114 results are the same text as before, and three differ by more than 3% in size, one a lot: an op_xorshift (2,655 virtual instructions) has 108,000 selects instead of 41,000. It is lifted faster (22 s instead of 34), but LLVM takes minutes to compile it, so its difftest needs 131 s for one set of arguments instead of about 50.
+
+Tried for that, and dropped:
+
+- Forgetting `iteDone` as well: small again, but the two new functions take 126 s and more than 220.
+- Paying for an older answer what its search took: too much where searches share parts, the budget ends early, sides do not join (that op_xorshift: 3,474 virtual instructions instead of 2,655).
+- The same, and doing the search again if the budget ended by that: that op_xorshift has 38,000 selects, in 17 s, but one of the two new functions stops at "more than 64 virtual branches". The best start for another try: only the searches between few values (budget 4,096) matter, not those of data (64) or of conditions (512).
+- Remembering searches whose budget ended: the crc32 above takes more than 230 s.
+- One limit for a search and all those in it: searches are rarely long, no gain.
+
+**Still over five minutes**: one crc32, whose unrolling stops after 641,035 operations. It is not only slow (55 to 90 s a round): its third round stops at an unresolved indirect jump at 0x1401b534d, and a further attempt starts.
+
 ## Flags of the stack pointer, and what is evaluated again (2026-12-23)
 
 Counted for crc32: its code is 6,334 different x86 instructions; the last round goes through 8.2 million (22.5 million operations), all rounds together through 130 million (353 million operations, 94% of the program points not for the first time). A third of the operations were in branches of which both sides are evaluated, almost all on flags of `sub rsp, N` and `add rsp, N`.
@@ -859,7 +880,7 @@ Tried and dropped, all with the same output but no gain in time:
 - Doing a step (from one jump to the next) again from notes instead of evaluating it: 36% of crc32's operations are skipped, in the same time. Those skipped are arithmetic on constants, which costs next to nothing. **Count time, not operations.**
 - Remembering proofs by formula, and samples made of the constants in it: the many proofs were those of the probes.
 
-**Still over five minutes** (in the sweep over the private samples, as before): crc32 twice and op_xorshift once. op_xorshift is not slow for its operations: its first two rounds have 0.35 and 0.29 million, and then nothing is heard for minutes. Look at that first. One crc32 ends after 233 s without a message (limited to 14 GB; probably that), the other stops unrolling after 0.6 million operations and does not finish its first round in time.
+**Still over five minutes**: see the section above.
 
 **What is left for the time**: the profile is flat (evaluating symbolic operations 45%, both sides of branches 16%, `enterPoint` 12%, `handleIndirectJump` 5%). Less time needs fewer evaluations: check_license evaluates again above all at 0x720000808CA3 (187 of 498 times). In 42 cases the registers differed only by where their values are defined, and 23 million operations went into those.
 
