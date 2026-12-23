@@ -49,7 +49,8 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   (its return address is the bytecode pointer or key) and whose last `ret`
   goes to the caller of the whole function. Branches on input data fork at
   any depth there. `KRAFTWERK_VM_TRACE=1` prints the addresses evaluated, to
-  compare with an emulator's trace.
+  compare with an emulator's trace. `KRAFTWERK_VM_TRACE=stops`
+  prints only what stopped it and what the plan learnt.
 - Loops over constants are unrolled. Once a virtual branch forks more than 8
   times, the evaluation starts again and keeps loops (`LoopPlan`): where a
   jump goes to a handler is a point of the virtual program (handler, position

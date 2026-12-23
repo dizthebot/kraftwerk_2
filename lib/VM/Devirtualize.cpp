@@ -77,7 +77,6 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
-#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
@@ -557,8 +556,22 @@ public:
       onPath = task.path;
 
       while (true) {
+        pendingSplit = Value();
         if (std::exchange(task.dispatched, false) && plan &&
             !enterPoint(out, task.blk, task.env, task.frame)) {
+          if (pendingSplit) {
+            task.fetch = lastFetch;
+            const size_t before = worklist.size();
+            if (!forkOnCond(task.blk->getParentOp()->getLoc(), pendingSplit,
+                            task, 0, task.blk, nullptr, task.blk, nullptr,
+                            pendingValue, &pendingValues)) {
+              allowSplit = false;
+              return false;
+            }
+            for (size_t i = before; i < worklist.size(); ++i)
+              worklist[i].dispatched = true;
+            break;
+          }
           if (failure.empty())
             break;
           allowSplit = false;
@@ -1257,9 +1270,12 @@ private:
     DenseMap<Value, Value> from; // for the trace: which value used it
     auto refuse = [&](const char *why, Value x) {
       if (trace) {
-        llvm::errs() << "vm-arg-store: " << why << ": " << x << "\n";
+        llvm::errs() << "vm-arg-store: " << why << ": ";
+        traceOp(x);
+        llvm::errs() << "\n";
         for (unsigned i = 0; i < 8 && (x = from.lookup(x)); ++i)
-          llvm::errs() << "vm-arg-store:   in " << x << "\n";
+          llvm::errs() << "vm-arg-store:   in ", traceOp(x),
+              llvm::errs() << "\n";
       }
       return false;
     };
@@ -2807,8 +2823,10 @@ private:
     return false;
   }
 
-  LoopPlan::Key pointKey(ArrayRef<LV> state, Block *blk, const Frame &frame,
-                         LoopPlan::Key &base) const {
+  /// The program point `blk` is entered at, without control values, and what
+  /// these are there.
+  LoopPlan::Control controlAt(ArrayRef<LV> state, Block *blk,
+                              const Frame &frame, LoopPlan::Key &base) const {
     base = {uint64_t(reinterpret_cast<uintptr_t>(blk)), lastData,
             uint64_t(frame.entered)};
     for (auto [i, lv] : llvm::enumerate(state))
@@ -2816,8 +2834,6 @@ private:
         base.push_back(i);
         base.push_back(uint64_t(lv.off) * 2 + (lv.scale < 0));
       }
-    LoopPlan::Key key = base;
-    const LoopPlan::Control *control = nullptr;
     LoopPlan::Control shared;
     if (lastData && !frame.entered) {
       // Between the virtual instructions of a machine that is entered for
@@ -2828,24 +2844,46 @@ private:
           shared.regs.insert(c.regs.begin(), c.regs.end());
           shared.bytes.insert(c.bytes.begin(), c.bytes.end());
         }
-      if (!shared.regs.empty() || !shared.bytes.empty())
-        control = &shared;
     } else if (auto it = plan->control.find(base); it != plan->control.end()) {
-      control = &it->second;
+      shared = it->second;
     }
-    if (!control)
-      return key;
+    // Code gone through for one piece of data after the other (a search in a
+    // list): what tells the ways apart at several of them does at each. Else
+    // a round would learn one.
+    constexpr unsigned kSeveral = 3;
+    std::map<unsigned, unsigned> regs;
+    std::map<int64_t, unsigned> bytes;
+    for (auto it = plan->control.lower_bound({base[0]});
+         it != plan->control.end() && it->first[0] == base[0]; ++it) {
+      const LoopPlan::Key &other = it->first;
+      if (other.size() != base.size() ||
+          !std::equal(base.begin() + 2, base.end(), other.begin() + 2))
+        continue;
+      for (unsigned r : it->second.regs)
+        if (++regs[r] == kSeveral)
+          shared.regs.insert(r);
+      for (int64_t off : it->second.bytes)
+        if (++bytes[off] == kSeveral)
+          shared.bytes.insert(off);
+    }
+    return shared;
+  }
+
+  LoopPlan::Key pointKey(ArrayRef<LV> state, Block *blk, const Frame &frame,
+                         LoopPlan::Key &base) const {
+    const LoopPlan::Control control = controlAt(state, blk, frame, base);
+    LoopPlan::Key key = base;
     auto add = [&](uint64_t slot, std::optional<uint64_t> value) {
       key.push_back(slot);
       key.push_back(value.has_value());
       key.push_back(value.value_or(0));
     };
-    for (unsigned r : control->regs) {
+    for (unsigned r : control.regs) {
       auto c = constOf(state[r]);
       add(r, c ? std::optional<uint64_t>(c->getLimitedValue()) : std::nullopt);
     }
     const Memory &m = *state[arch->memIdx].mem;
-    for (int64_t off : control->bytes) {
+    for (int64_t off : control.bytes) {
       add(uint64_t(off), slotConstant(m, off));
     }
     return key;
@@ -2860,6 +2898,50 @@ private:
     return std::nullopt;
   }
 
+  /// Whether `v` is one of a few addresses in the image (or 0, for a part that
+  /// is not taken): what `cond ? here : there` makes of the bytecode address.
+  bool choosesAddress(Value v) const {
+    auto type = dyn_cast<IntegerType>(v.getType());
+    if (!type || type.getWidth() != arch->pointerBytes * 8u ||
+        matchPattern(v, m_Constant()))
+      return false;
+    auto all = valuesOf(v);
+    if (!all)
+      return false;
+    all->erase(0);
+    return all->size() > 1 && llvm::all_of(*all, [&](uint64_t a) {
+             return !image.mappedBytes(a, 1).empty();
+           });
+  }
+
+  /// A value that tells the ways to a point apart is one of two by a
+  /// condition: each of them is a way of its own (`pendingSplit`).
+  bool splitsControl(ArrayRef<LV> state, Block *blk, const Frame &frame,
+                     Location loc) {
+    LoopPlan::Key base;
+    const LoopPlan::Control control = controlAt(state, blk, frame, base);
+    auto splits = [&](Value v) {
+      if (!v || containsUntracked(v) || !choosesAddress(v))
+        return false;
+      auto tv = matchTwoValued(v, loc);
+      if (!tv || !tv->cond || tv->cTrue == tv->cFalse ||
+          containsUntracked(tv->cond))
+        return false;
+      pendingSplit = tv->cond;
+      pendingValue = v;
+      pendingValues = *tv;
+      return true;
+    };
+    for (unsigned r : control.regs)
+      if (state[r].kind == LV::Val && splits(state[r].v))
+        return true;
+    for (int64_t off : control.bytes)
+      if (const Byte *now = slotByte(*state[arch->memIdx].mem, off);
+          now && !now->stackOff && !now->retAddr && splits(now->v))
+        return true;
+    return false;
+  }
+
   /// At the start `blk` of code a jump went to: merges with an earlier
   /// arrival at the same program point. False: this path ends here.
   bool enterPoint(func::FuncOp out, Block *&blk, DenseMap<Value, LV> &env,
@@ -2871,6 +2953,8 @@ private:
         state[arch->spIdx].kind != LV::Stack)
       return true;
     Location loc = blk->getParentOp()->getLoc();
+    if (splitsControl(state, blk, frame, loc))
+      return false;
     // In a virtual machine: some bytecode was read.
     const bool isVirtual = lastData != 0;
     if (isVirtual) {
@@ -3711,7 +3795,8 @@ private:
         continue;
       bool constantIn = false;
       for (auto &in : h->incoming) {
-        constantIn |= matchPattern(in[arg.getArgNumber()], m_Constant());
+        constantIn |= matchPattern(in[arg.getArgNumber()], m_Constant()) ||
+                      choosesAddress(in[arg.getArgNumber()]);
         work.push_back(in[arg.getArgNumber()]);
       }
       if (!constantIn)
@@ -3750,13 +3835,18 @@ private:
     const LoopPlan::Key key = first->key;
     forgetBehind(key);
     for (Arrival &a : arrivals[key]) {
-      bool constant = true;
-      if (firstSlot.kind == Header::Arg::Reg)
-        constant = constOf(a.state[firstSlot.at]).has_value();
-      else
-        for (unsigned i = 0; i < firstSlot.bytes; ++i)
-          constant &= slotConstant(*a.state[arch->memIdx].mem, firstSlot.at + i)
-                          .has_value();
+      bool constant = true; // or splits into ways where it is one
+      if (firstSlot.kind == Header::Arg::Reg) {
+        const LV &lv = a.state[firstSlot.at];
+        constant = constOf(lv) || (lv.kind == LV::Val && choosesAddress(lv.v));
+      } else {
+        const Memory &m = *a.state[arch->memIdx].mem;
+        for (unsigned i = 0; i < firstSlot.bytes; ++i) {
+          const Byte *now = slotByte(m, firstSlot.at + i);
+          constant &= slotConstant(m, firstSlot.at + i) ||
+                      (now && now->v && !now->stackOff && choosesAddress(now->v));
+        }
+      }
       if (!constant)
         continue;
       resume.push_back(a);
@@ -3855,7 +3945,7 @@ private:
                        .getZExtValue());
       }
     } else if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::AndIOp,
-                   arith::OrIOp, arith::ShLIOp>(def)) {
+                   arith::OrIOp, arith::ShLIOp, arith::MulIOp>(def)) {
       auto x = of(def->getOperand(0));
       auto y = x ? of(def->getOperand(1)) : std::nullopt;
       if (!y)
@@ -3868,9 +3958,39 @@ private:
                       : isa<arith::XOrIOp>(def) ? p ^ q
                       : isa<arith::AndIOp>(def) ? p & q
                       : isa<arith::OrIOp>(def)  ? p | q
+                      : isa<arith::MulIOp>(def) ? p * q
                       : q < w                   ? p << q
                                                 : 0) &
                      ones);
+    } else if (isa<mach::ConcatOp, mach::InsertOp>(def)) {
+      // Put together from parts (`sete cl` of rcx).
+      auto put = [&](Value part, unsigned at) {
+        auto in = of(part);
+        if (!in)
+          return false;
+        const unsigned n = part.getType().getIntOrFloatBitWidth();
+        Set with;
+        for (uint64_t x : out)
+          for (uint64_t y : *in) {
+            APInt whole(w, x);
+            whole.insertBits(APInt(n, y), at);
+            with.insert(whole.getZExtValue());
+          }
+        out = std::move(with);
+        return out.size() <= kMost;
+      };
+      out = {0};
+      if (auto ins = dyn_cast<mach::InsertOp>(def)) {
+        if (!put(ins.getDest(), 0) || !put(ins.getValue(), ins.getOffset()))
+          return std::nullopt;
+      } else {
+        unsigned at = 0;
+        for (Value part : def->getOperands()) {
+          if (!put(part, at))
+            return std::nullopt;
+          at += part.getType().getIntOrFloatBitWidth();
+        }
+      }
     } else {
       return std::nullopt;
     }
@@ -6178,6 +6298,23 @@ private:
     return std::nullopt;
   }
 
+  /// For traces, a value's name by its address: numbering the values, as
+  /// printing one does, takes a walk over the whole function each time.
+  static std::string traceName(Value v) {
+    return "%" + llvm::utohexstr(
+                     reinterpret_cast<uintptr_t>(v.getAsOpaquePointer()));
+  }
+  static void traceOp(Value v) {
+    llvm::errs() << traceName(v);
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return;
+    llvm::errs() << " = " << def->getName() << "(";
+    llvm::interleaveComma(def->getOperands(), llvm::errs(),
+                          [&](Value o) { llvm::errs() << traceName(o); });
+    llvm::errs() << ") " << def->getAttrDictionary() << " : " << v.getType();
+  }
+
   uint64_t lastTraced = 0;
   /// With KRAFTWERK_VM_TRACE=1: the ops that compute `lv`, which stopped the
   /// evaluation.
@@ -6193,25 +6330,37 @@ private:
                  << lv.off << " " << lv.off2 << "\n";
     SmallVector<Value> todo;
     DenseSet<Operation *> seen;
+    DenseSet<Value> args;
     if (!lv.v)
       return;
     todo.push_back(lv.v);
-    // Numbers the values once, not for each operation.
-    Operation *top = Value(lv.v).getParentRegion()->getParentOp();
-    AsmState names(top, OpPrintingFlags().printGenericOpForm());
-    for (unsigned i = 0; i < todo.size() && seen.size() < limit; ++i) {
+    // Then what comes into the headers' arguments among them.
+    SmallVector<Value> incoming;
+    size_t most = limit;
+    for (unsigned i = 0;; ++i) {
+      if (i >= todo.size() || seen.size() >= most) {
+        if (incoming.empty() || most > 8 * size_t(limit))
+          break;
+        llvm::errs() << "vm-stop  which comes in as\n";
+        todo.assign(1, incoming.front());
+        incoming.erase(incoming.begin());
+        most = seen.size() + limit;
+        i = 0;
+      }
       Operation *def = todo[i].getDefiningOp();
       if (!def) {
-        llvm::errs() << "vm-stop   argument ";
-        todo[i].printAsOperand(llvm::errs(), names);
-        traceArgument(cast<BlockArgument>(todo[i]));
+        llvm::errs() << "vm-stop   argument "
+                     << cast<BlockArgument>(todo[i]).getArgNumber() << " "
+                     << traceName(todo[i]);
+        if (args.insert(todo[i]).second)
+          traceArgument(cast<BlockArgument>(todo[i]), incoming);
         llvm::errs() << "\n";
         continue;
       }
       if (!seen.insert(def).second)
         continue;
       llvm::errs() << "vm-stop   ";
-      def->print(llvm::errs(), names);
+      traceOp(todo[i]);
       if (isa<mach::LoadOp>(def))
         llvm::errs() << " at " << def->getLoc();
       llvm::errs() << "\n";
@@ -6233,7 +6382,7 @@ private:
     }
   }
   /// Which slot a header's argument stands for, and the constants that come in.
-  void traceArgument(BlockArgument arg) const {
+  void traceArgument(BlockArgument arg, SmallVectorImpl<Value> &others) const {
     auto print = [&](const Header &h) {
       if (h.block != arg.getOwner())
         return false;
@@ -6246,8 +6395,17 @@ private:
         APInt k;
         if (matchPattern(in[arg.getArgNumber()], m_ConstantInt(&k)))
           llvm::errs() << " " << llvm::toString(k, 16, /*Signed=*/false);
-        else
+        else if (auto few = valuesOf(in[arg.getArgNumber()])) {
+          // A choice between constants.
+          llvm::errs() << " (";
+          llvm::interleave(
+              *few, llvm::errs(),
+              [&](uint64_t x) { llvm::errs() << llvm::utohexstr(x); }, "|");
+          llvm::errs() << ")";
+        } else {
           llvm::errs() << " (value)";
+          others.push_back(in[arg.getArgNumber()]);
+        }
       }
       return true;
     };
@@ -6310,8 +6468,11 @@ private:
     }
     Location loc = op.getLoc();
     // KRAFTWERK_VM_TRACE=1: the addresses evaluated, with the call depth, to
-    // compare with a run of the code.
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    // compare with a run of the code. "stops": without them, which for a large
+    // function are millions.
+    static const bool trace =
+        getenv("KRAFTWERK_VM_TRACE") &&
+        llvm::StringRef(getenv("KRAFTWERK_VM_TRACE")) != "stops";
     if (trace)
       if (auto at = addrOf(loc);
           at && *at != lastTraced && !isa<arith::ConstantOp>(op)) {

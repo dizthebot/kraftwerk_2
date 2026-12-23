@@ -114,6 +114,18 @@
 # TOOK: ; devirtualized assuming writable memory held its initial value at entry: [{{0x[0-9a-f]+}}, 24 bytes], [{{0x[0-9a-f]+}}, 8 bytes] = 0x0000000000000007{{$}}
 # TOOK: if (rcx - 1 < rdx) {
 
+# Where a loop goes on is `c ? a : !c * b`, and merged before it is used: each
+# of the two is a way of its own there.
+# RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_sel --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=SEL
+# SEL-NOT: {{^vm [0-9]}}
+# SEL: pi_sel: devirtualized 10 virtual instructions
+
+# Two ways through a search in a list of 24: what tells them apart at some of
+# the entries does at each (else there are headers for all of them).
+# RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=FINDS
+# FINDS: vm-loops {{.*}} round 0: 9 headers
+# FINDS: pi_finds: devirtualized 4 virtual instructions
+
 # The loop plan learns all of it in one evaluation (it goes on from where the
 # plan changed) and checks it in the next ones, not in a round for each header
 # and each value that tells instructions apart. One loop, not one for each
@@ -141,7 +153,7 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=pi_took --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -154,6 +166,8 @@
 # DIFF: PASS pi_le
 # DIFF: PASS pi_le
 # DIFF: PASS pi_took
+# DIFF: PASS pi_sel
+# DIFF: PASS pi_finds
 # DIFF: PASS vm_rt
 # DIFF: PASS pi_sum
 # DIFF: PASS pi_deep

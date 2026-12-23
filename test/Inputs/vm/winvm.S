@@ -31,6 +31,10 @@
 //               on its operand stack
 //   pi_le:      the same machine with a branch by two conditions, which each
 //               way uses again for the address of a stack slot, outside
+//   pi_sel:     the same machine; where a loop goes on is `c ? a : !c * b`,
+//               and a jump comes before it is used
+//   pi_finds:   the same machine; a search in a list on two ways, by the same
+//               code with a jump for each entry
 //   pi_took:    after the same machine, a branch one side of which reads one of
 //               two numbers by the condition and then calls an import
 //   pi_many:    the same machine with twenty virtual branches in a row, whose
@@ -63,7 +67,7 @@ fa_code:
 fa_handlers:
   .quad fa_first
 pi_handlers:
-  .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb, pi_jle
+  .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb, pi_jle, pi_jsel, pi_find
 pi_targets:
   .quad pi_loop, pi_deep_loop
 .altmacro
@@ -77,6 +81,7 @@ pi_targets:
 .endr
 .noaltmacro
   .quad pi_le_low     // 22
+  .quad pi_sel_loop, pi_find_loop
 pi_bytes:             // each branch of pi_many reads its own
   .byte 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
 
@@ -103,6 +108,13 @@ pi_entry:             // the entry code's parts, jumped to through these (as
   .quad pi_enter      // through trampolines a runtime wrote)
 pi_entry2:
   .quad pi_fetch
+pi_way_out:
+  .quad pi_leave
+pi_search:
+  .quad pi_find_step
+pi_keys:              // a list pi_find goes through
+  .long 3, 1, 4, 15, 92, 65, 35, 89, 79, 32, 38, 46
+  .long 26, 43, 383, 27, 950, 288, 419, 71, 69, 39, 93, 7
 web_end:
   .quad h_web_end
 took_numbers:         // for x >= y (not read), x < y
@@ -502,6 +514,8 @@ fa_back:
 .equ PI_DEC, 2        // rbx -= 1
 .equ PI_JNZ, 3        // if rbx != 0, go on at pi_targets[the next byte]
 .equ PI_JLE, 5        // if rbx <= 28 (unsigned), go on at pi_targets[...]
+.equ PI_JSEL, 6       // PI_JNZ without a branch; one more jump to the way out
+.equ PI_FIND, 7       // rsi += the place of 7 in pi_keys
 .equ PI_JNZB, 4       // the same with the byte at pi_bytes[the next byte]
 .macro pi op, arg=0
   push \op + (\arg << 8)
@@ -589,6 +603,54 @@ pi_le_low:
   imul rax, rdx
   add qword ptr [rsp + rax], 1
   pop rax
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+
+// x * y for x >= 1
+.globl pi_sel
+.type pi_sel, @function
+pi_sel:
+  push rbx
+  push rsi
+  sub rsp, 8
+  mov rbx, rcx
+  mov rsi, rdx
+  push 0
+pi_sel_loop:
+  pi PI_Y
+  pi PI_ADD
+  pi PI_DEC
+  pi PI_JSEL, 23
+  pop rax
+  add rsp, 8
+  pop rsi
+  pop rbx
+  ret
+
+// do y = (y & 1 ? 3 * (y + 23) : y + 23 + 5); while (--x);
+.globl pi_finds
+.type pi_finds, @function
+pi_finds:
+  push rbx
+  push rsi
+  sub rsp, 8
+  mov rbx, rcx
+  mov rsi, rdx
+pi_find_loop:
+  test sil, 1
+  jz 8f
+  pi PI_FIND
+  lea rsi, [rsi + 2*rsi]
+  jmp 9f
+8:
+  pi PI_FIND
+  add rsi, 5
+9:
+  pi PI_DEC
+  pi PI_JNZ, 24
+  mov rax, rsi
   add rsp, 8
   pop rsi
   pop rbx
@@ -703,6 +765,32 @@ pi_jle:
   cmovz rax, qword ptr [rip + pi_next]
   mov qword ptr [rip + pi_next], rax
   jmp pi_leave
+pi_jsel:
+  movzx eax, byte ptr [rip + pi_code + 1]
+  lea r9, [rip + pi_targets]
+  mov rax, qword ptr [r9 + rax*8]
+  xor ecx, ecx
+  test rbx, rbx
+  sete cl
+  imul rcx, qword ptr [rip + pi_next]
+  test rbx, rbx
+  cmovnz rcx, rax
+  mov qword ptr [rip + pi_next], rcx
+  jmp qword ptr [rip + pi_way_out]
+pi_find:
+  xor r10d, r10d
+  jmp qword ptr [rip + pi_search]
+pi_find_step:
+  lea r9, [rip + pi_keys]
+  mov eax, dword ptr [r9 + r10*4]
+  cmp eax, 7
+  jne 1f
+  add rsi, r10
+1:
+  inc r10
+  cmp r10, 24
+  jae pi_leave
+  jmp qword ptr [rip + pi_search]
 pi_jnzb:
   movzx eax, byte ptr [rip + pi_code + 1]
   lea r9, [rip + pi_bytes]
