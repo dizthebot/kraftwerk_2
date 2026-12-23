@@ -545,7 +545,7 @@ public:
     worklist.push_back(Task{&out.front(), entrySrc, 0, std::move(initEnv),
                             Frame{entry, false, 0}, std::nullopt});
 
-    const unsigned kMaxSplits = plan ? 4096 : 64;
+    const unsigned kMaxSplits = plan && !plan->probe ? 4096 : 64;
     // How often each virtual branch split (its code and where the bytecode
     // was last read). One that keeps doing so is a loop or a recursion whose count
     // is up to the inputs: unrolling it does not end.
@@ -2048,6 +2048,56 @@ private:
     return {opts.resolve.stack.entryAlign, opts.resolve.stack.entryBias};
   }
 
+  /// What a flag of, or a comparison with, a stack address and a small
+  /// constant is wherever a 64-bit stack is: not next to 0, to the sign
+  /// boundary or to the end. (`sub rsp, 16` borrows nothing; obfuscated code
+  /// branches on that.) It must be the same at both ends of the addresses of
+  /// programs and of kernels; the sign, which is not, and the parity stay
+  /// unknown.
+  std::optional<bool> ofAnyStack(Operation &op, const LV &lhs,
+                                 const LV &rhs) const {
+    constexpr int64_t kNear = 0x8000; // no stack is that close to an end
+    if (arch->pointerBytes != 8)
+      return std::nullopt;
+    auto flag = dyn_cast<mach::FlagOpOp>(op);
+    auto cmp = dyn_cast<arith::CmpIOp>(op);
+    if (!cmp && (!flag || flag.getFlag() == mach::FlagKind::pf ||
+                 (flag.getKind() != mach::FlagOp::add &&
+                  flag.getKind() != mach::FlagOp::sub &&
+                  flag.getKind() != mach::FlagOp::inc &&
+                  flag.getKind() != mach::FlagOp::dec)))
+      return std::nullopt;
+    auto [align, bias] = entryAlignment();
+    if (flag && flag.getFlag() == mach::FlagKind::af && align < 16)
+      return std::nullopt;
+    std::optional<bool> out;
+    for (uint64_t sp : {0x10000ull, 0x7fffffff0000ull, 0xffff800000010000ull,
+                        0xffffffffffff0000ull}) {
+      SmallVector<APInt, 2> args;
+      for (Value v : op.getOperands()) {
+        const LV &lv = v == op.getOperand(0) ? lhs : rhs;
+        if (lv.kind == LV::Stack) {
+          if (lv.scale != 1 || lv.off <= -kNear || lv.off >= kNear)
+            return std::nullopt;
+          args.push_back(APInt(64, sp + uint64_t(bias) + uint64_t(lv.off)));
+        } else if (auto k = constOf(lv);
+                   k && k->getBitWidth() == 64 && k->sgt(-kNear) &&
+                   k->slt(kNear)) {
+          args.push_back(*k);
+        } else {
+          return std::nullopt;
+        }
+      }
+      const bool here =
+          flag ? mach::evalFlag(flag.getFlag(), flag.getKind(), args)
+               : arith::applyCmpPredicate(cmp.getPredicate(), args[0], args[1]);
+      if (out && *out != here)
+        return std::nullopt;
+      out = here;
+    }
+    return out;
+  }
+
   /// `low` replaces the low bits of the stack address entry_sp + off: if it is
   /// these bits with some cleared that the alignment at entry fixes (`and dil,
   /// -16`), the offset of the address this gives.
@@ -3135,6 +3185,7 @@ private:
       Header before;
       before.state = first->second;
       (void)joinHeader(out, before, found, state, loc);
+      learnFromOthers(key, base, found);
       return explore(out, key, base, found, std::move(state), blk, env, loc);
     }
     auto it = headers.find(key);
@@ -3154,6 +3205,29 @@ private:
     plan->dirty = true;
     return explore(out, key, base, slots->second, std::move(state), blk, env,
                    loc);
+  }
+
+  /// A new header starts with the bits that differed between the ways into the
+  /// same code for other data: each time one of them turns up, the loop is
+  /// evaluated once more. (Not with what else differed there: that may have to
+  /// stay a constant here, as where a jump goes to.)
+  void learnFromOthers(const LoopPlan::Key &key, const LoopPlan::Key &base,
+                       LoopPlan::Slots &slots) {
+    for (auto it = plan->headers.lower_bound({key[0]});
+         it != plan->headers.end() && it->first[0] == key[0]; ++it) {
+      const LoopPlan::Key &other = it->first;
+      if (&it->second == &slots || other.size() < base.size() ||
+          other[1] == base[1] ||
+          !std::equal(base.begin() + 2, base.end(), other.begin() + 2))
+        continue;
+      const LoopPlan::Slots &of = it->second;
+      // The same loop: nothing differs here that does not there.
+      if (!llvm::includes(of.regs, slots.regs) ||
+          !llvm::includes(of.bytes, slots.bytes))
+        continue;
+      for (auto &[at, open] : of.open)
+        slots.open[at].bits |= open.bits;
+    }
   }
 
   /// The plan has changed at the header `key`, so this evaluation does not
@@ -4583,7 +4657,10 @@ private:
   /// it and they copied as the prover takes them (slices as shifts, the stack
   /// pointer's low bits as the convention sets them).
   std::optional<bool> underFacts(Value cond, Location loc) const {
-    if (pathFacts.empty() || !opts.resolve.proveConstantValueUnder)
+    // The entry to a virtual machine comes before branches that need proofs:
+    // looking for it in each function of a program, these took minutes.
+    if (pathFacts.empty() || !opts.resolve.proveConstantValueUnder ||
+        (plan && plan->probe))
       return std::nullopt;
     auto [it, fresh] = condOnPath.try_emplace({numberOf(cond), factsKey()}, -1);
     if (!fresh)
@@ -7523,6 +7600,9 @@ private:
         }
         return env[op.getResult(0)] = LV::val(constant(APInt(1, r), loc)), true;
       }
+      if (auto known = ofAnyStack(op, lhs, rhs))
+        return env[op.getResult(0)] = LV::val(constant(APInt(1, *known), loc)),
+               true;
       // Otherwise compute with the bits of the address.
       bool known = llvm::all_of(op.getOperands(), [&](Value v) {
         LV lv = get(v);
@@ -9115,10 +9195,17 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
       (void)attempt(*f, image, few, probing, arch, addr, assume, /*flat=*/true,
                     code, &plan, unrolled);
       it->second = plan.own;
+      if (trace)
+        llvm::errs() << "vm-probe " << llvm::utohexstr(addr) << ": "
+                     << probing.evaluated << " ops, "
+                     << (plan.own ? "enters a virtual machine"
+                                  : probing.failure)
+                     << "\n";
       f->erase();
     }
     return it->second;
   };
+  uint64_t inRounds = 0; // operations, of all attempts and callees
   // Loops are unrolled; where a branch on input data repeats they are kept.
   // Recursive virtual code becomes calls, if a function starts with it.
   std::function<bool(func::FuncOp, uint64_t, bool, bool, LoopPlan *,
@@ -9133,6 +9220,9 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
         if (const char *given = getenv("KRAFTWERK_VM_EVALUATED"))
           limits.maxUnrolled = limits.maxEvaluated =
               std::max(1ull, strtoull(given, nullptr, 10));
+        // And to see how far a function gets that takes too long.
+        if (const char *given = getenv("KRAFTWERK_VM_ALL_ROUNDS"))
+          limits.maxAllRounds = strtoull(given, nullptr, 10);
         auto once = [&](func::FuncOp from, LoopPlan *plan, bool &unrolled) {
           stats = DevirtualizeStats();
           if (result)
@@ -9183,12 +9273,15 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           plan = *given;
         bool everything = false; // what calls of itself do: from everything
                                  // down, instead of from nothing up
-        uint64_t inRounds = 0; // operations
         constexpr unsigned kMaxRounds = 64;
         for (unsigned round = 0; round < kMaxRounds; ++round) {
           plan.dirty = false;
           plan.recursive.clear();
           plan.calledItself = false;
+          limits.maxEvaluated = std::min<uint64_t>(
+              limits.maxEvaluated,
+              limits.maxAllRounds > inRounds ? limits.maxAllRounds - inRounds
+                                             : 1);
           bool done = once(source, &plan, unrolled);
           inRounds += stats.evaluated;
           if (stats.evaluated > limits.maxEvaluated)
@@ -9282,7 +9375,7 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
             return finish(true);
           if (!plan.dirty)
             break;
-          if (inRounds > options.maxAllRounds) {
+          if (inRounds >= limits.maxAllRounds) {
             stats.failure = "the evaluation budget of all rounds ran out";
             break;
           }

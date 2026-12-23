@@ -34,6 +34,14 @@
 # OUTER: ret = vm_rec(rdi, rsi
 # OUTER-NEXT: return ret + rsi;
 
+# Which function virtual code enters again is found by trying those of the
+# program. The others are given up soon: they branch without end, and proving
+# which way took minutes for a program with a C runtime.
+# RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t --func=vm_outer --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | grep -E 'vm-probe|devirtualized' | FileCheck %s --check-prefix=PROBE
+# PROBE: vm-probe {{[0-9A-F]+}}: {{[0-9]+}} ops, more than 64 virtual branches
+# PROBE: ops, enters a virtual machine
+# PROBE: vm_outer: devirtualized
+
 # Pointers into the frame: each way in with another one is another point of
 # the program, so these are exact.
 # RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_single:small,small --func=vm_nested:small,small --func=vm_states:small,small --func=vm_rec:small --func=vm_outer:small --func=vm_pointer:small,ptr --func=vm_alias:small,ptr 2>&1 | FileCheck %s --check-prefix=DIFF

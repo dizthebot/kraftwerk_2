@@ -142,6 +142,17 @@
 # GROWS: pi_finds: devirtualized 4 virtual instructions
 # RUN: env KRAFTWERK_VM_EVALUATED=1000 kraftwerk-lift %t.exe --func=pi_deep --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=FEW
 # FEW: pi_deep: devirtualized
+# All rounds together have a limit, too: the second one would need 874.
+# RUN: env KRAFTWERK_VM_ALL_ROUNDS=5000 KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=TOGETHER
+# TOGETHER: round 0: {{.*}}, 5001 ops
+# TOGETHER-NOT: round 1:
+# TOGETHER: pi_finds: not devirtualized: the evaluation budget of all rounds ran out
+
+# Flags of arithmetic with the stack pointer that are the same wherever a stack
+# is (no carry, not zero) are constants; its parity and sign are not.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"win_rsp","view":"c","abi":"win64","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=RSP
+# RSP: ; devirtualized: 5 virtual instructions
+# RSP: >> 63) | {{.*}}^ 2) | 0x45000;
 
 # Of three stores to one slot, the first is dead and not evaluated (the number
 # of operations tells); the second is read by another pointer.
@@ -177,10 +188,10 @@
 # OTHER: * 3 + 1;
 
 # Each against the program run in the emulated Windows environment.
-# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_walks:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=win_rsp --func=pi_walks:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # What is unused is erased as the evaluation goes, for large functions; here from
 # the start.
-# RUN: env KRAFTWERK_VM_ERASE_AFTER=0 kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=pi_walks:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
+# RUN: env KRAFTWERK_VM_ERASE_AFTER=0 kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140020000 --devirtualize --abi=win64 --trials=10 --func=win_err --func=win_lock --func=win_tramp --func=vm_twice --func=win_heap --func=win_back --func=win_side --func=win_web --func=win_webj --func=pi_le --func=pi_le:small,any --func=win_alias --func=win_rsp --func=pi_walks:small,any --func=pi_took --func=pi_sel:small,any --func=pi_finds:small,any --func=vm_rt --func=pi_sum:small,small --func=pi_deep:small,small --func=pi_many --func=pi_many:small --func=fa_loop:small,int | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS win_err
 # DIFF: PASS win_lock
 # DIFF: PASS win_tramp
@@ -193,6 +204,7 @@
 # DIFF: PASS pi_le
 # DIFF: PASS pi_le
 # DIFF: PASS win_alias
+# DIFF: PASS win_rsp
 # DIFF: PASS pi_walks
 # DIFF: PASS pi_took
 # DIFF: PASS pi_sel

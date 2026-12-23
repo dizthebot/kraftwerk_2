@@ -831,9 +831,41 @@ Tried and dropped: counting a global that was rewritten with the image's byte as
 
 Known gaps: code is taken as written only if its first byte was (`liftFragment`); an instruction patched behind its first byte is lifted from the image. Overlaying all written bytes would lift a fragment again whenever data near it changes. And the lift before the evaluation (`Resolve.cpp`) follows a constant return address into code that is only written at run time.
 
+## Flags of the stack pointer, and what is evaluated again (2026-12-23)
+
+Counted for crc32: its code is 6,334 different x86 instructions; the last round goes through 8.2 million (22.5 million operations), all rounds together through 130 million (353 million operations, 94% of the program points not for the first time). A third of the operations were in branches of which both sides are evaluated, almost all on flags of `sub rsp, N` and `add rsp, N`.
+
+- `ofAnyStack`: a flag of, or a comparison with, a stack address and a small constant is decided if it is the same at both ends of the addresses of programs and of kernels (64-bit only): carry, overflow, zero, and the half carry by the alignment at entry. Sign and parity stay unknown (the sign as well: 5% more, not worth another assumption). Test: `win_rsp`.
+- `learnFromOthers`: a new header starts with the bits that differed for the same code with other data. Also taking over which registers and bytes differed breaks functions, also without those that hold an address (pi_sel, check_license, parse_serial).
+- `kLiftFormat` is 40.
+- **Looking for the function that virtual code enters again** (`entryPointOf`) tries every function near by. For a program with a C runtime these are 340, and they took 196 s, all in proofs of which way a branch goes. A probe proves nothing on its path now (`underFacts`) and stops after 64 branches: 4 s. Functions that enter a virtual machine show it after under 1,000 operations. `KRAFTWERK_VM_TRACE=stops` prints `vm-probe`. Test: `vm_outer`, `native_scan`.
+- `maxAllRounds` is 200 million now (crc32 needs 186), and counts the functions entered again. `KRAFTWERK_VM_ALL_ROUNDS` changes it. Test: `TOGETHER`.
+
+Without assertions (`build-fast`), in seconds:
+
+| function | before | now | |
+|---|---|---|---|
+| crc32 | 348 | 136 | devirtualizes |
+| name_hash | 37 | 25 | devirtualizes |
+| op_xorshift | 19 | 14 | devirtualizes |
+| hex_digit | 15 | 12 | devirtualizes |
+| expected_serial | 41 min | 262 | budget |
+| check_license | not measured | 237 | budget |
+| parse_serial | 787 | 211 | budget |
+
+Tried and dropped, all with the same output but no gain in time:
+
+- Ways that come to a point in a state another one had there go on in its code: such ways are few (44 in a round of 88 million operations).
+- Doing a step (from one jump to the next) again from notes instead of evaluating it: 36% of crc32's operations are skipped, in the same time. Those skipped are arithmetic on constants, which costs next to nothing. **Count time, not operations.**
+- Remembering proofs by formula, and samples made of the constants in it: the many proofs were those of the probes.
+
+**Still over five minutes** (in the sweep over the private samples, as before): crc32 twice and op_xorshift once. op_xorshift is not slow for its operations: its first two rounds have 0.35 and 0.29 million, and then nothing is heard for minutes. Look at that first. One crc32 ends after 233 s without a message (limited to 14 GB; probably that), the other stops unrolling after 0.6 million operations and does not finish its first round in time.
+
+**What is left for the time**: the profile is flat (evaluating symbolic operations 45%, both sides of branches 16%, `enterPoint` 12%, `handleIndirectJump` 5%). Less time needs fewer evaluations: check_license evaluates again above all at 0x720000808CA3 (187 of 498 times). In 42 cases the registers differed only by where their values are defined, and 23 million operations went into those.
+
 ## The whole address, and limits that grow (2026-12-23)
 
-`kLiftFormat` is 39. crc32 devirtualizes (22 of 26; 11 virtual instructions, about 6 minutes, difftest passes with `:str,8`). It was no table loop, as guessed below: the bytecode is entries of 12 bytes, thousands of them, read through a pointer in the frame.
+crc32 devirtualizes (22 of 26; 11 virtual instructions, about 6 minutes, difftest passes with `:str,8`). It was no table loop, as guessed below: the bytecode is entries of 12 bytes, thousands of them, read through a pointer in the frame.
 
 - **What tells ways apart is the whole address** (`addressAround`, used by `blame`): only the bytes in which the first ways met differ were taken, for a bytecode pointer the lowest one or two. Entries 64 KB apart then were one point, wrongly merged, and all behind it was evaluated again. Test: `pi_walks`.
 - **Limits**: `maxUnrolled` (8 million) for the attempt that unrolls, after which the loop plan always gets its turn if there is a virtual machine (before: only after 8 branches). The rounds start with `maxEvaluated` (16 million); one that runs out doubles it for the next, up to `maxRound` (128 million; parse_serial ran out of 14 GB with 256) and `maxAllRounds` (600 million, about what 34 rounds took before) in total. `KRAFTWERK_VM_EVALUATED` sets the first two, for tests.

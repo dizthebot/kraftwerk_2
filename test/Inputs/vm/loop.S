@@ -178,6 +178,25 @@ program vm_single, code_single
 program vm_nested, code_nested
 program vm_states, code_states
 program vm_rec, code_rec
+// No virtual machine: as long as the string at rdi has other characters than
+// the two, each is another way on.
+.globl native_scan
+.type native_scan, @function
+native_scan:
+1:
+  movzx eax, byte ptr [rdi]
+  inc rdi
+  cmp al, 0x20
+  je 2f
+  cmp al, 0x09
+  jne 1b
+  inc rsi
+2:
+  mov byte ptr [rsi], al
+  cmp byte ptr [rdi], 0
+  jne 1b
+  ret
+.size native_scan, . - native_scan
 program vm_outer, code_outer
 program vm_grow, code_grow
 program vm_pointer, code_pointer

@@ -53,7 +53,8 @@ struct DevirtualizeOptions {
   // `maxRound` (more need more than 14 GB for some functions).
   uint64_t maxEvaluated = 16'000'000;
   uint64_t maxRound = 128'000'000;
-  uint64_t maxAllRounds = 600'000'000;
+  // Together: less than five minutes for the slowest function seen.
+  uint64_t maxAllRounds = 200'000'000;
   unsigned maxDepth = 8;             // nested calls evaluated inline
   /// If the exact evaluation fails, retry with writable memory that is
   /// read before it is written holding its initial (image) value; each
