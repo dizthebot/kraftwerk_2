@@ -3,7 +3,9 @@
 // cross references and string literals. Its own docking layout.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
+import { type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
+import { Dock } from '../phone';
+import { revealPane } from '../store';
 import { AgentPane } from './AgentPane';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
@@ -113,6 +115,7 @@ export function dexContext() { return { method: ds.sym ?? undefined, view: ds.ta
 export function openMethod(sym: string, push = true) {
   if (push && ds.sym && ds.sym !== sym) setDex({ history: [...ds.history, ds.sym].slice(-100) });
   setDex({ sym });
+  revealPane('code');
 }
 
 /** "La/b/C$D;" -> "a.b.C$D" */
@@ -441,7 +444,7 @@ export function DexDock() {
     });
   };
   return (<>
-    <DockviewReact components={components} onReady={onReady} theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+    <Dock components={components} onReady={onReady} />
     <DexTextDialog />
   </>);
 }

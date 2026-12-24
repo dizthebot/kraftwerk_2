@@ -202,6 +202,7 @@ export function stopAgent() {
 }
 
 export function AgentPane() {
+  const app = useStore((s) => s.features.app);
   const items = useStore((s) => s.agentItems);
   const busy = useStore((s) => s.agentBusy);
   const agent = useStore((s) => s.agent);
@@ -216,7 +217,7 @@ export function AgentPane() {
 
   useEffect(() => {
     const el = log.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    if (el && stick.current && items.length) el.scrollTop = el.scrollHeight;
   }, [items]);
 
   useEffect(() => {
@@ -313,9 +314,9 @@ export function AgentPane() {
               <p style={{ color: 'var(--warn)' }}>
                 The LLM endpoint is not reachable.{' '}
                 <button className="btn small primary" style={{ marginLeft: 4 }} onClick={() => setState({ dialog: { kind: 'models' } })}>
-                  Open Models Manager…
+                  {app ? 'Set the endpoint…' : 'Open Models Manager…'}
                 </button><br />
-                Or start manually: <code>llama-server -m model.gguf --jinja -c 32768 --parallel 1 --reasoning-budget 0 --port 8080</code>
+                {app ? 'On a PC in your network: ' : 'Or start manually: '}<code>llama-server -m model.gguf --jinja -c 32768 --parallel 1 --reasoning-budget 0 --port 8080{app ? ' --host 0.0.0.0' : ''}</code>
               </p>
             )}
             {session && suggestions.map((s, i) => (

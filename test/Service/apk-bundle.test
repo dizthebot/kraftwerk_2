@@ -1,0 +1,19 @@
+# A bundle of split APKs (.apks, .xapk; what the Android app makes of an
+# installed app): the DEX code of every split and the native libraries, which
+# are in a split of their own. A library opened from it is typed from the
+# app's native methods, also when it is opened again by its path. An app
+# without DEX code opens too.
+# REQUIRES: aarch64-cross, dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls %t/feat %t/projects
+# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/jni/native.c -o %t/libnative.so
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/jni/Native.java %S/../Inputs/PhoneUi.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/kw/jni/Native.class
+# RUN: %d8 --min-api 26 --output %t/feat %t/cls/PhoneUi.class
+# RUN: %python %S/../Inputs/check-apk-bundle.py kraftwerk-server %t | FileCheck %s
+#
+# CHECK: CLASSES OF ALL SPLITS OK
+# CHECK: LIBRARIES OF ALL SPLITS OK
+# CHECK: OPEN LIBRARY OK
+# CHECK: OPEN AGAIN BY PATH OK
+# CHECK: NATIVE ONLY OK
+# CHECK: BROKEN SPLIT OK

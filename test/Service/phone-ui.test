@@ -1,0 +1,31 @@
+# Studio's phone layout (web/src/phone.tsx, layout.ts) in a browser with a
+# phone's window and touch input: tabs, action buttons, back, the graph under
+# fingers, two columns, a DEX file, the desktop layout as before, and the
+# Android app's Studio when its engine crashes.
+#
+# REQUIRES: studio-browser, dex-tools
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O1 -fno-inline -fno-asynchronous-unwind-tables -ffreestanding -nostdlib -static -fuse-ld=lld %S/../Inputs/phone-ui.c -o %t/prog
+# RUN: javac --release 8 -d %t/classes %S/../Inputs/PhoneUi.java
+# RUN: %d8 --min-api 26 --output %t %t/classes/PhoneUi.class
+# RUN: node %S/../Inputs/check-phone-ui.mjs %studio-browser kraftwerk-server %studio-web %t | FileCheck %s
+#
+# CHECK: STATE FEATURES OK
+# CHECK: PHONE LAYOUT OK
+# CHECK: FUNCTION SHOWS LIFT OK
+# CHECK: TAP SELECTS VARIABLE OK
+# CHECK: RENAME VARIABLE OK
+# CHECK: BACK OK
+# CHECK: ACTION KEYS OK
+# CHECK: GRAPH PAN OK
+# CHECK: GRAPH PINCH OK
+# CHECK: MORE PANES OK
+# CHECK: MENU OK
+# CHECK: TWO COLUMNS OK
+# CHECK: DEX OK
+# CHECK: DESKTOP OK
+# CHECK: APP FEATURES OK
+# CHECK: REOPENS AFTER A CRASH OK
+# CHECK: NO CRASH LOOP OK
+# CHECK: APP OPEN DIALOG OK
+# CHECK: NO PAGE ERRORS OK

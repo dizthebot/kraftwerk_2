@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Support/MiniDump.h"
+#include "kraftwerk/Service/Https.h"
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/DexSession.h"
@@ -33,6 +34,7 @@
 #include "kraftwerk/Service/OssIndex.h"
 #include "kraftwerk/Service/Tools.h"
 #include "ModelManager.h"
+#include "ServerMain.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/CommandLine.h"
@@ -72,13 +74,22 @@
 #include <condition_variable>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 
 using namespace kraftwerk;
 using namespace kraftwerk::service;
+
+/// Whether this is the engine of the Android app (AndroidEngine.cpp sets it;
+/// tests of Studio's side of the app do too).
+static bool isAndroidApp() {
+  const char *e = getenv("KRAFTWERK_APP");
+  return e && *e;
+}
 namespace json = llvm::json;
 using llvm::formatv;
 
@@ -91,6 +102,15 @@ static llvm::cl::opt<std::string> host(
     "host", llvm::cl::init("127.0.0.1"),
     llvm::cl::desc("address to listen on (keep it local: the API reads and "
                    "writes files)"));
+static llvm::cl::opt<bool> portFallback(
+    "port-fallback",
+    llvm::cl::desc("take any free port when --port is in use"));
+static llvm::cl::opt<bool> requireToken(
+    "require-token",
+    llvm::cl::desc("answer only requests that carry a secret token (other "
+                   "users and apps on this machine can reach the port); the "
+                   "printed URL contains it. $KRAFTWERK_TOKEN sets the token "
+                   "and turns this on"));
 static llvm::cl::opt<std::string> projectDirOpt(
     "project-dir",
     llvm::cl::desc("where project databases go (default: a per-user "
@@ -625,6 +645,13 @@ struct State {
 State state;
 kraftwerk::server::ModelManager modelMgr;
 
+/// An agent conversation being answered (for the activity report).
+std::atomic<unsigned> agentRuns{0};
+struct AgentRun {
+  AgentRun() { ++agentRuns; }
+  ~AgentRun() { --agentRuns; }
+};
+
 json::Value candidateJson(const DebugCandidate &c) {
   json::Object o{{"path", c.path}, {"exists", c.exists}, {"matches", c.matches}};
   if (!c.note.empty())
@@ -1152,6 +1179,35 @@ bool runCurlRequest(
     const std::function<bool()> &isCancelled, int &httpStatus,
     std::string &bodyOut, std::string &error, bool followRedirects = false) {
   httpStatus = 0;
+  if (hostHttps()) {
+    HttpsRequest r;
+    r.url = url;
+    r.method = method;
+    r.bearer = apiKey;
+    r.accept = acceptHeader;
+    r.userAgent = "kraftwerk";
+    r.json = bodyText;
+    r.connectSeconds = connectTimeoutSec;
+    r.totalSeconds = maxTimeSec;
+    r.followRedirects = followRedirects;
+    r.isCancelled = isCancelled;
+    bool stopped = false;
+    r.onData = [&](const char *data, size_t n) {
+      if (!onChunk)
+        bodyOut.append(data, n);
+      else if (!onChunk(data, n))
+        stopped = true;
+      return !stopped;
+    };
+    httpStatus = hostHttps()(r, error);
+    if (stopped || (isCancelled && isCancelled())) {
+      error = "stopped";
+      return false;
+    }
+    if (!httpStatus)
+      error = "cannot reach " + url + " (" + error + ")";
+    return httpStatus != 0;
+  }
   auto curl = llvm::sys::findProgramByName("curl");
   if (!curl) {
     error = "HTTPS endpoint requires OpenSSL or `curl` on PATH";
@@ -1640,6 +1696,7 @@ void runDexAgent(json::Object body, std::shared_ptr<DexSession> dex, EventStream
     cfg = state.agent;
   }
   state.agentCancel = false;
+  AgentRun running;
   json::Array messages;
   messages.push_back(json::Object{{"role", "system"}, {"content", dexAgentSystemPrompt(*dex)}});
   if (const json::Object *ctx = body.getObject("context")) {
@@ -1716,6 +1773,7 @@ void runJsAgent(json::Object body, std::shared_ptr<JsSession> js, EventStream &e
     cfg = state.agent;
   }
   state.agentCancel = false;
+  AgentRun running;
   json::Array messages;
   messages.push_back(json::Object{{"role", "system"}, {"content", jsAgentSystemPrompt(*js)}});
   if (const json::Object *ctx = body.getObject("context")) {
@@ -1792,6 +1850,7 @@ void runWasmAgent(json::Object body, std::shared_ptr<WasmSession> wasm, EventStr
     cfg = state.agent;
   }
   state.agentCancel = false;
+  AgentRun running;
   json::Array messages;
   messages.push_back(json::Object{{"role", "system"}, {"content", wasmAgentSystemPrompt(*wasm)}});
   if (const json::Object *ctx = body.getObject("context")) {
@@ -1855,6 +1914,7 @@ void runModelAgent(json::Object body, std::shared_ptr<ModelSession> model, Event
     cfg = state.agent;
   }
   state.agentCancel = false;
+  AgentRun running;
   json::Array messages;
   messages.push_back(json::Object{{"role", "system"}, {"content", modelAgentSystemPrompt(*model)}});
   if (const json::Object *ctx = body.getObject("context")) {
@@ -1933,6 +1993,7 @@ void runAgent(json::Object body, httplib::DataSink &sink) {
     cfg = state.agent;
   }
   state.agentCancel = false;
+  AgentRun running;
 
   json::Array messages;
   messages.push_back(json::Object{{"role", "system"},
@@ -3489,7 +3550,10 @@ void addRoutes(httplib::Server &svr) {
   svr.Get("/api/state", [](const httplib::Request &, httplib::Response &res) {
     sendJson(res, json::Object{{"session", currentSessionJson()},
                                {"agent", agentConfigJson()},
-                               {"version", kraftwerk::kVersion}});
+                               {"version", kraftwerk::kVersion},
+                               // Studio hides what this build cannot do.
+                               {"features", json::Object{{"emulation", haveEmulator()},
+                                                         {"app", isAndroidApp()}}}});
   });
 
   svr.Get("/api/recent", [](const httplib::Request &, httplib::Response &res) {
@@ -5551,6 +5615,12 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(o));
   });
 
+  // What runs in the background, as one line (kraftwerkServerActivity).
+  svr.Get("/api/activity", [](const httplib::Request &, httplib::Response &res) {
+    ServerActivity a = kraftwerkServerActivity();
+    sendJson(res, json::Object{{"what", u8(a.what)}, {"percent", a.percent}});
+  });
+
   // The lifts that ran or run in the background (newest last).
   svr.Get("/api/jobs", [](const httplib::Request &, httplib::Response &res) {
     json::Array arr;
@@ -6022,6 +6092,23 @@ void addRoutes(httplib::Server &svr) {
     if (state.patch)
       state.patch->cancel = true;
     sendJson(res, json::Object{{"ok", true}});
+  });
+
+  // The binary of the last build, for a client that cannot reach the file
+  // (the Android app keeps it in its private storage).
+  svr.Get("/api/patch/output", [](const httplib::Request &, httplib::Response &res) {
+    std::string path;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      if (state.patch && !state.patch->running && state.patch->result.ok)
+        path = state.patch->result.output;
+    }
+    if (path.empty())
+      return sendError(res, "no patched binary", 404);
+    auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    if (!buf)
+      return sendError(res, "cannot read " + path + ": " + buf.getError().message(), 404);
+    res.set_content((*buf)->getBufferStart(), (*buf)->getBufferSize(), "application/octet-stream");
   });
 
   svr.Post("/api/patch/ir", [](const httplib::Request &req, httplib::Response &res) {
@@ -6541,8 +6628,88 @@ json::Object liftResultJson(const Job &job) {
 }
 } // namespace
 
-int main(int argc, char **argv) {
-  llvm::InitLLVM init(argc, argv);
+namespace {
+/// The port the server listens on (--port, or what --port-fallback found).
+unsigned listenPort = 0;
+/// The API token; empty: no token is asked for.
+std::string apiToken;
+
+/// 256 random bits in hex.
+std::string randomToken() {
+  std::random_device rd;
+  std::string bytes;
+  for (int i = 0; i < 8; ++i) {
+    uint32_t v = rd();
+    bytes.append(reinterpret_cast<const char *>(&v), sizeof(v));
+  }
+  return llvm::toHex(bytes, /*LowerCase=*/true);
+}
+
+/// Compares in time that does not depend on where the strings differ.
+bool sameToken(llvm::StringRef a, llvm::StringRef b) {
+  if (a.size() != b.size())
+    return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < a.size(); ++i)
+    diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+  return diff == 0;
+}
+
+/// Cookies are shared between the ports of a host: the name carries it.
+std::string tokenCookieName() {
+  return "kraftwerk_token_" + std::to_string(listenPort);
+}
+
+/// Does the request carry the token, as the cookie or as a bearer token?
+bool hasToken(const httplib::Request &req) {
+  llvm::StringRef auth;
+  std::string header = req.get_header_value("Authorization");
+  auth = header;
+  if (auth.consume_front("Bearer ") && sameToken(auth, apiToken))
+    return true;
+  std::string name = tokenCookieName();
+  for (size_t i = 0, n = req.get_header_value_count("Cookie"); i < n; ++i) {
+    std::string cookies = req.get_header_value("Cookie", "", i);
+    llvm::SmallVector<llvm::StringRef> parts;
+    llvm::StringRef(cookies).split(parts, ';');
+    for (llvm::StringRef c : parts) {
+      auto [k, v] = c.trim().split('=');
+      if (k == name && sameToken(v, apiToken))
+        return true;
+    }
+  }
+  return false;
+}
+
+/// The token check. True: the request was answered here. Opening
+/// /?token=... sets the cookie and goes on to the page without the token in
+/// its address (it would stay in the history).
+bool checkToken(const httplib::Request &req, httplib::Response &res) {
+  if (apiToken.empty())
+    return false;
+  if (req.method == "GET" && req.path == "/" && req.has_param("token") &&
+      sameToken(req.get_param_value("token"), apiToken)) {
+    httplib::Params rest = req.params;
+    rest.erase("token");
+    std::string query = httplib::detail::params_to_query_str(rest);
+    res.set_header("Set-Cookie", tokenCookieName() + "=" + apiToken +
+                                     "; Path=/; HttpOnly; SameSite=Strict");
+    res.set_header("Cache-Control", "no-store");
+    res.set_redirect(query.empty() ? "/" : "/?" + query, 303);
+    return true;
+  }
+  if (hasToken(req))
+    return false;
+  res.status = 401;
+  res.set_content("{\"error\":\"missing or wrong token (open the URL "
+                  "kraftwerk-server printed)\"}",
+                  "application/json");
+  return true;
+}
+} // namespace
+
+int kraftwerkServerMain(int argc, const char *const *argv,
+                        const std::function<void(unsigned)> &ready) {
   kraftwerk::installCopyrightVersion();
   llvm::cl::ParseCommandLineOptions(
       argc, argv, kraftwerk::withCopyright("Kraftwerk Studio server\n").c_str());
@@ -6935,7 +7102,7 @@ int main(int argc, char **argv) {
   // curl and the tools send no Origin and are not affected.
   svr.set_pre_routing_handler([](const httplib::Request &req,
                                  httplib::Response &res) {
-    std::string p = std::to_string(unsigned(port));
+    std::string p = std::to_string(listenPort);
     std::vector<std::string> hosts = {"127.0.0.1:" + p, "localhost:" + p,
                                       "[::1]:" + p};
     std::string h = host;
@@ -6972,6 +7139,8 @@ int main(int argc, char **argv) {
         return httplib::Server::HandlerResponse::Handled;
       }
     }
+    if (checkToken(req, res))
+      return httplib::Server::HandlerResponse::Handled;
     return httplib::Server::HandlerResponse::Unhandled;
   });
   addRoutes(svr);
@@ -7008,17 +7177,74 @@ int main(int argc, char **argv) {
     });
   }
 
-  if (host != "127.0.0.1" && host != "localhost" && host != "::1")
-    llvm::errs() << "warning: listening on " << host
-                 << "; the API can read any file this user can read\n";
-  llvm::outs() << "Kraftwerk " << kraftwerk::kVersion << "  " << kraftwerk::kCopyright << "\n";
-  llvm::outs() << "Kraftwerk Studio on http://" << host << ":" << port
-               << (web.empty() ? " (frontend not built)" : "") << "\n";
-  llvm::outs().flush();
-  if (!svr.listen(host.c_str(), int(port))) {
+  if (const char *env = std::getenv("KRAFTWERK_TOKEN"); env && *env) {
+    apiToken = env;
+    if (!llvm::all_of(apiToken, [](char c) { return llvm::isAlnum(c); }) ||
+        apiToken.size() < 32) {
+      llvm::errs() << "KRAFTWERK_TOKEN must be at least 32 letters and digits\n";
+      return 1;
+    }
+  } else if (requireToken) {
+    apiToken = randomToken();
+  }
+
+  if (port != 0 && svr.bind_to_port(host, int(port))) {
+    listenPort = port;
+  } else if (port == 0 || portFallback) {
+    svr.stop(); // httplib refuses every bind after a failed one until then
+    int any = svr.bind_to_any_port(host);
+    listenPort = any > 0 ? unsigned(any) : 0;
+  }
+  if (!listenPort) {
     llvm::errs() << "cannot listen on " << host << ":" << port
                  << " (is another kraftwerk-server running?)\n";
     return 1;
   }
-  return 0;
+
+  if (host != "127.0.0.1" && host != "localhost" && host != "::1")
+    llvm::errs() << "warning: listening on " << host
+                 << "; the API can read any file this user can read\n";
+  llvm::outs() << "Kraftwerk " << kraftwerk::kVersion << "  " << kraftwerk::kCopyright << "\n";
+  llvm::outs() << "Kraftwerk Studio on http://" << host << ":" << listenPort
+               << (requireToken && !apiToken.empty() ? "/?token=" + apiToken : "")
+               << (web.empty() ? " (frontend not built)" : "") << "\n";
+  llvm::outs().flush();
+  if (ready)
+    ready(listenPort);
+  return svr.listen_after_bind() ? 0 : 1;
 }
+
+ServerActivity kraftwerkServerActivity() {
+  auto percent = [](uint64_t done, uint64_t total) {
+    return total ? int(std::min<uint64_t>(100, 100 * done / total)) : -1;
+  };
+  std::lock_guard<std::mutex> g(state.mu);
+  if (auto &j = state.liftAll; j && j->running && !j->cancel) {
+    // Both phases count, as in Studio.
+    uint64_t sigs = j->analysis.total, lifts = j->total;
+    return {"Lifting all functions", percent(std::min<uint64_t>(j->analysis.done, sigs) + j->done, sigs + lifts)};
+  }
+  if (auto &j = state.analysis; j && j->running && !j->cancel)
+    return {"Analyzing functions", percent(j->done, j->total)};
+  if (auto &j = state.discovery; j && j->running && !j->progress.cancel)
+    return {"Finding functions", -1};
+  if (auto &j = state.naming; j && j->running && !j->cancel)
+    return {"Naming with AI", percent(j->done, j->total)};
+  if (auto &j = state.patch; j && j->running && !j->cancel)
+    return {"Building the patched binary", -1};
+  if (auto &j = state.debugLoad; j && !j->done && !j->progress.cancel)
+    return {"Loading debug info", percent(j->progress.done, j->progress.total)};
+  if (agentRuns)
+    return {"The agent is working", -1};
+  for (auto &[id, j] : state.jobs)
+    if (!j->done && !j->cancel)
+      return {"Lifting " + (j->name.empty() ? hex(j->addr) : j->name), -1};
+  return {};
+}
+
+#ifndef KRAFTWERK_SERVER_LIBRARY
+int main(int argc, char **argv) {
+  llvm::InitLLVM init(argc, argv);
+  return kraftwerkServerMain(argc, argv, nullptr);
+}
+#endif

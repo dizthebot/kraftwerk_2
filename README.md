@@ -464,7 +464,7 @@ serves the UI; nothing leaves your machine.
 - ML model files (`.pt`, `.pth`, `.ckpt`, `.gguf`, `.safetensors`, `.onnx`,
   `.keras`, `.h5`, `.pkl`, `.joblib`) with static safety findings and tensor
   inspection.
-- Android APKs / DEX files and Java `.class` / `.jar` / `.war` archives with
+- Android APKs (also bundles of split APKs: `.apks`, `.xapk`, `.apkm`), DEX files and Java `.class` / `.jar` / `.war` archives with
   Java, smali / JVM bytecode, `jir`, JNI C and LLVM IR views and a
   deobfuscate switch.
 - JavaScript and HTML files (`.js`, `.mjs`, `.cjs`, `.html`) with formatted
@@ -572,6 +572,7 @@ that is not devirtualized, with the reason) instead of being guessed.
 - [`docs/ml-models-design.md`](docs/ml-models-design.md): ML model file safety checks
 - [`docs/re-model-plan.md`](docs/re-model-plan.md): the local RE models and the OSS index
 - [`docs/lean-verification.md`](docs/lean-verification.md): Lean proofs of deobfuscation steps
+- [`docs/android-app.md`](docs/android-app.md): Studio as an Android app, with the engine in it
 - [`docs/webui.md`](docs/webui.md): Kraftwerk Studio
 - [`docs/security.md`](docs/security.md): security review (hostile
   binaries, the local server, the agent)

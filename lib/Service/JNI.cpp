@@ -314,18 +314,23 @@ std::vector<ApkLib> service::apkNativeLibs(const std::string &apkPath) {
     llvm::consumeError(zip.takeError());
     return out;
   }
-  for (const auto &e : zip->entries()) {
-    llvm::StringRef n = e.name;
-    if (!n.starts_with("lib/") || !n.ends_with(".so"))
-      continue;
-    llvm::SmallVector<llvm::StringRef, 4> parts;
-    n.split(parts, '/');
-    if (parts.size() != 3)
-      continue;
-    out.push_back({e.name, parts[1].str(), e.size});
-  }
+  llvm::consumeError(dex::forEachApk(*zip, [&](llvm::StringRef prefix, const dex::ZipArchive &apk) {
+    for (const auto &e : apk.entries()) {
+      llvm::StringRef n = e.name;
+      if (!n.starts_with("lib/") || !n.ends_with(".so"))
+        continue;
+      llvm::SmallVector<llvm::StringRef, 4> parts;
+      n.split(parts, '/');
+      if (parts.size() != 3)
+        continue;
+      out.push_back({(prefix + n).str(), parts[1].str(), e.size});
+    }
+    return llvm::Error::success();
+  }));
   return out;
 }
+
+static constexpr llvm::StringLiteral kSourceFile = "apk-path.txt";
 
 std::string service::extractApkEntry(const std::string &apkPath,
                                      const std::string &entry,
@@ -345,7 +350,20 @@ std::string service::extractApkEntry(const std::string &apkPath,
     error = llvm::toString(zip.takeError());
     return "";
   }
-  const auto *e = zip->find(entry);
+  // In a bundle: the APK's name, then the entry in it.
+  std::string inner = entry;
+  if (size_t at = entry.find("!/"); at != std::string::npos) {
+    const auto *a = zip->find(entry.substr(0, at));
+    auto bytes = a ? zip->extract(*a) : llvm::createStringError("no such APK in the bundle");
+    if (bytes)
+      zip = dex::ZipArchive::open(std::move(*bytes));
+    if (!bytes || !zip) {
+      error = entry + ": " + llvm::toString(bytes ? zip.takeError() : bytes.takeError());
+      return "";
+    }
+    inner = entry.substr(at + 2);
+  }
+  const auto *e = zip->find(inner);
   if (!e) {
     error = "no entry " + entry + " in " + apkPath;
     return "";
@@ -356,7 +374,9 @@ std::string service::extractApkEntry(const std::string &apkPath,
     return "";
   }
   llvm::SmallString<256> path(projectDataPath(apkPath, "libs"));
-  llvm::sys::path::append(path, entry);
+  llvm::SmallString<256> source(path);
+  llvm::sys::path::append(source, kSourceFile);
+  llvm::sys::path::append(path, inner);
   llvm::sys::fs::create_directories(llvm::sys::path::parent_path(path));
   std::error_code ec;
   llvm::raw_fd_ostream os(path, ec);
@@ -365,7 +385,22 @@ std::string service::extractApkEntry(const std::string &apkPath,
     return "";
   }
   os.write(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+  // For apkOfLibrary: the directory's name does not tell the APK's path.
+  llvm::raw_fd_ostream(source, ec) << apkPath;
   return path.str().str();
+}
+
+std::string service::apkOfLibrary(const std::string &path) {
+  if (size_t at = path.find(".kraftwerk-libs/"); at != std::string::npos)
+    return path.substr(0, at);
+  // DIR/lib/<abi>/<name>.so
+  llvm::StringRef dir = path;
+  for (int i = 0; i < 3; ++i)
+    dir = llvm::sys::path::parent_path(dir);
+  llvm::SmallString<256> source(dir);
+  llvm::sys::path::append(source, kSourceFile);
+  auto buf = llvm::MemoryBuffer::getFile(source);
+  return buf ? (*buf)->getBuffer().trim().str() : "";
 }
 
 std::optional<Prototype> service::jniFunction(unsigned slot) {

@@ -9,6 +9,16 @@ find_package(MLIR REQUIRED CONFIG)
 message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR} (LLVM ${LLVM_PACKAGE_VERSION})")
 
+# Cross builds (Android): the LLVM packages name tblgen tools that run on the
+# target; use the ones of a native build.
+set(KRAFTWERK_NATIVE_LLVM_BIN "" CACHE PATH "bin/ of an LLVM/MLIR build for the build machine (cross builds)")
+if(KRAFTWERK_NATIVE_LLVM_BIN)
+  set(MLIR_TABLEGEN_EXE ${KRAFTWERK_NATIVE_LLVM_BIN}/mlir-tblgen)
+  set(MLIR_TABLEGEN_TARGET "")
+  set(LLVM_TABLEGEN_EXE ${KRAFTWERK_NATIVE_LLVM_BIN}/llvm-tblgen)
+  set(LLVM_TABLEGEN_TARGET "")
+endif()
+
 set(LLVM_LIT_ARGS "-sv" CACHE STRING "Default options for lit")
 set(LLVM_RUNTIME_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/bin)
 set(LLVM_LIBRARY_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/lib)

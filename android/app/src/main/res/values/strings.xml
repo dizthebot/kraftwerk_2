@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kraftwerk Studio</string>
+    <string name="copyright">Kraftwerk™ © 2026 Peter Garba</string>
+    <string name="starting">Starting the engine…</string>
+    <string name="restarting">The engine stopped and is starting again…</string>
+    <string name="failed">The engine keeps stopping. Switch to another app and back to start it again.</string>
+    <string name="opening">Opening %1$s…</string>
+    <string name="not_opened">%1$s was not opened: %2$s</string>
+    <string name="saved">Saved</string>
+    <string name="not_saved">Not saved: %1$s</string>
+    <string name="no_file">There is no file in what was shared</string>
+    <string name="filter_apps">Filter installed apps…</string>
+    <string name="jobs">Long jobs</string>
+    <string name="job_done">Finished: %1$s</string>
+    <string name="job_stopped">The engine stopped: %1$s</string>
+    <string name="no_app">No app opens this link</string>
+</resources>

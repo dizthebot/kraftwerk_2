@@ -49,6 +49,8 @@ let hideTimer: ReturnType<typeof setTimeout> | undefined;
 /** The mouse rests on `shown` at (x, y): after a moment, its entry if the
  *  library has one. */
 export function hoverName(shown: string, x: number, y: number) {
+  // A tap also "enters" the name, and nothing would leave it.
+  if (window.matchMedia('(hover: none)').matches) return;
   const name = libraryName(shown);
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return;
   clearTimeout(hideTimer);

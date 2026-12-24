@@ -44,7 +44,7 @@ bool DexSession::looksLikeDex(const std::string &path) {
     llvm::consumeError(z.takeError());
     return false;
   }
-  if (z->find("classes.dex") != nullptr)
+  if (hasAppCode(*z))
     return true;
   for (const ZipArchive::Entry &e : z->entries())
     if (llvm::StringRef(e.name).ends_with(".class"))

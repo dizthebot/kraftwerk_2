@@ -38,6 +38,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/xxhash.h"
 
 using namespace mlir;
 using namespace kraftwerk::jir;
@@ -281,8 +282,9 @@ LogicalResult kraftwerk::jir::translateToLLVMIR(ModuleOp input, llvm::LLVMContex
       auto ptr = LLVM::LLVMPointerType::get(c);
       std::string data = op.getValue().str();
       data.push_back('\0');
-      // One global per distinct string.
-      std::string gname = "jir.str." + std::to_string(llvm::hash_value(data) & 0xffffffffu);
+      // One global per distinct string. (Not llvm::hash_value: its seed
+      // changes from run to run, and so would the names.)
+      std::string gname = "jir.str." + std::to_string(llvm::xxh3_64bits(data));
       if (!m.lookupSymbol(gname)) {
         OpBuilder::InsertionGuard g(rw);
         rw.setInsertionPointToStart(m.getBody());

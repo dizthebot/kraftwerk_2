@@ -7,6 +7,9 @@
 # RUN: %d8 --min-api 26 --output %t %t/cls/*.class
 # RUN: kraftwerk-dex --emit=llvm --class='LOps;' %t/classes.dex > %t/ops.ll
 # RUN: opt -passes=verify -disable-output %t/ops.ll
+# The labels of strings do not change from run to run.
+# RUN: grep -q "@jir.str." %t/ops.ll
+# RUN: kraftwerk-dex --emit=llvm --class='LOps;' %t/classes.dex | diff %t/ops.ll -
 # RUN: FileCheck %s < %t/ops.ll
 # CHECK-LABEL: define i32 @"LOps;->compares(JJFFDD)I"
 # CHECK: fcmp olt float

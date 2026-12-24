@@ -1,5 +1,6 @@
-# Release builds for Linux (x64), Windows (x64) and macOS (arm64), through the
-# same scripts as a local build (scripts/build.sh, scripts/build.ps1).
+# Release builds for Linux (x64), Windows (x64), macOS (arm64) and Android
+# (arm64), through the same scripts as a local build (scripts/build.sh,
+# scripts/build.ps1, scripts/build-android.sh).
 #
 # - Run manually (Actions > release > Run workflow) to build and upload the
 #   packages as workflow artifacts only.
@@ -323,15 +324,160 @@ jobs:
             kraftwerk-*.zip
           if-no-files-found: error
 
-  release:
+  # Kraftwerk Studio for Android (arm64). Needs the native LLVM/MLIR and Z3 of
+  # the Linux build, for its table generators. Does not hold back a release:
+  # without this job it has no APK. Repository secrets for signing:
+  # ANDROID_KEYSTORE (base64), ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+  # ANDROID_KEY_PASSWORD (if it differs). Without them the APK is unsigned and
+  # stays a workflow artifact.
+  android:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      NDK: 30.0.16248370
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-15 lld-15 libsqlite3-dev zlib1g-dev pkg-config zstd
+          sudo ln -sf /usr/bin/ld.lld-15 /usr/local/bin/ld.lld
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdk" --licenses > /dev/null
+          "$sdk" "ndk;$NDK" "platforms;android-37.0"
+
+      # The build job has archived both.
+      - name: Native LLVM/MLIR and Z3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p deps
+          for c in "$LLVM_CACHE" "$Z3_CACHE"; do
+            gh release download "deps-$c" --pattern "$c-linux-x64.tar.zst" --repo "$GITHUB_REPOSITORY" --dir deps
+            zstd -d -c "deps/$c-linux-x64.tar.zst" | tar -xf - -C deps
+            rm "deps/$c-linux-x64.tar.zst"
+          done
+
+      - name: Restore Android dependencies
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            deps/android/llvm-install
+            deps/android/z3-install
+            deps/android/sqlite
+          key: android-${{ env.LLVM_CACHE }}-${{ env.NDK }}-${{ hashFiles('scripts/build-android.sh') }}
+          restore-keys: android-${{ env.LLVM_CACHE }}-${{ env.NDK }}-
+
+      # As in the build job: a rerun goes on where a timeout stopped LLVM.
+      - name: Install sccache
+        if: steps.deps.outputs.cache-matched-key == ''
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Restore sccache
+        if: steps.deps.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v6
+        with:
+          path: deps/sccache
+          key: sccache-android-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sccache-android-
+
+      - name: kraftwerk-tblgen
+        env:
+          CC: clang-15
+          CXX: clang++-15
+        run: |
+          git clone --depth 1 https://github.com/pgarba/SiMBA-.git deps/simba
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DLLVM_USE_LINKER=lld \
+            -DMLIR_DIR="$PWD/deps/llvm-install/lib/cmake/mlir" -DZ3_DIR="$PWD/deps/z3-install/lib/cmake/z3" \
+            -DKRAFTWERK_SIMBA_DIR="$PWD/deps/simba" -DKRAFTWERK_WITH_UNICORN=OFF
+          cmake --build build --target kraftwerk-tblgen
+
+      - name: Android dependencies
+        id: android-deps
+        timeout-minutes: 300
+        run: |
+          if [ -z "${{ steps.deps.outputs.cache-matched-key }}" ]; then
+            export SCCACHE_DIR=$PWD/deps/sccache SCCACHE_CACHE_SIZE=6G
+            export CMAKE_C_COMPILER_LAUNCHER=sccache CMAKE_CXX_COMPILER_LAUNCHER=sccache
+          fi
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK
+          for s in llvm z3 sqlite; do scripts/build-android.sh --step $s; done
+
+      - name: Save Android dependencies
+        if: steps.android-deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            deps/android/llvm-install
+            deps/android/z3-install
+            deps/android/sqlite
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Save sccache
+        if: always() && steps.deps.outputs.cache-matched-key == '' && steps.android-deps.outcome != 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: deps/sccache
+          key: sccache-android-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Engine and web UI
+        run: |
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK
+          scripts/build-android.sh --step engine
+          scripts/build-android.sh --step web
+
+      # Only this step sees the key.
+      - name: App
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KRAFTWERK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KRAFTWERK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KRAFTWERK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then v=${GITHUB_REF_NAME#v}; else v=dev-${GITHUB_SHA::8}; fi
+          name=unsigned-$v-android-arm64
+          if [ -n "$KEYSTORE" ]; then
+            export KRAFTWERK_KEYSTORE=$RUNNER_TEMP/release.keystore
+            trap 'rm -f "$KRAFTWERK_KEYSTORE"' EXIT
+            (umask 077; base64 -d <<< "$KEYSTORE" > "$KRAFTWERK_KEYSTORE")
+            name=kraftwerk-$v-android-arm64
+          fi
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK
+          scripts/build-android.sh --step app --release
+          mv android/app/build/outputs/apk/release/*.apk "$name.apk"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.apk
+          if-no-files-found: error
+
+  release:
+    needs: [build, android]
+    if: ${{ !cancelled() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
+          pattern: kraftwerk-*   # not an unsigned APK
           path: dist
           merge-multiple: true
 

@@ -25,6 +25,7 @@
 #include "kraftwerk/Service/Patcher.h"
 
 #include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Service/FunctionEmulator.h"
@@ -1370,7 +1371,9 @@ PatchResult service::buildPatchedBinary(Session &session,
                           .str());
 
   // Verification in the emulator.
-  if (opts.verify) {
+  if (opts.verify && !haveEmulator()) {
+    res.notes.push_back("not verified: this build has no emulator");
+  } else if (opts.verify) {
     auto patched = BinaryImage::load(outPath);
     if (!patched) {
       res.notes.push_back("verification skipped: cannot load the output: " +

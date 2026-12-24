@@ -17,6 +17,8 @@ static llvm::Error noEmulator() {
       "emulator (configured without Unicorn, -DKRAFTWERK_WITH_UNICORN=OFF)");
 }
 
+bool kraftwerk::haveEmulator() { return false; }
+
 llvm::Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &,
                                                    const EmulateOptions &) {
   return noEmulator();

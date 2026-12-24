@@ -139,7 +139,8 @@ export function GraphPane() {
   const [error, setError] = useState('');
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const host = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
+  // The mouse button or fingers that move the graph, where they are.
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
   const fitted = useRef('');
 
   const target = func ? func.addr : cursor !== null ? hex(cursor) : null;
@@ -208,7 +209,9 @@ export function GraphPane() {
   const center = (n: { x: number; y: number; w: number; h: number }, k = view.k) => {
     const el = host.current;
     if (!el || !el.clientWidth) return;
-    setView({ k, x: el.clientWidth / 2 - (n.x + n.w / 2) * k, y: el.clientHeight / 3 - (n.y + n.h / 2) * k });
+    // A block wider than the pane shows its start.
+    const x = n.w * k > el.clientWidth ? 8 - n.x * k : el.clientWidth / 2 - (n.x + n.w / 2) * k;
+    setView({ k, x, y: el.clientHeight / 3 - (n.y + n.h / 2) * k });
   };
 
   // New function: fit (small graphs) or show the entry at 100%; a hidden
@@ -228,7 +231,8 @@ export function GraphPane() {
     fitted.current = cfg.addr;
     if (laid.width * 0.9 < el.clientWidth && laid.height * 0.9 < el.clientHeight) { fit(); return; }
     const entry = laid.nodes.find((n) => n.id === cfg.addr);
-    if (entry) center(entry, 1);
+    // On a phone at least the width of the entry block, if readable.
+    if (entry) center(entry, Math.min(1, Math.max(0.55, el.clientWidth / (entry.w + 16))));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laid, size]);
 
@@ -241,6 +245,29 @@ export function GraphPane() {
     if (x1 < 0 || y1 < 0 || x0 > el.clientWidth || y0 > el.clientHeight) center(cursorNode);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cursorNode]);
+
+  // One pointer pans; two fingers also zoom around the point between them.
+  const onPointerMove = (e: React.PointerEvent) => {
+    const p = pointers.current;
+    const old = p.get(e.pointerId);
+    if (!old) return;
+    const other = [...p].find(([id]) => id !== e.pointerId)?.[1];
+    const now = { x: e.clientX, y: e.clientY };
+    p.set(e.pointerId, now);
+    if (!other) {
+      setView((v) => ({ ...v, x: v.x + now.x - old.x, y: v.y + now.y - old.y }));
+      return;
+    }
+    const r = host.current!.getBoundingClientRect();
+    const dist = (a: { x: number; y: number }) => Math.max(1, Math.hypot(a.x - other.x, a.y - other.y));
+    const mid = (a: { x: number; y: number }) => ({ x: (a.x + other.x) / 2 - r.left, y: (a.y + other.y) / 2 - r.top });
+    const m0 = mid(old), m1 = mid(now), zoom = dist(now) / dist(old);
+    setView((v) => {
+      const k = Math.min(3, Math.max(MIN_ZOOM, v.k * zoom));
+      return { k, x: m1.x - ((m0.x - v.x) * k) / v.k, y: m1.y - ((m0.y - v.y) * k) / v.k };
+    });
+  };
+  const onPointerUp = (e: React.PointerEvent) => { pointers.current.delete(e.pointerId); };
 
   const onWheel = (e: React.WheelEvent) => {
     const el = host.current!;
@@ -287,9 +314,13 @@ export function GraphPane() {
         <span style={{ color: 'var(--fg-dim)', fontSize: 11 }}>{view.k < 0.01 ? (view.k * 100).toFixed(1) : Math.round(view.k * 100)}%</span>
       </div>
       <div className="pane-body graph-host" ref={host} onWheel={onWheel}
-           onMouseDown={(e) => { if (e.button === 0 && (e.target as HTMLElement).closest('.gnode') === null) drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y }; }}
-           onMouseMove={(e) => { const d = drag.current; if (d) setView({ ...view, x: d.vx + e.clientX - d.x, y: d.vy + e.clientY - d.y }); }}
-           onMouseUp={() => { drag.current = null; }} onMouseLeave={() => { drag.current = null; }}>
+           onPointerDown={(e) => {
+             if (e.isPrimary) pointers.current.clear();
+             // The mouse selects text in the blocks; fingers pan anywhere.
+             if (e.pointerType === 'mouse' && (e.button !== 0 || (e.target as HTMLElement).closest('.gnode') !== null)) return;
+             pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+           }}
+           onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onPointerLeave={onPointerUp}>
         <svg width="100%" height="100%">
           <defs>
             {Object.entries(EDGE_COLOR).map(([k, c]) => (

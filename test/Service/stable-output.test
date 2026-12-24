@@ -1,0 +1,10 @@
+# The same input gives the same output in every run. Names followed the order
+# of addresses (which of a phi and the values copied into it gets the C
+# variable's name in the optimized IR; which string a jir label's hash
+# stands for), and so differed between runs and between machines. Ten runs:
+# each had an even chance of differing from the first.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/typed-c.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,CreateFileW,CloseHandle,GetConsoleScreenBufferInfoEx
+# RUN: %python %S/../Inputs/same-output.py 10 kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"either","view":"llvm_o2","resolve":true}' | FileCheck %s
+# CHECK: 10 runs, 1 output
+# CHECK: CreateMutexW

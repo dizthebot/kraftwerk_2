@@ -1,0 +1,18 @@
+# The API token (--require-token, $KRAFTWERK_TOKEN), --port-fallback and the
+# port in the Host check (tools/kraftwerk-server/kraftwerk-server.cpp).
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/../Inputs/check-api-token.py kraftwerk-server %t | FileCheck %s
+#
+# CHECK: NO TOKEN BY DEFAULT OK
+# CHECK: PORT IN USE OK
+# CHECK: PORT FALLBACK OK
+# CHECK: MISSING TOKEN OK
+# CHECK: WRONG TOKEN OK
+# CHECK: BEARER OK
+# CHECK: LOGIN OK
+# CHECK: COOKIE OK
+# CHECK: FOREIGN HOST OK
+# CHECK: FOREIGN ORIGIN OK
+# CHECK: PRINTED TOKEN OK
+# CHECK: BAD TOKEN SETTING OK

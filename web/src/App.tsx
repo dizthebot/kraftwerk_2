@@ -1,11 +1,14 @@
 import { COPYRIGHT } from './components/Logo';
 import { TypeHover } from './components/TypeHover';
 import { useEffect, useRef } from 'react';
-import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
-import { api, big, hex, type DebugInfo } from './api';
+import { type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
+import { api, big, hex, type DebugInfo, type SessionInfo } from './api';
 import {
   setDemangle, THEMES, type ThemeName, runCveCheck, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions, shownName } from './store';
 import { Toolbar } from './components/Toolbar';
+import { Splash } from './components/Logo';
+import { useLayout } from './layout';
+import { Dock, PhoneBar } from './phone';
 import { FunctionsPane } from './components/FunctionsPane';
 import { DisasmPane, openXrefs } from './components/DisasmPane';
 import { HexPane } from './components/HexPane';
@@ -179,6 +182,36 @@ function debugInfoLabel(d: DebugInfo): string {
   return `${kind}: not loaded`;
 }
 
+/** In the app the engine ends with the app, when the system needs memory or
+ *  when a file crashes it: opens the file that was open again (its names,
+ *  comments, lifts and position are in the project database), unless that is
+ *  what just stopped the engine. */
+async function reopenLast(): Promise<SessionInfo | null> {
+  const path = localStorage.getItem('kw.lastFile');
+  if (!path) return null;
+  const name = path.split('/').pop();
+  if (localStorage.getItem('kw.reopening') === path) {
+    localStorage.removeItem('kw.reopening');
+    localStorage.removeItem('kw.lastFile');
+    setState({ status: `${name} was not opened again: the engine stopped while working on it` });
+    return null;
+  }
+  localStorage.setItem('kw.reopening', path);
+  setState({ loading: `Opening ${name}…` });
+  try {
+    const s = await api.open(path);
+    // The indexes are built in the background after the file is open.
+    window.setTimeout(() => localStorage.removeItem('kw.reopening'), 20000);
+    return s;
+  } catch {
+    localStorage.removeItem('kw.reopening');
+    localStorage.removeItem('kw.lastFile');
+    return null;
+  } finally {
+    setState({ loading: null });
+  }
+}
+
 export function App() {
   const dock = useRef<DockviewApi | null>(null);
   const session = useStore((s) => s.session);
@@ -198,8 +231,9 @@ export function App() {
     const linked = new URLSearchParams(location.search).get('theme');
     applyTheme(THEMES.some((t) => t.id === linked) ? (linked as ThemeName) : theme);
     api.state().then(async (r) => {
-      setState({ agent: r.agent, version: r.version ?? '' });
-      if (r.session) { await loadSession(r.session); pollAnalysis(); openDeepLink(); }
+      setState({ agent: r.agent, version: r.version ?? '', ...(r.features ? { features: r.features } : {}) });
+      const session = r.session ?? (r.features?.app ? await reopenLast() : null);
+      if (session) { await loadSession(session); pollAnalysis(); openDeepLink(); }
       else setState({ dialog: { kind: 'open' } });
     }).catch((e) => setState({ status: 'server not reachable: ' + e.message }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -252,27 +286,33 @@ export function App() {
   };
 
   const loading = useStore((s) => s.loading);
+  const phone = useLayout() !== 'desktop';
   return (
     <div className="app">
-      <Toolbar />
+      {phone ? <PhoneBar /> : <Toolbar />}
       <div className="dock">
-        {session?.kind === 'model' ? <ModelDock key={session.path} format={session.format ?? ''} /> : session?.kind === 'wasm' ? <WasmDock key={session.path} /> : session?.kind === 'clr' ? <ClrDock key={session.path} /> : session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
-          <DockviewReact components={components} onReady={onReady}
-                         theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+        {phone && !session ? <Splash hint="Open a binary or an app to start." /> :
+        session?.kind === 'model' ? <ModelDock key={session.path} format={session.format ?? ''} /> : session?.kind === 'wasm' ? <WasmDock key={session.path} /> : session?.kind === 'clr' ? <ClrDock key={session.path} /> : session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
+          <Dock components={components} onReady={onReady}
+                extra={[{ id: 'cve', title: 'CVE', open: () => showPane('cve') }]} />
         )}
       </div>
       <div className="statusbar">
-        <span className="grow">{session?.kind === 'model' ? modelStatus : session?.kind === 'wasm' ? wasmStatus : session?.kind === 'clr' ? clrStatus : session?.kind === 'js' ? jsStatus : status}</span>
+        <span className="grow" title={phone ? status : undefined}>{session?.kind === 'model' ? modelStatus : session?.kind === 'wasm' ? wasmStatus : session?.kind === 'clr' ? clrStatus : session?.kind === 'js' ? jsStatus : status}</span>
+        {!phone && <>
         {session && <span>{session.format} · {session.name}{session.loader ? ' · loader applied' : ''}</span>}
         {session?.debugInfo && session.debugInfo.kind !== 'none' &&
           <a className="addr-link" style={{ fontFamily: 'inherit' }} title="Debug info…"
              onClick={() => setState({ dialog: { kind: 'debugInfo' } })}>{debugInfoLabel(session.debugInfo)}</a>}
         {func && <span>{shownName(displayName(big(func.addr)))}</span>}
         {cursor !== null && <span>{hex(cursor)}</span>}
+        </>}
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
+        {!phone && <>
         <span title="Keys">{session?.kind === 'model' ? 'click a finding to see where it is' : session?.kind === 'wasm' ? 'n rename function · Esc back' : session?.kind === 'clr' ? 'click method to decompile · right-click for xrefs' : session?.kind === 'js' ? 'n rename variable · Esc back' : 'F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back'}</span>
         <a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={resetLayout}>reset layout</a>
         <span className="copyright">{COPYRIGHT}</span>
+        </>}
       </div>
       <Dialogs />
       {loading && <div className="loading-box"><div className="spinner" />{loading}</div>}

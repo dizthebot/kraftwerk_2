@@ -71,12 +71,23 @@ if(KRAFTWERK_SIMBA_DIR)
   set(SIMBA_BUILD ${CMAKE_BINARY_DIR}/simba)
   set(SIMBA_LIB
       ${SIMBA_BUILD}/${CMAKE_STATIC_LIBRARY_PREFIX}SiMBACore${CMAKE_STATIC_LIBRARY_SUFFIX})
+  set(SIMBA_BUILD_ARGS -DCMAKE_BUILD_TYPE=Release)
+  if(ANDROID)
+    # The NDK's toolchain for the external build too. Not "Release": SiMBA
+    # adds -march=native to that, which a cross-compiler has no meaning for.
+    set(SIMBA_BUILD_ARGS -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O3 -DNDEBUG"
+        -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+        -DANDROID_ABI=${ANDROID_ABI} -DANDROID_PLATFORM=${ANDROID_PLATFORM}
+        -DANDROID_STL=${ANDROID_STL}
+        -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH)
+  endif()
   ExternalProject_Add(simba_core
     SOURCE_DIR ${KRAFTWERK_SIMBA_DIR}
     BINARY_DIR ${SIMBA_BUILD}
     CMAKE_ARGS -DSIMBA_CORE_ONLY=ON -DLLVM_DIR=${LLVM_DIR} -DZ3_DIR=${Z3_DIR}
                -DCMAKE_INSTALL_PREFIX=${SIMBA_BUILD}/install
-               -DCMAKE_BUILD_TYPE=Release
+               ${SIMBA_BUILD_ARGS}
                -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
     BUILD_COMMAND ${CMAKE_COMMAND} --build ${SIMBA_BUILD} --target SiMBACore
@@ -90,6 +101,11 @@ if(KRAFTWERK_SIMBA_DIR)
   target_link_libraries(SiMBA::Core INTERFACE
     LLVMIRReader LLVMAsmParser LLVMBitReader LLVMCore LLVMSupport z3::libz3)
   add_dependencies(SiMBA::Core simba_core)
+  if(ANDROID)
+    # z3++.h (4.16) has plain `throw`s, which clang accepts without
+    # exceptions in system headers only (elsewhere Z3 is in /usr/include).
+    include_directories(SYSTEM ${Z3_CXX_INCLUDE_DIRS})
+  endif()
   set(KRAFTWERK_HAVE_SIMBA ON)
   add_compile_definitions(KRAFTWERK_HAVE_SIMBA)
   message(STATUS "SiMBA: ${KRAFTWERK_SIMBA_DIR}")

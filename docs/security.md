@@ -71,14 +71,24 @@ address from any page.
   that carries an `Origin` must come from this server's origin. curl and
   the tools send no `Origin` and are unaffected. Checked by hand:
   same-origin 200, curl 200, cross-site POST 403, foreign Host 403.
-- **Open: other local users.** There is no authentication: on a machine
-  shared with other accounts, any local user can use the API on
-  127.0.0.1 and read files as the Studio user. Fix: a per-run token (printed
-  in the URL, kept in a cookie), as Jupyter does. Not done because it
-  changes how Studio is opened.
+- **Other local users: `--require-token`** (2026-12-24). Without it there is
+  no authentication: on a machine shared with other accounts, any local user
+  can use the API on 127.0.0.1 and read files as the Studio user. With it,
+  every request (the static files too) needs a random per-run token: the
+  printed URL (`/?token=...`) sets it as a cookie (HttpOnly, SameSite=Strict,
+  named after the port) and drops it from the address; other clients send
+  `Authorization: Bearer`. `$KRAFTWERK_TOKEN` sets the token (not printed
+  then). It is off by default because it changes how Studio is opened; the
+  Android app always uses it, since every app on a phone can reach 127.0.0.1.
+  `test/Service/api-token.test`.
+- **Files from other Android apps** (share, "Open with"): only `content:` URIs,
+  read by the app and stored under a plain file name; no other app can name one
+  of this app's files. The app offers nothing to other apps (no providers or
+  exported services). Certificates added by the user are trusted in debug
+  builds only.
 - **Open: `--host` other than loopback** exposes the API to the network
-  (the server warns). With a token this would become safe enough for a
-  trusted LAN.
+  (the server warns). The token keeps others out, but the connection is
+  plain HTTP: the token and the data can be read on the way.
 
 ## 3. Can text inside a binary steer the agent (prompt injection)?
 
@@ -145,7 +155,7 @@ Strings, symbol names and comments from the binary reach the model.
 
 ## Open items
 
-1. Per-run token for the Studio API (other local users; LAN use).
+1. The Studio API over a LAN: TLS (the token exists, `--require-token`).
 2. Fuzz the ELF and PE loaders and the DEX reader the same way.
 3. Confirmation in the UI before any future agent tool that writes files,
    uses the network or executes code.

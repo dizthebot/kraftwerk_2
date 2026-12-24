@@ -1,5 +1,6 @@
 // Fixed-row-height virtual list (functions, disassembly, hex, strings).
 
+import { useRowHeight } from '../layout';
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 export interface VirtualListHandle {
@@ -7,6 +8,7 @@ export interface VirtualListHandle {
    *  (a jump), or just enough when it is next to the view (arrow keys). */
   reveal(i: number): void;
   element(): HTMLDivElement | null;
+  readonly rowHeight: number;
   /** Index of the first row in view, and how far it is scrolled past. */
   anchor(): { row: number; offset: number };
   /** Puts row `row` at the top, `offset` pixels scrolled past (keeps the
@@ -25,7 +27,9 @@ interface Props {
 }
 
 export const VirtualList = forwardRef<VirtualListHandle, Props>(function VirtualList(
-  { count, rowHeight = 20, render, onNearEnd, onNearStart, className, onKeyDown }, ref) {
+  { count, rowHeight: fixed, render, onNearEnd, onNearStart, className, onKeyDown }, ref) {
+  const usual = useRowHeight();
+  const rowHeight = fixed ?? usual;
   const el = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState(0);
   const [height, setHeight] = useState(400);
@@ -45,6 +49,7 @@ export const VirtualList = forwardRef<VirtualListHandle, Props>(function Virtual
       setScroll(e.scrollTop);
     },
     element: () => el.current,
+    rowHeight,
     anchor() {
       const top = el.current?.scrollTop ?? 0;
       return { row: Math.floor(top / rowHeight), offset: top % rowHeight };

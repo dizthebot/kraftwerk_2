@@ -60,16 +60,20 @@ unsigned addJNIEntryPoints(BinaryImage &image);
 /// `Java_*` symbols (short and long form). Returns the number of methods.
 unsigned registerDexNatives(DexSession &dex);
 
-/// Native libraries in an APK: entries "lib/<abi>/<name>.so".
+/// Native libraries in an APK: entries "lib/<abi>/<name>.so"; in a bundle of
+/// split APKs with the APK's name ("split_config.arm64_v8a.apk!/lib/...").
 struct ApkLib {
   std::string entry, abi;
   uint64_t size = 0;
 };
 std::vector<ApkLib> apkNativeLibs(const std::string &apkPath);
-/// Extracts `entry` next to the APK (APK.kraftwerk-libs/<entry>) and
-/// returns the file's path, or "" with `error`.
+/// Extracts `entry` into the APK's project data (or next to it:
+/// APK.kraftwerk-libs/lib/<abi>/<name>.so) and returns the file's path, or ""
+/// with `error`.
 std::string extractApkEntry(const std::string &apkPath, const std::string &entry,
                             std::string &error);
+/// The APK that extractApkEntry took the library at `path` from, or "".
+std::string apkOfLibrary(const std::string &path);
 
 } // namespace kraftwerk::service
 

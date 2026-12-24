@@ -24,6 +24,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/CVE.h"
+#include "kraftwerk/Service/Https.h"
 
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/OssIndex.h"
@@ -122,6 +123,11 @@ Expected<CveAdvisory> service::parseOsv(StringRef text) {
   return a;
 }
 
+HttpsHandler &service::hostHttps() {
+  static HttpsHandler handler;
+  return handler;
+}
+
 Expected<std::string> service::fetchUrl(StringRef url, size_t maxBytes) {
   // KRAFTWERK_OFFLINE=1: no network at all (tests, air-gapped machines).
   if (getenv("KRAFTWERK_OFFLINE"))
@@ -137,6 +143,26 @@ Expected<std::string> service::fetchUrl(StringRef url, size_t maxBytes) {
     return createStringError("not fetched (host " + host.str() +
                              " is not one of api.osv.dev, github.com, "
                              "gitlab.com, git.kernel.org): " + url.str());
+  if (hostHttps()) {
+    HttpsRequest r;
+    r.url = url.str();
+    r.userAgent = "kraftwerk-cve";
+    r.totalSeconds = 30;
+    r.followRedirects = true;
+    std::string body, error;
+    r.onData = [&](const char *data, size_t n) {
+      body.append(data, n);
+      return body.size() <= maxBytes;
+    };
+    int status = hostHttps()(r, error);
+    if (body.size() > maxBytes)
+      return createStringError(formatv("fetching {0} failed (over {1} bytes)", url, maxBytes).str());
+    if (status != 200)
+      return createStringError(formatv("fetching {0} failed ({1})", url,
+                                       status ? "status " + std::to_string(status) : error)
+                                   .str());
+    return body;
+  }
   auto curl = sys::findProgramByName("curl");
   if (!curl)
     return createStringError("curl not found (needed to fetch " + url.str() + ")");

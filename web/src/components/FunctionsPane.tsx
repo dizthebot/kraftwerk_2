@@ -98,7 +98,7 @@ export function FunctionsPane() {
     if (!rows.length || e.altKey || e.ctrlKey || e.metaKey) return;
     const cur = func ? rows.findIndex((r) => r.addr === func.addr) : -1;
     const el = list.current?.element();
-    const page = Math.max(1, Math.floor((el?.clientHeight ?? 400) / 20) - 1);
+    const page = Math.max(1, Math.floor((el?.clientHeight ?? 400) / (list.current?.rowHeight ?? 20)) - 1);
     let i: number;
     switch (e.key) {
       case 'ArrowDown': i = cur < 0 ? 0 : cur + 1; break;

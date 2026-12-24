@@ -6,7 +6,9 @@
 // Its own docking layout.
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { DockviewReact, type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { Dock } from '../phone';
+import { revealPane } from '../store';
 import { AgentPane } from './AgentPane';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
@@ -122,6 +124,7 @@ export async function loadJsSession(name: string) {
 export function gotoLine(line: number, push = true) {
   if (push && js.cursorLine && js.cursorLine !== line) setJs({ history: [...js.history, js.cursorLine].slice(-100) });
   if (js.tab !== 'code') setJs({ tab: 'code' });
+  revealPane('jscode');
   setJs({ scroll: { line, seq: (js.scroll?.seq ?? 0) + 1 } });
 }
 
@@ -300,7 +303,7 @@ export function JsDock() {
     });
   };
   return (<>
-    <DockviewReact components={components} onReady={onReady} theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+    <Dock components={components} onReady={onReady} />
     <JsRenameDialog />
     <JsCommentDialog />
   </>);

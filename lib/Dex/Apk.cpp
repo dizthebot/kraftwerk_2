@@ -2,6 +2,7 @@
 
 #include "kraftwerk/Dex/Apk.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MemoryBuffer.h"
 
@@ -100,6 +101,59 @@ Expected<std::vector<uint8_t>> ZipArchive::extract(const Entry &e) const {
   return std::move(out);
 }
 
+/// lib/<abi>/<name>.so
+static bool isNativeLib(llvm::StringRef name) {
+  return name.starts_with("lib/") && name.ends_with(".so") && name.count('/') == 2;
+}
+
+/// The APKs of a bundle, base.apk first; none for an APK (which may carry
+/// other APKs among its assets).
+static std::vector<const ZipArchive::Entry *> bundledApks(const ZipArchive &zip) {
+  std::vector<const ZipArchive::Entry *> out;
+  if (zip.find("classes.dex") || zip.find("AndroidManifest.xml"))
+    return out;
+  for (const ZipArchive::Entry &e : zip.entries())
+    if (llvm::StringRef(e.name).ends_with_insensitive(".apk"))
+      out.push_back(&e);
+  llvm::stable_sort(out, [](const ZipArchive::Entry *a, const ZipArchive::Entry *b) {
+    auto isBase = [](const ZipArchive::Entry *e) {
+      return e->name == "base.apk" || llvm::StringRef(e->name).ends_with("/base.apk") ||
+             llvm::StringRef(e->name).ends_with("/base-master.apk");
+    };
+    return isBase(a) > isBase(b);
+  });
+  return out;
+}
+
+llvm::Error kraftwerk::dex::forEachApk(
+    const ZipArchive &zip,
+    llvm::function_ref<llvm::Error(llvm::StringRef, const ZipArchive &)> fn) {
+  std::vector<const ZipArchive::Entry *> apks = bundledApks(zip);
+  if (apks.empty())
+    return fn("", zip);
+  for (const ZipArchive::Entry *e : apks) {
+    auto bytes = zip.extract(*e);
+    if (!bytes)
+      return bytes.takeError();
+    auto apk = ZipArchive::open(std::move(*bytes));
+    if (!apk)
+      return llvm::joinErrors(fail("in " + e->name), apk.takeError());
+    if (llvm::Error err = fn(e->name + "!/", *apk))
+      return err;
+  }
+  return llvm::Error::success();
+}
+
+bool kraftwerk::dex::hasAppCode(const ZipArchive &zip) {
+  bool found = false;
+  llvm::consumeError(forEachApk(zip, [&](llvm::StringRef, const ZipArchive &apk) {
+    found |= apk.find("classes.dex") != nullptr ||
+             llvm::any_of(apk.entries(), [](const ZipArchive::Entry &e) { return isNativeLib(e.name); });
+    return llvm::Error::success();
+  }));
+  return found;
+}
+
 Expected<std::vector<LoadedDex>> kraftwerk::dex::loadDexFiles(llvm::StringRef path) {
   auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
   if (!buf)
@@ -118,20 +172,24 @@ Expected<std::vector<LoadedDex>> kraftwerk::dex::loadDexFiles(llvm::StringRef pa
   auto zip = ZipArchive::open(std::move(bytes));
   if (!zip)
     return zip.takeError();
-  for (unsigned i = 1;; ++i) {
-    std::string name = i == 1 ? "classes.dex" : llvm::formatv("classes{0}.dex", i).str();
-    const ZipArchive::Entry *e = zip->find(name);
-    if (!e)
-      break;
-    auto data = zip->extract(*e);
-    if (!data)
-      return data.takeError();
-    auto f = DexFile::create(std::move(*data), (path + "!" + name).str());
-    if (!f)
-      return f.takeError();
-    out.push_back({name, std::move(*f)});
-  }
-  if (out.empty())
+  llvm::Error err = forEachApk(*zip, [&](llvm::StringRef prefix, const ZipArchive &apk) -> llvm::Error {
+    for (unsigned i = 1;; ++i) {
+      std::string name = i == 1 ? "classes.dex" : llvm::formatv("classes{0}.dex", i).str();
+      const ZipArchive::Entry *e = apk.find(name);
+      if (!e)
+        return llvm::Error::success();
+      auto data = apk.extract(*e);
+      if (!data)
+        return data.takeError();
+      auto f = DexFile::create(std::move(*data), (path + "!" + prefix + name).str());
+      if (!f)
+        return f.takeError();
+      out.push_back({(prefix + name).str(), std::move(*f)});
+    }
+  });
+  if (err)
+    return std::move(err);
+  if (out.empty() && !hasAppCode(*zip))
     return fail(path + ": no classes.dex in archive");
   return std::move(out);
 }

@@ -585,12 +585,17 @@ private:
     const char *env = getenv("KRAFTWERK_PROOF_CACHE");
     if (env && llvm::StringRef(env) == "off")
       return;
-    // The pre-trained cache: share/kraftwerk next to the executable, else
-    // the source tree's data/ (a development build).
+    // The pre-trained cache: $KRAFTWERK_SHARE_DIR (the Android app, whose
+    // executable is the system's), share/kraftwerk next to the executable,
+    // else the source tree's data/ (a development build).
     std::string exe = llvm::sys::fs::getMainExecutable(
         nullptr, reinterpret_cast<void *>(&kraftwerk::mba::proveConstantCondition));
     llvm::SmallString<256> shipped(llvm::sys::path::parent_path(exe));
     llvm::sys::path::append(shipped, "..", "share", "kraftwerk", "proofs-v1.tsv");
+    if (const char *share = getenv("KRAFTWERK_SHARE_DIR"); share && *share) {
+      shipped = share;
+      llvm::sys::path::append(shipped, "proofs-v1.tsv");
+    }
     if (llvm::sys::fs::exists(shipped))
       load(shipped);
 #ifdef KRAFTWERK_DATA_DIR

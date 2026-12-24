@@ -5,6 +5,7 @@
 
 #include "kraftwerk/Dex/DexFile.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 
@@ -36,15 +37,28 @@ private:
   std::vector<Entry> list;
 };
 
+/// Calls `fn` for each APK in an archive: the archive itself (prefix ""), or
+/// the APKs in a bundle of split APKs (.apks, .xapk, .apkm: a zip of a base
+/// APK and its splits; prefix "split_config.arm64_v8a.apk!/"), base.apk
+/// first. An APK in a bundle that does not open is an error.
+llvm::Error forEachApk(const ZipArchive &zip,
+                       llvm::function_ref<llvm::Error(llvm::StringRef prefix,
+                                                      const ZipArchive &apk)> fn);
+
+/// Whether the archive holds app code: classes.dex or lib/<abi>/*.so, in
+/// itself or in the APKs of a bundle.
+bool hasAppCode(const ZipArchive &zip);
+
 /// One DEX file of a loaded input with its name inside the archive
-/// ("classes2.dex"; empty for a plain .dex file).
+/// ("classes2.dex", "base.apk!/classes.dex"; empty for a plain .dex file).
 struct LoadedDex {
   std::string entryName;
   std::unique_ptr<DexFile> file;
 };
 
 /// Loads a .dex file, or the DEX files of an APK/zip/jar in multidex order
-/// (classes.dex, classes2.dex, ...).
+/// (classes.dex, classes2.dex, ...), of every APK in a bundle of split APKs.
+/// None, without an error, for an app of native libraries only.
 llvm::Expected<std::vector<LoadedDex>> loadDexFiles(llvm::StringRef path);
 
 } // namespace kraftwerk::dex

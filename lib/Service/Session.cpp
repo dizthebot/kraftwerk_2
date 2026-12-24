@@ -86,11 +86,10 @@ Session::open(const std::string &path) {
   }
   // Android native libraries: functions registered with RegisterNatives
   // get names and JNI prototypes; a library extracted from an APK
-  // (APK.kraftwerk-libs/lib/<abi>/x.so) also gets its Java_* exports typed
+  // (Studio's Native libs) also gets its Java_* exports typed
   // from the app's native method declarations.
   service::addJNIEntryPoints(s->original);
-  if (size_t at = path.find(".kraftwerk-libs/"); at != std::string::npos) {
-    std::string apk = path.substr(0, at);
+  if (std::string apk = service::apkOfLibrary(path); !apk.empty()) {
     if (llvm::sys::fs::exists(apk)) {
       if (auto d = DexSession::open(apk))
         service::registerDexNatives(**d);

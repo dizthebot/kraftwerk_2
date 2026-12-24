@@ -3364,7 +3364,9 @@ void Printer::InferTypes() {
     std::set<std::string> modStems; // LoadLibrary / dlopen resolved module stems
     const llvm::json::Value *defType = nullptr, *useType = nullptr;
   };
-  std::map<const llvm::Value *, Evidence> ev;
+  // (In program order, as the groups below: an order by address would
+  // change from run to run which of two groups gets a name.)
+  llvm::MapVector<const llvm::Value *, Evidence> ev;
   // (The access itself carries it for the first field, at offset 0.)
   auto fieldOf = [&](const llvm::Instruction *access,
                      const llvm::Value *ptr) -> std::pair<const llvm::json::Value *, std::string> {
@@ -3503,7 +3505,7 @@ void Printer::InferTypes() {
     if (auto *vi = llvm::dyn_cast<llvm::Instruction>(v))
       members.insert(vi);
   // The evidence of each group.
-  std::map<const void *, Evidence> group;
+  llvm::MapVector<const void *, Evidence> group;
   for (auto &[v, x] : ev) {
     Evidence &g = group[find(v)];
     if (!x.def.empty()) {
@@ -6388,9 +6390,17 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     text = p.Print();
     unsupported = unsigned(p.unsupported);
     values.clear();
-    for (const auto &[v, n] : p.Names())
-      if (!llvm::isa<llvm::Constant>(v))
-        values.emplace(n, v);
+    // Several values can be one variable (a phi and what is copied into it):
+    // the first in program order stands for it, not the lowest address.
+    auto note = [&](const llvm::Value *v) {
+      if (auto it = p.Names().find(v); it != p.Names().end())
+        values.emplace(it->second, v);
+    };
+    for (const llvm::Argument &a : f.args())
+      note(&a);
+    for (const llvm::BasicBlock &bb : f)
+      for (const llvm::Instruction &i : bb)
+        note(&i);
     resolvedGlobals.clear();
     for (const auto &[a, rg] : p.InferredGlobals())
       resolvedGlobals.push_back(rg);

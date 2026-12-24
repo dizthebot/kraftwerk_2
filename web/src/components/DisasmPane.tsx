@@ -6,6 +6,7 @@ import { Splash } from './Logo';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, big, hex, type Insn, type Segment } from '../api';
 import { followAddress, getState, knownName, navigate, refreshFunctions, segmentOf, setCursorLen, setState, useStore, displayName, shownName } from '../store';
+import { useLayout } from '../layout';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
 import { CveBubble } from './CveBubble';
 import { hoverEnd, hoverName } from './TypeHover';
@@ -120,7 +121,8 @@ export function DisasmPane() {
   const lift = useStore((s) => s.lift);
   const session = useStore((s) => s.session);
   const [insns, setInsns] = useState<Insn[]>([]);
-  const [showBytes, setShowBytes] = useState(true);
+  const phone = useLayout() !== 'desktop';
+  const [showBytes, setShowBytes] = useState(!phone);
   const loading = useRef(false);
   const loadToken = useRef(0);
   const list = useRef<VirtualListHandle>(null);
@@ -134,7 +136,7 @@ export function DisasmPane() {
     };
   }, [session]);
   const addrCell = (h: string) => (
-    <span className="d-seg">{segName(h)}:{h.replace(/^0x/, '').padStart(16, '0')}</span>
+    <span className="d-seg">{phone ? h.replace(/^0x/, '') : `${segName(h)}:${h.replace(/^0x/, '').padStart(16, '0')}`}</span>
   );
 
   const funcStarts = useMemo(() => new Set(functions.map((f) => f.addr)), [functions]);
@@ -206,7 +208,7 @@ export function DisasmPane() {
     if (!a) return;
     for (let r = a.row; r < rows.length; ++r) {
       const row = rows[r];
-      if (row.t === 'insn') { anchorRef.current = { addr: row.insn.addr, offset: (r - a.row) * -20 + a.offset }; return; }
+      if (row.t === 'insn') { anchorRef.current = { addr: row.insn.addr, offset: (r - a.row) * -list.current!.rowHeight + a.offset }; return; }
     }
   };
   const loadMore = () => {
@@ -416,7 +418,7 @@ export function DisasmPane() {
                 <div key={'l' + r.addr} style={style} className="vrow" onClick={() => navigate(big(r.addr), false)}>
                   {addrCell(r.addr)}{'  '}
                   <span className="d-label">{r.name}:</span>
-                  {r.func && <span className="d-cmt">{'   '}; xrefs: press x</span>}
+                  {r.func && !phone && <span className="d-cmt">{'   '}; xrefs: press x</span>}
                 </div>
               );
             const x = r.insn;

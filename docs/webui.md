@@ -45,12 +45,41 @@ browser (web/, React SPA)  ──HTTP/JSON, SSE──▶  kraftwerk-server (C++)
 
 Themes: dark, light, Solarized dark, Solarized light, Nord, Monokai, Classic light, Starfield, Cyberpunk and SoftICE. Each theme is a set of CSS variables. The app chrome, the hex view and the syntax highlighting (MLIR, LLVM IR, assembly, pseudo C) all read them. In pseudo C, called functions are bold in the theme's `--call` colour (their own tag, `function(variableName)`, so LLVM's `@symbols` keep `--func`), typedef names in declarations (`HANDLE h`, `void *p`, `struct stat`) are types, and named constants (all capitals: `GENERIC_READ`, `NULL`; not fields) take the number colour. The last three add theme-scoped rules in `web/src/styles.css` ("Theme decor"): Starfield draws a drifting two-layer star field behind the whole window, with transparent panes and translucent chrome (transforms only; still under `prefers-reduced-motion`), Cyberpunk adds chamfered corners, a grid and scanlines, SoftICE is flat text mode. `?theme=ID` selects a theme from a link.
 
+## Phone layout
+
+Small windows (up to 640 px wide, or a touch screen up to 1000 px wide or 500 px
+high: `web/src/layout.ts`) get another arrangement of the same panes
+(`web/src/phone.tsx`):
+
+- One pane at a time with tabs at the bottom (Functions, Code, Lifted, Agent)
+  and the rest under More; from 600 px on two columns, lists and listing left,
+  results right (an unfolded foldable, a phone held sideways).
+- Every format describes its panes through `Dock` in dockview's terms
+  (`addPanel`, `setActive`): dockview on the desktop, `PhoneDock` here. A new
+  pane needs nothing else; `PRIMARY`, `ORDER`, `RIGHT` and `ACTIONS` in
+  `phone.tsx` say where it goes and which buttons it has.
+- The buttons above the tabs send the desktop's keys (`n`, `;`, `x`, Space, ...)
+  to the pane. A tap in the code selects the word, highlights its other uses
+  (Rename and Type act on it) and syncs the line's address. The graph pans with
+  one finger and zooms with two.
+- Results come to the front: a function opens its lift, an address the listing
+  (`revealPane` in `store.ts`, without effect on the desktop).
+- The menu (☰) is the desktop's toolbar. `kraftwerkBack()` is the system's back:
+  dialog, menu, followed address, pane.
+- Neither uses nor changes the desktop's saved layout.
+
+`test/Service/phone-ui.test` runs it in a Chromium (chromium, chrome or electron)
+with touch input; `test/Inputs/studio-browser.mjs` is a small driver for more
+tests of the UI, also of the desktop's.
+
 ## API
 
 | Method and path | Purpose |
 |---|---|
 | `POST /api/open` `{path}` or upload | Load a binary; returns the session: format, segments, entry point, function count. |
 | `POST /api/loader` `{args, stopAt}` | Run the loader emulation on the session and use its state. |
+| `GET /api/activity` | What runs in the background: `{what, percent}` (`""` for nothing, -1 if it is not known how far). |
+| `GET /api/patch/output` | The binary of the last patch build. |
 | `GET /api/functions` | Function starts with names and sizes. |
 | `GET /api/bytes?addr&len` | Bytes for the hex view. |
 | `GET /api/disasm?addr&count` | Instructions starting at an address. |
@@ -274,6 +303,10 @@ ninja -C build kraftwerk-server
 cd web && npm install && npm run build      # once, and after frontend changes
 build/bin/kraftwerk-server --web=web/dist [--port=8765] [BINARY]
 ```
+
+`--port-fallback` takes any free port when `--port` is in use;
+`--require-token` answers only requests with a per-run token (in the printed
+URL; `docs/security.md`). Studio as an Android app: `docs/android-app.md`.
 
 Then open `http://127.0.0.1:8765`. For frontend development, `npm run dev`
 in `web/` serves on port 5173 and proxies `/api` to the server.

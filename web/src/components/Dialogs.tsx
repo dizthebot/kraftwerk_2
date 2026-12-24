@@ -34,6 +34,7 @@ function OpenDialog() {
   const [over, setOver] = useState(false);
   const [browse, setBrowse] = useState(false);
   const file = useRef<HTMLInputElement>(null);
+  const app = useStore((s) => s.features.app);
   const [recent, setRecent] = useState<RecentFile[]>([]);
   useEffect(() => { api.recent().then(setRecent).catch(() => {}); }, []);
   const done = async (p: Promise<any>) => {
@@ -44,13 +45,13 @@ function OpenDialog() {
   };
   return (
     <Modal title="Open binary" onClose={close}>
-      <div className="row">
+      {!app && <div className="row">
         <label>Path on disk</label>
         <input type="text" autoFocus value={path} placeholder="/path/to/binary.dll or process.dmp"
                onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && path) done(api.open(path)); }} />
         <button className="btn small" disabled={busy} onClick={() => setBrowse(true)}>Browse…</button>
         <button className="btn primary" disabled={!path || busy} onClick={() => done(api.open(path))}>Open</button>
-      </div>
+      </div>}
       {browse && (
         <PathPickerModal
           title="Select binary on disk"
@@ -60,7 +61,10 @@ function OpenDialog() {
           onSelect={(chosen) => { setBrowse(false); setPath(chosen); }}
         />
       )}
-      <div className="hint">Names and comments are saved next to the binary as <code>NAME.kraftwerk.json</code>.</div>
+      {app && <button className="btn primary" disabled={busy} onClick={() => file.current?.click()}>Choose a file…</button>}
+      {/* Answered by the app (MainActivity.kt), never loaded. */}
+      {app && <button className="btn" disabled={busy} onClick={() => { location.href = 'kraftwerk-app://installed'; }}>Installed apps…</button>}
+      <div className="hint" hidden={app}>Names and comments are saved next to the binary as <code>NAME.kraftwerk.json</code>.</div>
       {recent.length > 0 && (
         <div>
           <div className="hint" style={{ marginBottom: 4 }}>Recent</div>
@@ -69,12 +73,12 @@ function OpenDialog() {
                  style={{ opacity: r.exists ? 1 : 0.5, cursor: r.exists ? 'pointer' : 'default' }}
                  onClick={() => r.exists && !busy && done(api.open(r.path))}>
               <span className="addr-link" style={{ fontFamily: 'inherit' }}>{r.name}</span>
-              <span className="hint"> {r.format} · {r.path}{r.exists ? '' : ' (missing)'}</span>
+              <span className="hint"> {r.format}{app ? '' : ` · ${r.path}`}{r.exists ? '' : ' (missing)'}</span>
             </div>
           ))}
         </div>
       )}
-      <div className={'dropzone' + (over ? ' over' : '')}
+      <div className={'dropzone' + (over ? ' over' : '')} hidden={app}
            onClick={() => file.current?.click()}
            onDragOver={(e) => { e.preventDefault(); setOver(true); }}
            onDragLeave={() => setOver(false)}

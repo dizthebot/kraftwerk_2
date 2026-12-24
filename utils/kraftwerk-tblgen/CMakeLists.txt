@@ -1,3 +1,10 @@
+# Cross builds (Android) run the tblgen of a native build.
+set(KRAFTWERK_NATIVE_TBLGEN "" CACHE FILEPATH "kraftwerk-tblgen that runs on the build machine (cross builds)")
+if(KRAFTWERK_NATIVE_TBLGEN)
+  set(KRAFTWERK_TABLEGEN_EXE ${KRAFTWERK_NATIVE_TBLGEN} CACHE INTERNAL "")
+  set(KRAFTWERK_TABLEGEN_TARGET "" CACHE INTERNAL "")
+  return()
+endif()
 set(LLVM_LINK_COMPONENTS Support TableGen)
 add_llvm_executable(kraftwerk-tblgen kraftwerk-tblgen.cpp)
 llvm_update_compile_flags(kraftwerk-tblgen)

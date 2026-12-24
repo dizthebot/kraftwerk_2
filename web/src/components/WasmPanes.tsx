@@ -4,7 +4,9 @@
 // Libraries, and the Agent.
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { DockviewReact, type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { Dock } from '../phone';
+import { revealPane } from '../store';
 import { AgentPane } from './AgentPane';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
@@ -124,6 +126,7 @@ export async function selectWasmFunction(idx: number, push = true) {
   if (push && ws.selected !== null && ws.selected !== idx)
     setWs({ history: [...ws.history, ws.selected].slice(-100) });
   setWs({ selected: idx, busy: true });
+  if (push) revealPane('wasmlift', ['wasmwat']);
   try {
     const fn = ws.functions.find((f) => f.index === idx);
     const [wat, lift] = await Promise.all([
@@ -442,7 +445,7 @@ export function WasmDock() {
 
   return (
     <>
-      <DockviewReact components={components} onReady={onReady} theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+      <Dock components={components} onReady={onReady} />
       <WasmRenameDialog />
     </>
   );

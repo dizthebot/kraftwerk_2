@@ -7,7 +7,8 @@
 // executed.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { DockviewReact, type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { Dock } from '../phone';
 import { AgentPane } from './AgentPane';
 import { CodeView, type TextMark } from './CodeView';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
@@ -1114,5 +1115,5 @@ export function ModelDock({ format }: { format: string }) {
       try { localStorage.setItem(layoutKey, JSON.stringify(e.api.toJSON())); } catch { /* ignore */ }
     });
   };
-  return <DockviewReact components={components} onReady={onReady} theme={{ name: 'kw', className: 'dockview-theme-kw' }} />;
+  return <Dock components={components} onReady={onReady} />;
 }

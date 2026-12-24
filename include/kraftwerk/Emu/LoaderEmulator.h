@@ -74,6 +74,10 @@ struct LoaderRun {
   } registers;
 };
 
+/// Whether this build has an emulator (without Unicorn emulateLoader and
+/// service::emulateFunction only return an error).
+bool haveEmulator();
+
 llvm::Expected<LoaderRun> emulateLoader(const BinaryImage &image,
                                         const EmulateOptions &options = {});
 

@@ -23,9 +23,11 @@ const close = () => setState({ dialog: null });
 export function ModelsDialog({ initialTab = 'llm' }: { initialTab?: Tab }) {
   const cached = useStore((s) => s.modelsStatus);
   const agent = useStore((s) => s.agent);
+  // Models run on another computer: the app starts no servers.
+  const app = useStore((s) => s.features.app);
   const [st, setSt] = useState<ModelsStatus | null>(cached);
   const [cfg, setCfg] = useState<ModelsConfig | null>(cached?.config ?? null);
-  const [tab, setTab] = useState<Tab>(initialTab);
+  const [tab, setTab] = useState<Tab>(app ? 'agent' : initialTab);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [showLog, setShowLog] = useState(false);
@@ -222,8 +224,8 @@ export function ModelsDialog({ initialTab = 'llm' }: { initialTab?: Tab }) {
       : 'Stopped';
 
   return (
-    <Modal title="Local AI & Models" onClose={() => { void refreshModelsStatus(); close(); }}>
-      <div style={{ display: 'flex', gap: 6, marginBottom: 10, borderBottom: '1px solid var(--border)', paddingBottom: 6 }}>
+    <Modal title={app ? 'AI agent' : 'Local AI & Models'} onClose={() => { void refreshModelsStatus(); close(); }}>
+      <div hidden={app} style={{ display: app ? 'none' : 'flex', gap: 6, marginBottom: 10, borderBottom: '1px solid var(--border)', paddingBottom: 6 }}>
         <button className={'btn small' + (tab === 'llm' ? ' primary' : '')} onClick={() => setTab('llm')}>
           <span style={{ color: st?.llm.reachable ? 'var(--ok)' : st?.llm.loading ? 'var(--warn)' : 'var(--fg-dim)' }}>●</span>{' '}
           Model A · Naming &amp; Agent
@@ -573,7 +575,8 @@ export function ModelsDialog({ initialTab = 'llm' }: { initialTab?: Tab }) {
                 <input type="text" value={agApiKey} onChange={(e) => setAgApiKey(e.target.value)} placeholder={agent?.hasApiKey ? '(set)' : 'not needed for local llama-server'} />
               </div>
               <div className="hint" style={{ marginTop: 6 }}>
-                Starting local Model A updates the endpoint automatically; change it here to point at any remote or custom OpenAI-compatible server.
+                {app ? 'An OpenAI-compatible server on your network, for example llama-server on a PC in your network, or a service. The code the agent reads is sent there.'
+                  : 'Starting local Model A updates the endpoint automatically; change it here to point at any remote or custom OpenAI-compatible server.'}
               </div>
               {agProbe && <div className="hint" style={{ marginTop: 4 }}>{agProbe}</div>}
               <div className="row" style={{ marginTop: 8, gap: 6 }}>

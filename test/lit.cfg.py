@@ -61,6 +61,14 @@ if sys.version_info[:2] == (3, 14):
 # The JavaScript parser is checked against Babel (node and the Studio's
 # web/node_modules/@babel/parser).
 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Studio's pages run in a Chromium without a display (any of these) with the
+# built web UI (npm run build).
+studio_browser = next(filter(None, map(shutil.which, ["chromium", "google-chrome-stable", "google-chrome"])),
+                      next(iter(sorted(glob.glob("/usr/bin/electron[0-9]*"))), None))
+if studio_browser and shutil.which("node") and os.path.exists(os.path.join(repo_root, "web", "dist", "index.html")):
+    config.available_features.add("studio-browser")
+    config.substitutions.append(("%studio-browser", studio_browser))
+    config.substitutions.append(("%studio-web", os.path.join(repo_root, "web", "dist")))
 babel_parser = os.path.join(repo_root, "web", "node_modules", "@babel", "parser")
 if shutil.which("node"):
     config.available_features.add("node")

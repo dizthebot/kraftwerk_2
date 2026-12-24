@@ -4,12 +4,14 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { api, big, hex, type PatchResult } from '../api';
+import { saveFromEngine, saveText } from '../save';
 import { displayName, getState, navigate, setStatus, useStore, shownName } from '../store';
 
 interface Saved { functions: string[]; wipe: boolean; verify: boolean; gapKB: number }
 
 export function PatchPane() {
   const session = useStore((s) => s.session);
+  const { app, emulation } = useStore((s) => s.features);
   const func = useStore((s) => s.func);
   useStore((s) => s.demangle); // names shown demangled
   const names = useStore((s) => s.names);
@@ -60,13 +62,7 @@ export function PatchPane() {
   const exportIR = async () => {
     setErr('');
     try {
-      const text = await api.patchIR(request());
-      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = (session?.name ?? 'patch') + '.kraftwerk.ll';
-      a.click();
-      URL.revokeObjectURL(url);
+      saveText((session?.name ?? 'patch') + '.kraftwerk.ll', await api.patchIR(request()));
     } catch (e: any) { setErr(String(e.message ?? e)); }
   };
   const addCurrent = () => {
@@ -92,7 +88,7 @@ export function PatchPane() {
         <button className="btn small" disabled={!cfg.functions.length} onClick={() => save({ ...cfg, functions: [] })}>Clear</button>
         <span style={{ flex: 1 }} />
         <label title="Fill the rest of a replaced function's original code with int3 when nothing outside it jumps in"><input type="checkbox" checked={cfg.wipe} onChange={(e) => save({ ...cfg, wipe: e.target.checked })} />wipe originals</label>
-        <label title="Run each patched function against the original in the emulator"><input type="checkbox" checked={cfg.verify} onChange={(e) => save({ ...cfg, verify: e.target.checked })} />verify</label>
+        {emulation && <label title="Run each patched function against the original in the emulator"><input type="checkbox" checked={cfg.verify} onChange={(e) => save({ ...cfg, verify: e.target.checked })} />verify</label>}
         <label title="Distance between the original stack and the native stack of the compiled code">gap
           <select value={cfg.gapKB} onChange={(e) => save({ ...cfg, gapKB: Number(e.target.value) })}>
             {[64, 128, 256, 512, 1024].map((k) => <option key={k} value={k}>{k} KB</option>)}
@@ -110,7 +106,9 @@ export function PatchPane() {
       {result && (
         <div className="patch-result">
           {result.ok
-            ? <div style={{ color: 'var(--ok)' }}>written: <span className="mono">{result.output}</span> · section {result.section} ({result.sectionSize} bytes) · {result.seconds.toFixed(1)}s</div>
+            ? <div style={{ color: 'var(--ok)' }}>{app
+                ? <button className="btn small primary" onClick={() => saveFromEngine(result.output.split('/').pop()!, '/api/patch/output')}>Save the patched binary…</button>
+                : <>written: <span className="mono">{result.output}</span></>} · section {result.section} ({result.sectionSize} bytes) · {result.seconds.toFixed(1)}s</div>
             : <div style={{ color: 'var(--danger)' }}>{result.error}</div>}
           {result.notes.map((n, i) => <div key={i} style={{ color: 'var(--fg-dim)' }}>{n}</div>)}
           <div style={{ color: 'var(--fg-dim)' }}>

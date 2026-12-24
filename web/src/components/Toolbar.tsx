@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { COPYRIGHT, Logo } from './Logo';
 import { api, type RecentFile } from '../api';
+import { useLayout } from '../layout';
 import { PANES, showPane, resetLayout } from '../App';
 import { cancelAnalysis, cancelLiftAll, clearLiftCache, liftAllPercent, liftAllPhase, loadSession, refreshModelsStatus, setStatus, startAnalysis, startLiftAll } from '../store';
 import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLiftOptions, setState, useStore } from '../store';
@@ -19,6 +20,11 @@ export function Toolbar() {
   const retReg = curAbi === 'aapcs64' ? 'x0' : curAbi === 'ebpf' ? 'r0'
     : curAbi === 'lp64d' || curAbi === 'lp64' || curAbi === 'ilp32d' || curAbi === 'ilp32' ? 'a0' : 'rax';
   const theme = useStore((s) => s.theme);
+  const features = useStore((s) => s.features);
+  // On phones this is the menu (phone.tsx): only what applies to the file,
+  // and the panes are at the bottom.
+  const phone = useLayout() !== 'desktop';
+  const native = !phone || (!!session && !session.kind);
   const version = useStore((s) => s.version);
   const lift = useStore((s) => s.lift);
   const history = useStore((s) => s.history.length);
@@ -91,15 +97,16 @@ export function Toolbar() {
           </option>
         ))}
       </select>
-      <button className="btn" disabled={!session || session.format !== 'PE'} title="Run the PE loader stub in the emulator and lift from its state"
-              onClick={() => setState({ dialog: { kind: 'loader' } })}>Emulate loader…</button>
-      <button className={'btn' + (session?.memoryDump ? ' active' : '')} disabled={!session || session.format !== 'PE'}
+      {features.emulation && (!phone || session?.format === 'PE') && <button className="btn" disabled={!session || session.format !== 'PE'} title="Run the PE loader stub in the emulator and lift from its state"
+              onClick={() => setState({ dialog: { kind: 'loader' } })}>Emulate loader…</button>}
+      {!features.app && (!phone || session?.format === 'PE') && <button className={'btn' + (session?.memoryDump ? ' active' : '')} disabled={!session || session.format !== 'PE'}
               title={session?.memoryDump ? 'Memory state from ' + session.memoryDump.path : 'Lift with the memory of the running program from a Windows minidump (.dmp)'}
-              onClick={() => setState({ dialog: { kind: 'memoryDump' } })}>Memory dump{session?.memoryDump ? ' ✓' : '…'}</button>
+              onClick={() => setState({ dialog: { kind: 'memoryDump' } })}>Memory dump{session?.memoryDump ? ' ✓' : '…'}</button>}
+      {native && <>
       <div className="sep" />
       <button className="btn ghost" disabled={!history} onClick={goBack} title="Back (Esc)">◀</button>
       <button className="btn ghost" disabled={!future} onClick={goForward} title="Forward (Alt+→)">▶</button>
-      <button className="btn" disabled={!session} onClick={() => setState({ dialog: { kind: 'goto' } })} title="Go to address or name (g)">Go to…</button>
+      {!phone && <button className="btn" disabled={!session} onClick={() => setState({ dialog: { kind: 'goto' } })} title="Go to address or name (g)">Go to…</button>}
       <div className="sep" />
       <label title="Calling convention: prunes dead state and promotes the stack">
         ABI
@@ -160,11 +167,11 @@ export function Toolbar() {
               <input type="checkbox" checked={o.optimize} onChange={(e) => setLiftOptions({ optimize: e.target.checked })} />
               <span>Simplify IR</span>
             </label>
-            <div className="menu-sep" />
+            {!features.app && <><div className="menu-sep" />
             <label className="menu-item" title="After the lift, check every deobfuscation step it took (opaque predicates, constant values, stack offsets, path conditions, MBA rewrites) as a Lean 4 theorem proven with bv_decide, independently of Z3. Results in the Proofs tab. Needs Lean 4 (elan) on the server's machine; can take minutes.">
               <input type="checkbox" checked={!!o.lean} onChange={(e) => setLiftOptions({ lean: e.target.checked })} />
               <span>Verify with Lean</span>
-            </label>
+            </label></>}
           </div>
         )}
       </div>
@@ -174,7 +181,7 @@ export function Toolbar() {
           <option value={0}>-O0</option><option value={1}>-O1</option><option value={2}>-O2</option><option value={3}>-O3</option>
         </select>
       </label>
-      {lift?.running
+      {phone ? null : lift?.running
         ? <button className="btn" onClick={cancelLift}>Cancel lift</button>
         : <button className="btn primary" disabled={!session} onClick={() => liftCurrent(true)} title="Lift the current function (F5)">Lift (F5)</button>}
       {liftAll?.running
@@ -214,20 +221,21 @@ export function Toolbar() {
       {session && !session.kind &&
         <button className="btn" onClick={() => setState({ dialog: { kind: 'debugInfo' } })}
                 title="PDB or DWARF: where it is, load or unload it">Debug info…</button>}
+      </>}
       <span style={{ flex: 1 }} />
-      <select value="" title="Show a window (reopens closed ones)"
+      {!phone && <select value="" title="Show a window (reopens closed ones)"
               onChange={(e) => { const v = e.target.value; if (v === '__reset') resetLayout(); else if (v) showPane(v); }}>
         <option value="">Windows…</option>
         {PANES.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
         <option value="__reset">Reset layout</option>
-      </select>
+      </select>}
       <label>
         Theme
         <select value={theme} onChange={(e) => applyTheme(e.target.value as any)}>
           {THEMES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
         </select>
       </label>
-      <button className="btn" onClick={() => setState({ dialog: { kind: 'models' } })}
+      <button className="btn" onClick={() => setState({ dialog: features.app ? { kind: 'models', tab: 'agent' } : { kind: 'models' } })}
               title={modelsStatus
                 ? `Local AI & Models — Model A: ${modelsStatus.llm.reachable ? 'ready' : 'stopped'} · Model B: ${modelsStatus.embed.reachable ? 'ready' : 'stopped'} · OSS index: ${modelsStatus.ossIndex.exists ? `${modelsStatus.ossIndex.projects ?? 0} libs` : 'not found'}`
                 : 'Configure, download and launch local Model A / Model B servers and OSS index'}>

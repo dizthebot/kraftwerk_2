@@ -406,7 +406,20 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
         },
         click(e, v) {
           if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
-          if (v.state.selection.main.from !== v.state.selection.main.to) return false;
+          // The editor leaves taps to the browser, which has no caret in
+          // read-only text. A tap selects the word (what the buttons for n
+          // and y act on; its other uses are highlighted) and syncs the
+          // line's address, as a double click does.
+          if ((e as PointerEvent).pointerType === 'touch' && !(e.target as HTMLElement | null)?.closest('.cm-func-link')) {
+            const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
+            if (pos == null) return false;
+            const w = v.state.wordAt(pos);
+            v.dispatch({ selection: w ? { anchor: w.from, head: w.to } : { anchor: pos } });
+            const a = addrRef.current[v.state.doc.lineAt(pos).number - 1];
+            if (a && clickRef.current) clickRef.current(a);
+            return false;
+          }
+          if ((e as PointerEvent).pointerType !== 'touch' && v.state.selection.main.from !== v.state.selection.main.to) return false;
           const el = (e.target as HTMLElement | null)?.closest('.cm-func-link') as HTMLElement | null;
           const d = el?.getAttribute('data-data-addr');
           if (d && dataClickRef.current) {

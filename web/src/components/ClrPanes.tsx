@@ -2,7 +2,9 @@
 // IL listing, CLR MLIR, User Strings, P/Invoke imports, Resources, and Xrefs.
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { DockviewReact, type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { type DockviewApi, type DockviewReadyEvent } from 'dockview';
+import { Dock } from '../phone';
+import { revealPane } from '../store';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
 import { cLanguage, mlirLanguage } from '../lang/languages';
@@ -265,6 +267,7 @@ function TypesPane() {
                  onClick={() => {
                    setCs({ selectedType: r.type });
                    loadMethodView(r.method);
+                   revealPane('clrcode');
                  }}
                  onContextMenu={(e) => {
                    e.preventDefault();
@@ -343,6 +346,7 @@ function DetailsPane() {
       if (found) {
         setCs({ selectedType: t });
         loadMethodView(found);
+        revealPane('clrcode');
         return;
       }
     }
@@ -480,11 +484,5 @@ export function ClrDock() {
     defaultLayout(e.api);
   };
 
-  return (
-    <DockviewReact
-      components={clrComponents}
-      onReady={onReady}
-      theme={{ name: 'kw', className: 'dockview-theme-kw' }}
-    />
-  );
+  return <Dock components={clrComponents} onReady={onReady} />;
 }

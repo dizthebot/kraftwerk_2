@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- docs/images/logo.svg without its background, in the icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="2" android:scaleY="2" android:translateX="22" android:translateY="22">
+        <path android:pathData="M16.5,9.3a2.1,2.1 0 1,0 4.2,0a2.1,2.1 0 1,0 -4.2,0z" android:fillColor="#1e1f22" android:fillAlpha="0.45" />
+        <path android:pathData="M18.9,8.3a2.5,2.5 0 1,0 5,0a2.5,2.5 0 1,0 -5,0z" android:fillColor="#1e1f22" android:fillAlpha="0.45" />
+        <path android:pathData="M22.3,6.5a2.1,2.1 0 1,0 4.2,0a2.1,2.1 0 1,0 -4.2,0z" android:fillColor="#1e1f22" android:fillAlpha="0.45" />
+        <path android:pathData="M24.9,4.6a1.5,1.5 0 1,0 3,0a1.5,1.5 0 1,0 -3,0z" android:fillColor="#1e1f22" android:fillAlpha="0.45" />
+        <path android:pathData="M6.8,13.4a1.4,1.4 0 1,0 2.8,0a1.4,1.4 0 1,0 -2.8,0z" android:fillColor="#1e1f22" android:fillAlpha="0.3" />
+        <path android:pathData="M8.7,12.1a1.1,1.1 0 1,0 2.2,0a1.1,1.1 0 1,0 -2.2,0z" android:fillColor="#1e1f22" android:fillAlpha="0.3" />
+        <path android:pathData="M5 15.5H11C9.8 19 9.8 21.5 12.5 25.5H3.5C6.2 21.5 6.2 19 5 15.5Z" android:fillColor="#1e1f22" android:fillAlpha="0.65" />
+        <path android:pathData="M15 11H25C23 16 23 20 28 25.5H12C17 20 17 16 15 11Z" android:fillColor="#1e1f22" android:fillAlpha="1" />
+        <path android:pathData="M3 25.4h26v1.7h-26z" android:fillColor="#1e1f22" android:fillAlpha="1" />
+        <path android:pathData="M21.2 13l-3.9 6.3h2.8l-1.7 4.9 4.8-6.8h-2.9l2.1-4.4z" android:fillColor="#e8a33d" android:fillAlpha="1" />
+    </group>
+</vector>

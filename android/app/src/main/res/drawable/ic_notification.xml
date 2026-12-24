@@ -1,0 +1,6 @@
+<!-- The bolt of the logo; notification icons are only their outline. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#ffffff" android:pathData="M14,2 L5,13.5 H11 L9.5,22 L19,10 H12.5 Z" />
+</vector>

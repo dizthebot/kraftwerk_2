@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api, big, hex, type LeanResult, type LeanTheorem, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, getState, liftCurrent, navigate, openFunction, pollNaming, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
+import { saveText } from '../save';
 import { CodeView, type DataLinks, type LineBadge } from './CodeView';
 import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
@@ -103,12 +104,7 @@ function LeanView({ lean }: { lean: LeanResult | null }) {
       {lean.theorems.length > 0 && (
         <div className="stats" style={{ color: 'var(--fg-dim)' }}>
           {lean.file && (
-            <button className="btn small" style={{ marginRight: 8 }} onClick={() => {
-              const url = URL.createObjectURL(new Blob([lean.file], { type: 'text/plain' }));
-              const a = document.createElement('a');
-              a.href = url; a.download = 'obligations.lean'; a.click();
-              setTimeout(() => URL.revokeObjectURL(url), 1000);
-            }}>Download .lean</button>
+            <button className="btn small" style={{ marginRight: 8 }} onClick={() => saveText('obligations.lean', lean.file)}>Download .lean</button>
           )}
           {lean.dir
             ? <>Files: {lean.dir}</>
@@ -392,7 +388,7 @@ export function OutputPane() {
         {r && r.ok && lift?.options && <span className="lift-opts" title="The options this result was lifted with">{optionsText(lift.options)}</span>}
       </div>
       <div className="pane-body">{body}</div>
-      <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 11.5 }}>
+      <div className="pane-header desktop-only" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 11.5 }}>
         Click a function to jump · Double-click or Alt+click a line (or click its address) to sync disassembly · Ctrl+F searches
       </div>
     </div>

@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
-  type CveResult, type LiftAllStatus, type DiscoveryOptions, type DiscoveryStatus,
+  type CveResult, type LiftAllStatus, type DiscoveryOptions, type DiscoveryStatus, type Features,
   type ModelsStatus, type OssIdentifyResult } from './api';
 import { demangledOf } from './demangle';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
@@ -164,6 +164,8 @@ export interface State {
   agent: AgentConfig | null;
   /** The server's Kraftwerk version. */
   version: string;
+  /** What this build of the server can do. */
+  features: Features;
   chat: ChatMessage[];
   agentItems: AgentItem[];
   agentBusy: boolean;
@@ -234,6 +236,7 @@ let state: State = {
   cveError: '',
   agent: null,
   version: '',
+  features: { emulation: true, app: false },
   chat: [],
   agentItems: [],
   agentBusy: false,
@@ -315,6 +318,7 @@ export async function loadSession(session: SessionInfo | null) {
     cve: null, cveMarks: new Map(), cveDiff: null, ossReport: null,
   });
   if (!session) return;
+  try { localStorage.setItem('kw.lastFile', session.path); } catch { /* private mode */ }
   // Lift options are remembered across binaries: an ABI of the other
   // architecture falls back to none.
   if (session.kind === 'model') {
@@ -438,9 +442,12 @@ export async function refreshFunctions() {
 
 let saveCursorTimer: number | undefined;
 
-/** Moves the cursor; `record` pushes the old position on the history. */
-export async function navigate(addr: bigint, record = true) {
+/** Moves the cursor; `record` pushes the old position on the history;
+ *  `show` brings the listing to the front on phones, unless the pane in
+ *  front shows the place itself. */
+export async function navigate(addr: bigint, record = true, show = record) {
   const s = state;
+  if (show) revealPane('disasm', ['graph', 'hex']);
   if (record && s.cursor !== null && s.cursor !== addr)
     setState({ history: [...s.history.slice(-200), s.cursor], future: [] });
   const f = state.func;
@@ -463,6 +470,13 @@ export async function navigate(addr: bigint, record = true) {
 /** Set by the app: brings a pane to the front (re-adding it if closed). */
 let paneFocus: (id: string) => void = () => {};
 export function setPaneFocus(f: (id: string) => void) { paneFocus = f; }
+
+/** Phones show one pane at a time: brings the pane with the result of what
+ *  the user did to the front (phone.tsx), unless one of `unless` is there.
+ *  Does nothing on the desktop, where the panes are side by side. */
+let paneReveal: (id: string, unless?: string[]) => void = () => {};
+export function setPaneReveal(f: (id: string, unless?: string[]) => void) { paneReveal = f; }
+export function revealPane(id: string, unless?: string[]) { paneReveal(id, unless); }
 
 /** The mapped segment that contains `a`, if any. */
 export function segmentOf(a: bigint) {
@@ -493,7 +507,9 @@ export function followAddress(a: bigint) {
  *  with the toolbar options, superseding one still running for another
  *  function). Used by the function list. */
 export async function openFunction(addr: bigint) {
-  await navigate(addr);
+  const moved = navigate(addr, true, false);
+  revealPane('output');
+  await moved;
   showLiftAt(addr, true);
 }
 
@@ -508,7 +524,7 @@ export async function walkToFunction(addr: bigint) {
   walking = true;
   window.clearTimeout(walkTimer);
   walkTimer = window.setTimeout(() => { walking = false; showLiftAt(addr, true); }, 300);
-  await navigate(addr, record);
+  await navigate(addr, record, false);
 }
 
 /** After a move to `addr`: the lift of its function (cached, running or
@@ -526,7 +542,9 @@ function showLiftAt(addr: bigint, any = false) {
 /** Go to (g): moves the cursor and, inside a function, shows that
  *  function's lift like the function list does (data only moves). */
 export async function goTo(addr: bigint) {
-  await navigate(addr);
+  const moved = navigate(addr, true, false);
+  revealPane('disasm', ['graph', 'hex', 'output']);
+  await moved;
   showLiftAt(addr);
 }
 

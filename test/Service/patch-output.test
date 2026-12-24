@@ -1,0 +1,11 @@
+# What a client gets that cannot reach the server's files (the Android app):
+# the patched binary over the API, and the job that runs as one line.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t/prog.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t/prog.elf %t/prog.exe
+# RUN: %python %S/../Inputs/check-patch-output.py kraftwerk-server %t | FileCheck %s
+# CHECK: NOTHING BUILT OK
+# CHECK: IDLE OK
+# CHECK: ACTIVITY OK
+# CHECK: PATCHED BINARY OK
+# CHECK: IDLE AGAIN OK

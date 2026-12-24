@@ -281,6 +281,8 @@ struct Emulator {
 
 } // namespace
 
+bool kraftwerk::haveEmulator() { return true; }
+
 Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &image,
                                              const EmulateOptions &opts) {
   if (!image.entryPoint())

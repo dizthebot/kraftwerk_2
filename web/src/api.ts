@@ -5,6 +5,15 @@ import { noteDemangled, noteDemangledMap } from './demangle';
 
 export type Hex = string;
 
+/** What the server's build can do. */
+export interface Features {
+  /** It has a CPU emulator (the release builds have none). */
+  emulation: boolean;
+  /** It runs inside the Android app: files come through the system's picker,
+   *  and there are no other programs to start (Lean, curl, llama-server). */
+  app: boolean;
+}
+
 export interface Segment {
   addr: Hex; name: string; size: number; exec: boolean; write: boolean; read?: boolean;
   /** Where the bytes are in the file (fileSize 0: none). */
@@ -373,7 +382,7 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
-  state: () => req<{ session: SessionInfo | null; agent: AgentConfig; version?: string }>('GET', '/api/state'),
+  state: () => req<{ session: SessionInfo | null; agent: AgentConfig; version?: string; features?: Features }>('GET', '/api/state'),
   summaries: async (abi: string) => {
     const rows = await req<[Hex, number, number, number, boolean, boolean, string, string, number?][]>('GET', `/api/summaries?abi=${abi}`);
     return rows.map(([addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto, returnsFP]) =>
