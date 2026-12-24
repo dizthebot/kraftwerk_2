@@ -1,0 +1,36 @@
+# Functions called in the emulated program before its state is taken
+# (test/Inputs/win-lazy-code.c): code made when it is first needed is there for
+# all ways through a function once each has run.
+# RUN: clang -O1 -fpie -nostdlib -static -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.ready=0x140021000 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/win-lazy-code.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:VirtualAlloc,ExitProcess
+
+# Neither way ran: what is called is not known.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --snapshot --func=use --resolve --abi=win64 --emit=mach | FileCheck %s --check-prefix=COLD
+# COLD: mach.call
+# COLD-NOT: arith.xori %arg1
+
+# Both ran, by name.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --emulate-call=use:7 --emulate-call=use:200 --snapshot --func=use --resolve --abi=win64 --emit=mach | FileCheck %s --check-prefix=WARM
+# WARM-DAG: arith.addi %arg1, %c5_i64
+# WARM-DAG: arith.xori %arg1, %c9_i64
+
+# Texts and numbers, the fifth argument on the stack; a comma in a text.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 "--emulate-call=add:\"a,b\",1,2,3,0x10" --snapshot --func=last_sum --abi=win64 --emit=mach | FileCheck %s --check-prefix=ARGS
+# ARGS: %c3022_i64 = arith.constant 3022
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --emulate-call=add:text,1,2,3,-1 --snapshot --func=last_sum --abi=win64 --emit=mach | FileCheck %s --check-prefix=TEXT
+# TEXT: %c4005_i64 = arith.constant 4005
+
+# A call that does not return gives no state.
+# RUN: not kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --emulate-limit=100000 --emulate-call=hang --func=use --abi=win64 2>&1 | FileCheck %s --check-prefix=HANG
+# HANG: did not return: instruction limit
+# RUN: not kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140021000 --emulate-call=nothing:1 --func=use --abi=win64 2>&1 | FileCheck %s --check-prefix=NAME
+# NAME: --emulate-call: no function 'nothing'
+
+# The difftest makes such calls, too.
+# RUN: not kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140021000 --emulate-limit=100000 --emulate-call=hang --abi=win64 --trials=1 --func=last_sum 2>&1 | FileCheck %s --check-prefix=HANG
+
+# Given texts, one trial after the other. The function does not end with any
+# other than "key".
+# RUN: kraftwerk-difftest %t.exe --emulate-loader --emulate-stop-at=0x140021000 --abi=win64 --trials=4 --max-insns=10000 "--func=is_key:=key" "--func=is_key:=key|no" | FileCheck %s --check-prefix=TEXTS
+# TEXTS: PASS is_key (4 trials)
+# TEXTS: PASS is_key (4 trials, 2 compared)

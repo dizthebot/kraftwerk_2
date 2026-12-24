@@ -402,20 +402,21 @@ with the original by `kraftwerk-difftest` on random inputs:
 |---|---:|---:|---:|
 | Stack VM, two versions | 26 + 26 | 26 + 26 | 0 |
 | Register VM with its context in a global, three variants | 78 | 65 | 13 |
-| VM unpacked by its loader and entered for each instruction | 26 | 22 | 4 |
+| VM unpacked by its loader and entered for each instruction | 26 | 26 | 0 |
 
-(2026-12-24. The slowest of them takes a little over two minutes; most take
-seconds.)
+(2026-12-24. Most take seconds, the slowest but one a little over two minutes.
+The serial check of the last family takes 14 minutes, in pieces with
+`KRAFTWERK_VM_PLAN`, and it and the three functions it calls are lifted from a
+state in which the program ran them before: `--stop-at`, `--emulate-call`.)
 
 None of these functions was devirtualized to a wrong result: where the
 evaluation cannot be exact it stops and the function stays as it was, with the
-reason. What is left are the serial check and what it calls, in both of the
-last two families, and one crc32: jumps and stores whose address the
-evaluation loses track of, and for the last family programs that need more
-operations than the limit. `docs/HANDOVER.md` has the details.
+reason. What is left are the serial check and what it calls in the second
+family, and one crc32: jumps and stores whose address the evaluation loses
+track of. `docs/HANDOVER.md` has the details.
 
-All lit tests pass: 246 with every front end built (`build-full`; one more
-needs a tool that is not installed), 229 without RISC-V and the other optional
+All lit tests pass: 253 with every front end built (`build-full`; one more
+needs a tool that is not installed), 236 without RISC-V and the other optional
 parts (`build`).
 
 ## Kraftwerk Studio

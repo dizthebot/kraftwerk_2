@@ -154,6 +154,20 @@ code_merged:
 2:
   .byte X, EXIT
 
+// The pointer in memory walks through the frame, as far as x says.
+code_walk:
+  .byte X
+  jz 2f
+  .byte FRAME
+1:
+  .byte STOREX, IMM, 8, ADD
+  dec X, SETX
+  .byte X
+  jz 2f
+  jmp_to 1b
+2:
+  .byte X, EXIT
+
 .p2align 3
 functions: .quad vm_rec
 
@@ -202,6 +216,7 @@ program vm_grow, code_grow
 program vm_pointer, code_pointer
 program vm_alias, code_alias
 program vm_merged, code_merged
+program vm_walk, code_walk
 
 dispatch:
   movzx eax, byte ptr [r10]

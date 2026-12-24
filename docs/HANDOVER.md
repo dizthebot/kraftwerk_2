@@ -890,6 +890,35 @@ Tried and dropped, all with the same output but no gain in time:
 
 **What is left for the time**: the profile is flat (evaluating symbolic operations 45%, both sides of branches 16%, `enterPoint` 12%, `handleIndirectJump` 5%). Less time needs fewer evaluations: check_license evaluates again above all at 0x720000808CA3 (187 of 498 times). In 42 cases the registers differed only by where their values are defined, and 23 million operations went into those.
 
+## Where the machine reads its code, and what a call leaves alone (2026-12-24)
+
+**All 26 functions of the machine entered per instruction devirtualize** (22 before): mix, parse_serial, expected_serial and check_license are new, all passing the difftest. They need a warm start (below); check_license also needs its plan learnt in pieces: 14 minutes from nothing, about 65 s with the plan. In `lib/VM/Devirtualize.cpp`:
+
+- **`Position`** instead of one address "last data read": `data` (loads narrower than a pointer, as before) and `code` (loads of any width, of numbers that are not addresses in the image). The machine reads its entries of 12 bytes with loads of 8, so all its instructions looked like one place: the last entry of the list it searches each time it is entered. `TableReads` keeps such lists apart: a load that reads the same few places again and again, after ever other ones. Dispatches after wide reads count as virtual instructions if there are no others.
+- **Control values**: among the instructions of such a machine only slots that held an *address* are shared; a loop's counter tells ways apart where it was learnt. **Stack addresses** in memory are control values, too (`stackBytes`): the machine's registers hold operands' addresses, and two of them merged made a store through an unknown address. One that takes more than 8 places at one point is a pointer walking through the frame, and is given up (`walks`; without that, `vm_walk` took 93 s to be refused instead of 0.2).
+- **Which function a virtual call is of** (`ofAnother`): also by the return address into its code. The recursion of a function called was taken for one of the caller. A function that calls itself is seen at the third entry, evenly spaced (`entersItself`). A callee's summary is made as soon as it is found.
+- **What a call leaves alone** (`CallSummary::confined`): a function that uses only its own frame and globals at constant addresses. The caller keeps what it knows of its stack, and reads the globals in `writes` again. Not if it may store a stack address it is given (`leaks`; without that check `wide_leak` returned a wrong result). After the critical section APIs the object is read again, too: a later read could take its initial value.
+- Assumptions of a callee on initial memory are checked at its calls and stated for the caller.
+- A round that runs out of operations goes on with twice as many even if it learnt nothing. While no ways have met at any point, 512 branches are enough to give up (4096 before).
+- `KRAFTWERK_VM_TRACE=rounds`: one line for each round. `stops` prints much more, and cost half of the time in measurements.
+- Lift format 44. Tests: `vm-entries.test` (`test/Inputs/vm/entries.S`), `vm_merged` (refused before) and `vm_walk` in `vm-loop.test`; each rule was taken out once and fails one of them.
+
+**Warm start.** The machine makes its handlers when it first needs them and counts the memory they take. In a program that has just been unpacked each way through a function leaves another count, and nothing merges. `--stop-at` after a call of the function, and **`--emulate-call=FUNCTION[:ARG,...]`** (new, `kraftwerk-lift` and `kraftwerk-difftest`; numbers and texts; more than once) for the ways that call did not take: the functions run in the emulated program before its state is taken. check_license had 60 to 110 headers instead of 250 to 400 at the same stage. The handlers made that way are part of the result's assumptions. Studio and the server do not have the option yet. Test: `loader-calls.test`.
+
+The difftest has a kind for given texts, `:=ONE|TWO,=THREE|FOUR` (one trial after the other, the same place in each list): random texts never get past a parser. check_license passes with 13 valid serials (all four modes of its checksum) and 10 nearly valid ones.
+
+The sweep stays at 117 of 155 functions (655 s in total, 829 before), its difftest at 100.
+
+How check_license was run (function, arguments and stop address as in the private notes):
+```
+KRAFTWERK_VM_PLAN=FILE KRAFTWERK_VM_EVALUATED=128000000 KRAFTWERK_VM_ALL_ROUNDS=1900000000 \
+  kraftwerk-lift EXE --emulate-loader --emulate-args=... --stop-at=AFTER_THE_CALL \
+  --emulate-call=... --func=... --resolve --devirtualize --abi=win64
+```
+again until it is done (the first piece without `KRAFTWERK_VM_EVALUATED`). Without a plan file the default limit of all rounds (200 million) ends it.
+
+**Next**: the time. A round costs what the machine's own decryption costs for each instruction (all constants); a run of code whose inputs are all constants could be emulated instead of evaluated.
+
 ## The whole address, and limits that grow (2026-12-23)
 
 crc32 devirtualizes (22 of 26; 11 virtual instructions, about 6 minutes, difftest passes with `:str,8`). It was no table loop, as guessed below: the bytecode is entries of 12 bytes, thousands of them, read through a pointer in the frame.
@@ -912,7 +941,7 @@ check_license's jump at 0x1403c5f1a was a load from the frame (rsp at entry - 48
 
 The sweep stays at 117 of 155 functions (829 s in total, 811 before), 100 of them passing the difftest on random numbers and on small ones. The other 17 pass with arguments that fit, checked again now, so none is known to be wrong: name_hash `:str`; parse_serial and expected_serial `:str,ptr`; check_license `:str,str`; crc32 `:str,8`; op_xorshift `:int,int` (100 trials on two specs take longer than the script's two minutes); mix `:small,small,small,small` (its recursion depth is an argument). expected_serial and mix ran with `--bridge-calls --max-insns=20000000`. Of the machine entered per instruction, 22 of 26 devirtualize, all passing.
 
-**check_license still does not devirtualize**: it gets past that jump, but its plan had not settled after about 25 minutes in pieces (610 headers, a round takes more than 128,000,000 operations; the default limit of 200,000,000 for all rounds ends it after 223 s). Measured on the way:
+**check_license still does not devirtualize** (solved since, see "Where the machine reads its code"): it gets past that jump, but its plan had not settled after about 25 minutes in pieces (610 headers, a round takes more than 128,000,000 operations; the default limit of 200,000,000 for all rounds ends it after 223 s). Measured on the way:
 - A round costs about 225,000 operations for each time the machine is entered; half of it is the decryption of the bytecode (0x720000808aaa to 0x720000808f44, all constants, about 250 instructions for each virtual one), 20% the two routines at 0x1402ba0b9 and 0x1402ba493.
 - Going on with a round that reached its limit, instead of starting the next, learns as much for the same operations (252 headers after 128 million, 237 after 132 million).
 - Telling the ways apart as soon as a store depends on the machine's allocation counter (0x1402b6e80) made 60% fewer unknown stores, but not fewer operations. Not kept.

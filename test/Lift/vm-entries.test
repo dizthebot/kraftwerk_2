@@ -1,0 +1,45 @@
+# A virtual machine entered for each instruction, that searches a list at each
+# entry and reads its instructions with loads as wide as a pointer
+# (test/Inputs/vm/entries.S). Where the program is, is where such a load reads
+# ever new places, not where the search ends, always at the same entry.
+# RUN: clang -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/vm/entries.S -o %t
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"wide_loop","view":"c","abi":"sysv","resolve":true,"devirtualize":true}' | FileCheck %s --check-prefix=LOOP
+# LOOP: ; devirtualized: 3 virtual instructions
+# LOOP-NOT: enter(
+
+# RUN: kraftwerk-lift %t --func=wide_loop --func=wide_nested --func=wide_rec --func=wide_choice --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=ALL
+# ALL: wide_loop: devirtualized 3 virtual instructions
+# ALL: wide_nested: devirtualized 6 virtual instructions
+# ALL: wide_rec: devirtualized 4 virtual instructions
+# ALL: wide_choice: devirtualized 3 virtual instructions
+
+# A round that runs out of operations, whether it learnt something or not, is
+# followed by one with twice as many.
+# RUN: env KRAFTWERK_VM_EVALUATED=100 kraftwerk-lift %t --func=wide_nested --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=ROUNDS
+# ROUNDS: wide_nested: devirtualized 6 virtual instructions
+
+# Another function than itself enters the machine at the same point: it is
+# known by the return address into its code.
+# RUN: kraftwerk-lift %t --func=wide_outer --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=OUTER
+# OUTER: wide_outer: devirtualized 3 virtual instructions
+# OUTER: wide_outer: assumed environment: the virtual machine behaves the same deeper in the stack (virtual calls of wide_rec)
+
+# The recursion stores to one global: its caller keeps what it has on its own
+# stack, and reads the global again.
+# RUN: kraftwerk-lift %t --func=wide_keep --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=KEEP
+# KEEP: wide_keep: devirtualized 3 virtual instructions
+# KEEP: %[[C:[0-9]+]]:57 = mach.call
+# KEEP: mach.load %[[C]]#56[%{{.*}}] : i64
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=100 --func=wide_loop:small,any --func=wide_nested:small,small --func=wide_rec:small,any --func=wide_outer:small,any --func=wide_last:small,any --func=wide_keep:small,any --func=wide_choice:small,any --func=wide_leak:small,any 2>&1 | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS wide_loop (100 trials)
+# DIFF: PASS wide_nested (100 trials)
+# DIFF: PASS wide_rec (100 trials)
+# DIFF: PASS wide_outer (100 trials)
+# DIFF: PASS wide_last (100 trials)
+# DIFF: PASS wide_keep (100 trials)
+# DIFF: PASS wide_choice (100 trials)
+# An address in the frame that the recursion stores to a global: the function
+# called after it writes there.
+# DIFF: PASS wide_leak (100 trials)

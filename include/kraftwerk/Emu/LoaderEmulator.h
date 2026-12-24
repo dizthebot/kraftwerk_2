@@ -12,12 +12,14 @@
 #ifndef KRAFTWERK_EMU_LOADEREMULATOR_H
 #define KRAFTWERK_EMU_LOADEREMULATOR_H
 
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 
 #include <array>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace kraftwerk {
@@ -32,7 +34,22 @@ struct EmulateOptions {
   uint64_t maxInstructions = 50'000'000;
   /// The program's command line (GetCommandLine).
   std::string commandLine = "prog.exe";
+  /// Functions to call, in this order, where the program was stopped, before
+  /// its state is taken. Protected code that makes its handlers when it first
+  /// needs them has them all once every path has run.
+  struct Call {
+    uint64_t function = 0;
+    /// Win64 integer arguments: a number, or a string whose address is
+    /// passed.
+    std::vector<std::variant<uint64_t, std::string>> args;
+  };
+  std::vector<Call> calls;
 };
+
+/// "FUNCTION[:ARG,ARG...]", its address or name, with an argument a number, or a string (quoted if it
+/// looks like a number or has a comma).
+llvm::Expected<EmulateOptions::Call> parseEmulateCall(const BinaryImage &image,
+                                                      llvm::StringRef text);
 
 struct LoaderRun {
   /// Why emulation stopped, and where.

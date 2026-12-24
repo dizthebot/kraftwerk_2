@@ -215,6 +215,12 @@ struct EntryLoss {
 /// What the evaluated body of a function says about calls of it.
 struct CallSummary {
   bool pure = false;             // it uses no memory but its own frame
+  /// Not pure, but it uses only its own frame and globals at constant
+  /// addresses, and stores no stack address there: what the caller knows of
+  /// its stack holds after a call, and of the globals it does not store to.
+  bool confined = false;
+  std::set<uint64_t> writes; // confined: the globals it stores to
+  std::set<unsigned> leaks;  // confined: arguments these may hold afterwards
   /// Not pure, but it reads and writes only this many bytes at its first
   /// argument (an API on an object such as a critical section).
   unsigned objectBytes = 0;
@@ -224,12 +230,41 @@ struct CallSummary {
   /// and the stack.
   bool allocates = false;
   bool operator==(const CallSummary &o) const {
-    return pure == o.pure && objectBytes == o.objectBytes &&
+    return pure == o.pure && confined == o.confined && writes == o.writes &&
+           leaks == o.leaks && objectBytes == o.objectBytes &&
            unread == o.unread && preserved == o.preserved &&
            allocates == o.allocates;
   }
 };
 
+/// KRAFTWERK_VM_TRACE is set, and not to "rounds": that prints one line for
+/// each round and nothing else, so costs no time.
+bool tracing() {
+  static const bool on = [] {
+    const char *what = getenv("KRAFTWERK_VM_TRACE");
+    return what && llvm::StringRef(what) != "rounds";
+  }();
+  return on;
+}
+
+/// Where constant data was last read.
+struct Position {
+  uint64_t data = 0; // by a load narrower than a pointer
+  uint64_t code = 0; // by any that is not of the machine's own tables
+  // The load (its address) that read `code`, and what `code` was before it.
+  uint64_t by = 0, before = 0;
+  /// Where in the bytecode this is; 0: no bytecode was read.
+  uint64_t at() const { return code ? code : data; }
+  /// For where a function enters the machine: `code` is still its caller's
+  /// there, or what was read before.
+  uint64_t atEntry() const { return data ? data : code; }
+  bool operator<(const Position &o) const {
+    return std::tie(data, code) < std::tie(o.data, o.code);
+  }
+  bool operator==(const Position &o) const {
+    return data == o.data && code == o.code;
+  }
+};
 /// How virtual loops are kept as loops, learnt over several evaluations.
 ///
 /// Each dispatch is a program point (`Key`: the handler, where the bytecode
@@ -241,6 +276,9 @@ struct CallSummary {
 /// is made part of the key instead (`control`).
 struct LoopPlan {
   using Key = std::vector<uint64_t>;
+  // The block, `Position::data`, whether it is entered, `Position::code`; the
+  // state from here on.
+  static constexpr size_t kState = 4;
   struct Slots {
     std::set<unsigned> regs, lostRegs;  // arguments; untracked from here on
     std::set<int64_t> bytes, lostBytes; // of the stack and globals, the same
@@ -264,6 +302,15 @@ struct LoopPlan {
   struct Control {
     std::set<unsigned> regs;
     std::set<int64_t> bytes;
+    // Those that held an address in the image, as the machine's position in
+    // the bytecode: not a number of the program.
+    std::set<unsigned> addressRegs;
+    std::set<int64_t> addressBytes;
+    // Those that held different stack addresses, which are told apart too.
+    std::set<int64_t> stackBytes;
+    // Of these, those that held ever more: a pointer that walks through the
+    // stack, each step of which would be a point of its own.
+    std::set<int64_t> walks;
   };
   std::map<Key, Slots> headers;
   std::map<Key, Control> control; // by the key without control values
@@ -275,7 +322,11 @@ struct LoopPlan {
     EntryPoint entry;
     EntryLoss loss;
     bool verified = false; // it does not depend on what `loss` names
+    bool evaluated = false;
     CallSummary summary;
+    // What its evaluation assumes (`DevirtualizeStats`).
+    std::map<uint64_t, uint8_t> assumptions;
+    std::vector<std::string> envAssumptions;
   };
   bool probe = false;      // stop at the first virtual instruction
   std::optional<EntryPoint> own;
@@ -283,12 +334,48 @@ struct LoopPlan {
   CallSummary ownSummary; // assumed of its inner calls, checked on the result
   bool calledItself = false;
   std::vector<Callee> callees;
-  // Points reached again and again ever deeper in the stack.
-  std::set<std::pair<Block *, uint64_t>> recursive;
+  // Points reached again and again ever deeper in the stack, and the state
+  // there at the deepest.
+  std::map<std::pair<Block *, Position>, EntryPoint> recursive;
+};
+
+/// Loads of constant data that read tables of a machine, not its bytecode: the
+/// same few addresses again and again, after ever other data. (A list that is
+/// searched each time a machine is entered hides where in the bytecode it is.)
+class TableReads {
+  struct Load {
+    std::set<uint64_t> addresses;
+    std::set<std::pair<uint64_t, uint64_t>> after; // address, data before
+    bool table = false;
+  };
+  std::map<uint64_t, Load> loads;
+
+public:
+  /// `load` read `at` after `before`: whether it reads a table.
+  bool isTable(uint64_t load, uint64_t at, uint64_t before) {
+    constexpr size_t kOften = 4, kAtLeast = 8;
+    Load &l = loads[load];
+    if (l.table)
+      return true;
+    l.addresses.insert(at);
+    l.after.insert({at, before});
+    l.table = l.after.size() >= kAtLeast &&
+              l.after.size() >= kOften * l.addresses.size();
+    if (l.table)
+      l.addresses.clear(), l.after.clear();
+    return l.table;
+  }
+  /// Whether `load` goes through data: it read more than one place.
+  bool advances(uint64_t load) const {
+    auto it = loads.find(load);
+    return it != loads.end() && !it->second.table &&
+           it->second.addresses.size() > 1;
+  }
 };
 
 /// The code lifted on the way, shared by all evaluations of a function.
 struct LiftedCode {
+  TableReads tables;
   OwningOpRef<ModuleOp> module;
   std::map<uint64_t, func::FuncOp> lifted;
   std::map<std::pair<uint64_t, bool>, func::FuncOp> fragments;
@@ -499,6 +586,8 @@ void savePlan(const char *file, const LoopPlan &plan, const LiftedCode &code) {
   for (const auto &[k, c] : plan.control)
     if (key('C', k)) {
       list(c.regs), list(c.bytes);
+      list(c.addressRegs), list(c.addressBytes);
+      list(c.stackBytes), list(c.walks);
       os << "\n";
     }
 }
@@ -540,6 +629,8 @@ void loadPlan(const char *file, LoopPlan &plan, LiftedCode &code,
     if (kind == 'C') {
       LoopPlan::Control c;
       set(c.regs), set(c.bytes);
+      set(c.addressRegs), set(c.addressBytes);
+      set(c.stackBytes), set(c.walks);
       if (known)
         plan.control[key] = c;
       continue;
@@ -620,10 +711,84 @@ CallSummary importSummary(llvm::StringRef name, unsigned pointerBytes) {
   return out;
 }
 
+/// The address that lies `at` in the stack at `e`, where a function's first
+/// virtual instruction is, if it says which function that is: the function's
+/// own, or one in the code (`isCode`) that was pushed on the way there, as the
+/// return address of the call that entered the machine.
+std::optional<uint64_t>
+identityAt(const EntryPoint &e, int64_t at, int64_t sp,
+           const common::ArchInfo &arch,
+           llvm::function_ref<bool(uint64_t)> isCode) {
+  uint64_t address = 0;
+  for (unsigned i = 0; i < arch.pointerBytes; ++i) {
+    auto it = e.bytes.find(at + i);
+    if (it == e.bytes.end() || it->second.kind != EntryPoint::Slot::Const)
+      return std::nullopt;
+    address |= it->second.value.getZExtValue() << (i * 8);
+  }
+  if (address == e.function || (at >= sp && at < 0 && isCode(address)))
+    return address;
+  return std::nullopt;
+}
+
+/// Whether the state `at` a point where a call of the function `e` could enter
+/// has another address where that one has what says which function it is.
+bool ofAnother(const EntryPoint &e, const EntryPoint &at,
+               const common::ArchInfo &arch,
+               llvm::function_ref<bool(uint64_t)> isCode) {
+  using Slot = EntryPoint::Slot;
+  if (at.regs.size() != e.regs.size())
+    return false;
+  const Slot &sp = e.regs[arch.spIdx], &spNow = at.regs[arch.spIdx];
+  if (sp.kind != Slot::Stack || spNow.kind != Slot::Stack)
+    return false;
+  for (auto [slot, now] : llvm::zip(e.regs, at.regs))
+    if (slot.kind == Slot::Const && slot.value == e.function &&
+        now.kind == Slot::Const && now.value != slot.value)
+      return true;
+  for (auto &[from, first] : e.bytes) {
+    auto own = identityAt(e, from, sp.at, arch, isCode);
+    if (!own)
+      continue;
+    uint64_t other = 0;
+    bool known = true;
+    for (unsigned i = 0; i < arch.pointerBytes && known; ++i) {
+      auto now = at.bytes.find(from + i + spNow.at - sp.at);
+      known = now != at.bytes.end() && now->second.kind == Slot::Const;
+      if (known)
+        other |= now->second.value.getZExtValue() << (i * 8);
+    }
+    if (known && other != *own && (*own == e.function || isCode(other)))
+      return true;
+  }
+  return false;
+}
+
 class Evaluator {
 public:
   /// Globals that were stored to before a virtual call, and what (if known).
-  std::map<uint64_t, std::optional<uint8_t>> storedAtCalls;
+  struct AtCalls {
+    std::map<uint64_t, std::optional<uint8_t>> stored; // a constant or not
+    bool forgot = false; // stores to addresses that are not known
+  };
+  std::map<uint64_t, AtCalls> calls; // by function; 0: of itself
+  /// Whether memory a call enters a function with has its initial value `was`
+  /// at `at`, as the evaluation of the function assumes.
+  bool holdsAtCalls(const AtCalls &of, uint64_t at, uint8_t was) const {
+    auto it = of.stored.find(at);
+    const bool holds = it != of.stored.end()
+                           ? it->second == was
+                           : !of.forgot || image.isExecutable(at) ||
+                                 isLoaderHeap(at);
+    if (!holds && tracing())
+      llvm::errs() << "vm-call changes " << llvm::utohexstr(at) << " from "
+                   << unsigned(was) << " to "
+                   << (it != of.stored.end() && it->second
+                           ? std::to_string(*it->second)
+                           : "something unknown")
+                   << "\n";
+    return holds;
+  }
 
   Evaluator(const BinaryImage &image, const common::ArchInfo *arch,
             const DevirtualizeOptions &opts, DevirtualizeStats &stats,
@@ -658,7 +823,7 @@ public:
       DenseMap<Value, LV> env;
       Frame frame;
       std::optional<std::pair<uint64_t, uint64_t>> fetch;
-      uint64_t data = 0;
+      Position data = {};
       bool dispatched = false; // at the start of the code a jump went to
       PathFacts facts = {};    // what the branches taken to here decided
       int path = -1;           // the last arrival on the way here
@@ -683,7 +848,7 @@ public:
       auto at = addrOf(loc);
       if (plan || !at)
         return false;
-      unsigned n = ++siteSplits[{*at, lastData}];
+      unsigned n = ++siteSplits[{*at, lastData.at()}];
       mostSplits = std::max(mostSplits, n);
       if (n <= kMaxSiteSplits)
         return false;
@@ -732,8 +897,14 @@ public:
       // code on each way: unrolling it is given up early (the loop plan, which
       // merges the ways, comes next).
       constexpr unsigned kMaxExitedSplits = 16;
+      // No ways met at any point yet: a loop of the program that is not gone
+      // through as points (`flat`) does not end either.
+      constexpr unsigned kMaxUnmerged = 512;
       const unsigned most =
-          cur.frame.exited && !plan ? kMaxExitedSplits : kMaxSplits;
+          cur.frame.exited && !plan ? kMaxExitedSplits
+          : plan && headers.empty() && plan->headers.empty()
+              ? std::min(kMaxUnmerged, kMaxSplits)
+              : kMaxSplits;
       if (++splits > most) {
         unrolled = true;
         failAt(llvm::formatv("more than {0} virtual branches", most).str(),
@@ -1440,7 +1611,7 @@ private:
   /// addresses in the image: those go to `globalsHit`, whose bytes the store
   /// may have written (they are read back), the other globals stay known.
   bool fromEntryRegisters(Value addr, SmallVectorImpl<uint64_t> &globalsHit) {
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     auto sp = dyn_cast_or_null<BlockArgument>(entrySp);
     if (!sp || !addr)
       return false;
@@ -1816,10 +1987,27 @@ private:
   std::optional<std::pair<uint64_t, uint64_t>> lastFetch;
   // Where constant data was last read, pointers (handler tables) aside: the
   // position in the bytecode, also right after a virtual jump.
-  uint64_t lastData = 0;
+  Position lastData;
   /// Global addresses stored to, and those stored to again: variables of the
   /// machine (its context), not bytecode, which is decrypted once at most.
   DenseSet<uint64_t> storedOnce, rewritten;
+  /// The constant `k` was read at `at`.
+  void readData(uint64_t at, const APInt &k, Location loc) {
+    const unsigned pointer = arch->pointerBytes * 8u;
+    if (k.getBitWidth() < pointer)
+      lastData.data = at;
+    else if (k.getBitWidth() > pointer || k.isZero() ||
+             !image.mappedBytes(k.getZExtValue(), 1).empty())
+      return; // (of a table of handlers, or of what is still to be filled in)
+    const uint64_t load = addrOf(loc).value_or(0);
+    const uint64_t before =
+        load == lastData.by ? lastData.before : lastData.code;
+    if (code.tables.isTable(load, at, before))
+      return;
+    lastData.code = at;
+    lastData.by = load;
+    lastData.before = before;
+  }
   std::nullopt_t fail(const std::string &why, Operation *at = nullptr) {
     if (failure.empty()) {
       failure = why;
@@ -1977,6 +2165,10 @@ public:
     }
     return false;
   }
+
+  /// Where in the bytecode dispatches were that follow no fetch of an opcode
+  /// byte: it is read by wider loads.
+  std::set<uint64_t> wideDispatches;
 
 private:
   void noteDispatch(Location loc, const APInt &target, Frame &frame) {
@@ -2465,7 +2657,7 @@ private:
                    ArrayRef<LV> stateVals, TypeRange resultTypes) {
     if (diamondDepth > 0)
       return std::nullopt;
-    if (getenv("KRAFTWERK_VM_TRACE"))
+    if (tracing())
       llvm::errs() << "vm-extern " << imp.name << " at " << loc << "\n";
     if (stateVals.size() != arch->numValues)
       return failAt("an external call with unexpected state shape", loc);
@@ -2495,7 +2687,18 @@ private:
             object.reset();
       }
     }
-    const bool pure = imp.summary.pure || object;
+    // A stack address it is given and stores to a global is known elsewhere
+    // from then on.
+    const bool confined =
+        imp.summary.confined &&
+        (imp.summary.leaks.empty() || memLV.mem->addresses.empty()) &&
+        llvm::none_of(imp.summary.leaks, [&](unsigned i) {
+          const LV &lv = stateVals[i];
+          return lv.kind != LV::Val || containsUntracked(lv.v) ||
+                 usesStackBits(lv.v);
+        });
+    // Its effect on memory is known.
+    const bool pure = imp.summary.pure || confined || object;
     // Through a global that holds an address in the frame, too.
     bool stackEscapesNow =
         (memLV.mem->stackEscaped || !memLV.mem->addresses.empty()) && !pure;
@@ -2564,9 +2767,40 @@ private:
 
     auto nextMem = std::make_shared<Memory>(*memLV.mem);
     nextMem->token = call.getResult(arch->memIdx);
+    // A global it stored to holds what memory has there now, not its initial
+    // value. Read as the widest aligned words that are all written.
+    auto written = [&](const std::set<uint64_t> &all) {
+      for (auto it = all.begin(); it != all.end();) {
+        const uint64_t at = *it;
+        unsigned n = arch->pointerBytes;
+        auto whole = [&] {
+          if (at % n)
+            return false;
+          for (unsigned i = 1; i < n; ++i)
+            if (!all.count(at + i))
+              return false;
+          return true;
+        };
+        while (!whole())
+          n /= 2;
+        Value addr = constant(APInt(arch->pointerBytes * 8, at), loc);
+        Value now = mach::LoadOp::create(b, loc, b.getIntegerType(n * 8),
+                                         nextMem->token, addr);
+        for (unsigned i = 0; i < n; ++i, ++it) {
+          Byte byte;
+          byte.v = now;
+          byte.idx = i;
+          setGlobal(*nextMem, at + i, byte, /*address=*/false);
+        }
+      }
+    };
     if (object) {
+      std::set<uint64_t> all;
       for (unsigned i = 0; i < imp.summary.objectBytes; ++i)
-        nextMem->globals.erase(*object + i);
+        all.insert(*object + i);
+      written(all);
+    } else if (confined) {
+      written(imp.summary.writes);
     } else if (!imp.summary.pure) {
       nextMem->globals.clear();
       nextMem->externalCall = true;
@@ -2836,7 +3070,11 @@ private:
         return JumpOutcome::Failed;
       }
       // `push handler; ret` dispatches, too.
-      if (lastFetch && (!isRet || !followsCall(dst)))
+      const bool dispatches = !isRet || !followsCall(dst);
+      if (!lastFetch && dispatches && lastData.code &&
+          code.tables.advances(lastData.by))
+        wideDispatches.insert(lastData.code);
+      if (lastFetch && dispatches)
         noteDispatch(loc, *c, frame);
       else if (isRet && frame.entered && !flat)
         emitVMExit(loc, frame);
@@ -3026,7 +3264,7 @@ private:
     SmallVector<LV> state;
     Frame frame;
     std::optional<std::pair<uint64_t, uint64_t>> fetch;
-    uint64_t data;
+    Position data;
   };
   std::map<LoopPlan::Key, std::vector<Arrival>> arrivals;
   std::vector<int> cameFrom;  // for each arrival: the last one before it
@@ -3068,7 +3306,7 @@ private:
     widened.push_back(std::move(h));
   }
   std::vector<Arrival> resume; // set by `blame`: where to go on
-  std::map<std::pair<Block *, uint64_t>, std::set<LoopPlan::Key>> stackLayouts;
+  std::map<std::pair<Block *, Position>, std::set<LoopPlan::Key>> stackLayouts;
   bool sawEntry = false;
   std::optional<ImportTarget> forcedCall; // for handleIndirectJump
   std::set<std::string> assumedCalls;
@@ -3178,37 +3416,54 @@ private:
   /// these are there.
   LoopPlan::Control controlAt(ArrayRef<LV> state, Block *blk,
                               const Frame &frame, LoopPlan::Key &base) const {
-    base = {uint64_t(reinterpret_cast<uintptr_t>(blk)), lastData,
-            uint64_t(frame.entered)};
+    base = {uint64_t(reinterpret_cast<uintptr_t>(blk)), lastData.data,
+            uint64_t(frame.entered), lastData.code};
     for (auto [i, lv] : llvm::enumerate(state))
       if (lv.kind == LV::Stack) {
         base.push_back(i);
         base.push_back(uint64_t(lv.off) * 2 + (lv.scale < 0));
       }
+    constexpr unsigned kSeveral = 3;
     LoopPlan::Control shared;
-    if (lastData && !frame.entered) {
+    if (lastData.data && !frame.entered) {
       // Between the virtual instructions of a machine that is entered for
       // each (its entry code runs again and again): what tells one
       // instruction from the next, learnt at one point of it, counts at all.
+      // Numbers of the program only at that one: a loop's counter is not
+      // what tells apart the instructions of others. A stack address in a
+      // register of the machine once it was needed behind several.
+      std::map<int64_t, std::set<uint64_t>> stackAt;
+      std::set<int64_t> walks;
       for (auto &[other, c] : plan->control)
-        if (other.size() >= 3 && other[1] == lastData && other[2] == 0) {
-          shared.regs.insert(c.regs.begin(), c.regs.end());
-          shared.bytes.insert(c.bytes.begin(), c.bytes.end());
+        if (other[1] == lastData.data && other[2] == 0) {
+          const bool here = other[3] == lastData.code;
+          const auto &regs = here ? c.regs : c.addressRegs;
+          const auto &bytes = here ? c.bytes : c.addressBytes;
+          shared.regs.insert(regs.begin(), regs.end());
+          shared.bytes.insert(bytes.begin(), bytes.end());
+          walks.insert(c.walks.begin(), c.walks.end());
+          for (int64_t off : c.stackBytes)
+            if (auto &at = stackAt[off];
+                at.insert(other[3]).second && (here || at.size() >= kSeveral))
+              shared.stackBytes.insert(off);
         }
+      for (int64_t off : walks)
+        shared.stackBytes.erase(off);
     } else if (auto it = plan->control.find(base); it != plan->control.end()) {
       shared = it->second;
     }
     // Code gone through for one piece of data after the other (a search in a
     // list): what tells the ways apart at several of them does at each. Else
     // a round would learn one.
-    constexpr unsigned kSeveral = 3;
     std::map<unsigned, unsigned> regs;
     std::map<int64_t, unsigned> bytes;
     for (auto it = plan->control.lower_bound({base[0]});
          it != plan->control.end() && it->first[0] == base[0]; ++it) {
       const LoopPlan::Key &other = it->first;
       if (other.size() != base.size() ||
-          !std::equal(base.begin() + 2, base.end(), other.begin() + 2))
+          other[2] != base[2] ||
+          !std::equal(base.begin() + LoopPlan::kState, base.end(),
+                      other.begin() + LoopPlan::kState))
         continue;
       for (unsigned r : it->second.regs)
         if (++regs[r] == kSeveral)
@@ -3234,11 +3489,70 @@ private:
       add(r, c ? std::optional<uint64_t>(c->getLimitedValue()) : std::nullopt);
     }
     const Memory &m = *state[arch->memIdx].mem;
-    for (int64_t off : control.bytes) {
+    for (int64_t off : control.bytes)
       add(uint64_t(off), slotConstant(m, off));
+    for (int64_t off : control.stackBytes) {
+      if (control.walks.count(off))
+        continue;
+      add(uint64_t(off), slotStackAddress(m, off));
+      if (key[key.size() - 2])
+        key[key.size() - 2] = 2; // not the number it is otherwise
     }
     return key;
   }
+  /// Entry sp + a number, as a stack address or what `stackBits` makes of it:
+  /// the number.
+  std::optional<int64_t> stackNumber(Value v) const {
+    if (!v)
+      return std::nullopt;
+    APInt k(64, 0);
+    if (auto add = v.getDefiningOp<arith::AddIOp>(); add && v != stackBitsSym) {
+      if (!matchPattern(add.getRhs(), m_ConstantInt(&k)))
+        return std::nullopt;
+      v = add.getLhs();
+    }
+    if (v != entrySp && v != stackBitsSym)
+      return std::nullopt;
+    return k.getSExtValue();
+  }
+  /// The byte at a slot, if it is of a stack address: which address, and which
+  /// byte of it.
+  std::optional<uint64_t> slotStackAddress(const Memory &m, int64_t off) const {
+    const Byte *now = slotByte(m, off);
+    if (!now || now->retAddr)
+      return std::nullopt;
+    std::optional<int64_t> at;
+    if (!now->stackOff)
+      at = stackNumber(now->v);
+    else if (now->stackScale == 1)
+      at = now->stackOff;
+    return at ? std::optional<uint64_t>(uint64_t(*at) * 8 + now->idx)
+              : std::nullopt;
+  }
+  /// Notes the stack addresses in the slots that tell the ways to `base`
+  /// apart by them. True: one held too many and does not from now on.
+  bool walksOn(ArrayRef<LV> state, Block *blk, const Frame &frame,
+               const LoopPlan::Key &base) {
+    constexpr unsigned kPlaces = 8;
+    LoopPlan::Key same;
+    const LoopPlan::Control control = controlAt(state, blk, frame, same);
+    bool walks = false;
+    for (int64_t off : control.stackBytes) {
+      if (control.walks.count(off))
+        continue;
+      auto at = slotStackAddress(*state[arch->memIdx].mem, off);
+      if (!at)
+        continue;
+      auto &places = stackPlaces[{base, off}];
+      places.insert(*at);
+      if (places.size() > kPlaces) {
+        plan->control[base].walks.insert(off);
+        plan->dirty = walks = true;
+      }
+    }
+    return walks;
+  }
+  std::map<std::pair<LoopPlan::Key, int64_t>, std::set<uint64_t>> stackPlaces;
   /// The byte at a slot, if it is a constant.
   std::optional<uint64_t> slotConstant(const Memory &m, int64_t off) const {
     APInt k;
@@ -3307,7 +3621,7 @@ private:
     if (splitsControl(state, blk, frame, loc))
       return false;
     // In a virtual machine: some bytecode was read.
-    const bool isVirtual = lastData != 0;
+    const bool isVirtual = lastData.at() != 0;
     if (isVirtual) {
       if (!std::exchange(sawEntry, true)) {
         auto m = std::make_shared<Memory>(*state[arch->memIdx].mem);
@@ -3322,19 +3636,27 @@ private:
         if (plan->probe)
           return failAt("the first virtual instruction", loc), false;
       } else if (plan->own && plan->own->block == blk &&
-                 plan->own->data == lastData && isCallOf(*plan->own, nullptr, state, loc)) {
+                 plan->own->data == lastData.atEntry() &&
+                 isCallOf(*plan->own, nullptr, state, loc)) {
         pathFacts.clear(); // other ways come here too
         return virtualCall(*plan->own, plan->ownLoss, nullptr, state, blk, env,
                            frame, loc);
       }
+      const bool entersMachine = plan->own && plan->own->block == blk &&
+                                 plan->own->data == lastData.atEntry();
+      if (entersMachine && entersItself(state))
+        return plan->recursive[{blk, lastData}] = describeEntry(state, blk),
+               failAt("a recursion of virtual code", loc), false;
       for (LoopPlan::Callee &c : plan->callees)
-        if (c.entry.block == blk && c.entry.data == lastData &&
+        if (c.entry.block == blk && c.entry.data == lastData.atEntry() &&
             isCallOf(c.entry, &c, state, loc)) {
           pathFacts.clear();
           return virtualCall(c.entry, c.loss, &c, state, blk, env, frame, loc);
         }
     }
     LoopPlan::Key base, key = pointKey(state, blk, frame, base);
+    if (walksOn(state, blk, frame, base))
+      key = pointKey(state, blk, frame, base);
     if (isVirtual) {
       // A machine left and entered again (one entered for each instruction)
       // may have its operand stack on the native stack: deeper by what it
@@ -3344,14 +3666,25 @@ private:
       auto &depths = stackLayouts[{blk, lastData}];
       // By the depth of the stack pointer: other registers that point into
       // the stack come and go.
-      for (size_t i = 3; i + 1 < base.size(); i += 2)
+      for (size_t i = LoopPlan::kState; i + 1 < base.size(); i += 2)
         if (base[i] == arch->spIdx)
           depths.insert(LoopPlan::Key{base[i + 1]});
       if (depths.size() > kMaxDepths) {
         // Its entry point is among what each activation went through.
+        std::map<std::pair<Block *, Position>, const Arrival *> deepest;
+        for (auto &[of, all] : arrivals)
+          for (const Arrival &a : all)
+            if (const Arrival *&at = deepest[{a.blk, a.data}];
+                !at || a.state[arch->spIdx].off < at->state[arch->spIdx].off)
+              at = &a;
         for (auto &[point, layouts] : stackLayouts)
-          if (layouts.size() >= kRecursive)
-            plan->recursive.insert(point);
+          if (layouts.size() >= kRecursive) {
+            auto at = deepest.find(point);
+            plan->recursive[point] =
+                at == deepest.end()
+                    ? EntryPoint()
+                    : describeEntry(at->second->state, point.first);
+          }
         return failAt("virtual code that runs ever deeper in the stack", loc), false;
       }
     }
@@ -3405,8 +3738,10 @@ private:
          it != plan->headers.end() && it->first[0] == key[0]; ++it) {
       const LoopPlan::Key &other = it->first;
       if (&it->second == &slots || other.size() < base.size() ||
-          other[1] == base[1] ||
-          !std::equal(base.begin() + 2, base.end(), other.begin() + 2))
+          (other[1] == base[1] && other[3] == base[3]) ||
+          other[2] != base[2] ||
+          !std::equal(base.begin() + LoopPlan::kState, base.end(),
+                      other.begin() + LoopPlan::kState))
         continue;
       const LoopPlan::Slots &of = it->second;
       // The same loop: nothing differs here that does not there.
@@ -3432,7 +3767,7 @@ private:
     lastLearnt = stats.evaluated;
     if (++explored[key] > kMaxExplored)
       return false;
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     if (trace)
       llvm::errs() << "vm-explore "
                    << llvm::utohexstr(
@@ -3888,7 +4223,7 @@ private:
     EntryPoint e;
     e.function = rootEntry;
     e.block = blk;
-    e.data = lastData;
+    e.data = lastData.atEntry();
     for (const LV &lv : state) {
       Slot slot;
       APInt k;
@@ -3958,9 +4293,52 @@ private:
     return deeper && !ofAnother(e, *deeper, state);
   }
 
-  /// Whether `state`, `deeper` in the stack than at `e`, has another constant
-  /// where the state at `e` has the function's own address: a machine whose
-  /// entry code is told by it which function runs is in another one.
+  /// How deep in the stack functions entered the machine, by their address.
+  std::map<uint64_t, std::set<int64_t>> activations;
+  /// The machine is entered with `state`, for a function that has its address
+  /// where this one had its own: whether it did twice before, each time by as
+  /// much higher in the stack, so calls itself.
+  bool entersItself(ArrayRef<LV> state) {
+    using Slot = EntryPoint::Slot;
+    const EntryPoint &own = *plan->own;
+    const Slot &sp = own.regs[arch->spIdx];
+    const Memory &m = *state[arch->memIdx].mem;
+    if (sp.kind != Slot::Stack)
+      return false;
+    auto functionAt = [&](int64_t at) -> std::optional<uint64_t> {
+      uint64_t function = 0;
+      for (unsigned i = 0; i < arch->pointerBytes; ++i) {
+        auto now = slotConstant(m, at + i);
+        if (!now)
+          return std::nullopt;
+        function |= *now << (i * 8);
+      }
+      return function;
+    };
+    const int64_t depth = state[arch->spIdx].off;
+    for (auto &[at, first] : own.bytes) {
+      bool is = true;
+      for (unsigned i = 0; i < arch->pointerBytes && is; ++i) {
+        auto it = own.bytes.find(at + i);
+        is = it != own.bytes.end() && it->second.kind == Slot::Const &&
+             it->second.value == (own.function >> (i * 8) & 0xff);
+      }
+      auto function = is ? functionAt(at + depth - sp.at) : std::nullopt;
+      if (!function)
+        continue;
+      auto &depths = activations[*function];
+      if (depths.insert(depth).second && tracing())
+        llvm::errs() << "vm-entry " << llvm::utohexstr(*function) << " at "
+                     << depth << "\n";
+      return llvm::any_of(depths, [&](int64_t outer) {
+        return outer > depth && depths.count(2 * outer - depth);
+      });
+    }
+    return false;
+  }
+  /// Whether `state`, `deeper` in the stack than at `e`, has another address
+  /// where the state at `e` has what says which function it is: it is in a call
+  /// of another one, that enters the machine at the same point.
   bool ofAnother(const EntryPoint &e, int64_t deeper,
                  ArrayRef<LV> state) const {
     using Slot = EntryPoint::Slot;
@@ -3968,19 +4346,23 @@ private:
       if (slot.kind == Slot::Const && slot.value == e.function)
         if (auto now = constOf(state[r]); now && *now != slot.value)
           return true;
+    const Slot &sp = e.regs[arch->spIdx];
+    if (sp.kind != Slot::Stack)
+      return false;
+    auto isCode = [&](uint64_t a) { return image.isExecutable(a); };
     const Memory &m = *state[arch->memIdx].mem;
     for (auto &[at, first] : e.bytes) {
-      bool own = true, known = true, other = false;
-      for (unsigned i = 0; i < arch->pointerBytes && own; ++i) {
-        const uint64_t want = e.function >> (i * 8) & 0xff;
-        auto it = e.bytes.find(at + i);
-        own = it != e.bytes.end() && it->second.kind == Slot::Const &&
-              it->second.value == want;
+      auto own = identityAt(e, at, sp.at, *arch, isCode);
+      if (!own)
+        continue;
+      uint64_t other = 0;
+      bool known = true;
+      for (unsigned i = 0; i < arch->pointerBytes && known; ++i) {
         auto now = slotConstant(m, at + i + deeper);
-        known &= now.has_value();
-        other |= now && *now != want;
+        known = now.has_value();
+        other |= now.value_or(0) << (i * 8);
       }
-      if (own && known && other)
+      if (known && other != *own && (*own == e.function || isCode(other)))
         return true;
     }
     return false;
@@ -4044,15 +4426,17 @@ private:
                       loc),
                false;
     }
+    AtCalls &atCalls = calls[callee ? e.function : 0];
     for (auto &[at, byte] : m.globals)
       if (!e.globals.count(at)) {
         auto now = constOf(byte);
-        auto [it, fresh] = storedAtCalls.try_emplace(at, now);
+        auto [it, fresh] = atCalls.stored.try_emplace(at, now);
         if (!fresh && it->second != now)
           it->second = std::nullopt;
       }
+    atCalls.forgot |= m.unknownStore || (m.externalCall && !image.isSnapshot());
     bool more = false; // something else differs
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     if (trace) {
       auto ret = readStack(m, *deeper, pw, word, loc, nullptr);
       auto to = ret ? constOf(*ret) : std::nullopt;
@@ -4282,6 +4666,21 @@ private:
       return out;
     for (Arrival &a : it->second) {
       const Memory &m = *a.state[arch->memIdx].mem;
+      // As it lies in memory, however it was put together.
+      const int64_t word = arch->pointerBytes;
+      const int64_t aligned = off - (off % word + word) % word;
+      uint64_t address = 0;
+      bool whole = true;
+      for (unsigned i = 0; i < word && whole; ++i) {
+        auto byte = slotConstant(m, aligned + i);
+        whole = byte.has_value();
+        address |= byte.value_or(0) << (i * 8);
+      }
+      if (whole && !image.mappedBytes(address, 1).empty()) {
+        for (unsigned i = 0; i < word; ++i)
+          out.push_back(aligned + i);
+        return out;
+      }
       const Byte *now = slotByte(m, off);
       APInt k;
       if (!now || !now->v || now->stackOff ||
@@ -4324,6 +4723,10 @@ private:
       byBlock[h.block] = &h;
     for (Header &h : widened)
       byBlock[h.block] = &h;
+    // Slots the value came through, and whether a stack address came into one:
+    // told apart there, they come to the next one apart, that would merge them.
+    std::vector<std::pair<Header *, typename Header::Arg>> onWay;
+    bool someStack = false;
     SmallVector<Value> work{lv.v};
     DenseSet<Value> seen;
     while (!work.empty()) {
@@ -4353,29 +4756,56 @@ private:
         continue;
       }
       bool constantIn = false;
+      std::set<int64_t> stackIn;
       for (auto &in : h->incoming) {
+        Value part = in[arg.getArgNumber()]; // some bytes of an address
+        if (auto slice = part.getDefiningOp<mach::SliceOp>())
+          part = slice.getInput();
+        if (auto at = stackNumber(part))
+          stackIn.insert(*at);
         constantIn |= matchPattern(in[arg.getArgNumber()], m_Constant()) ||
                       choosesAddress(in[arg.getArgNumber()]);
         work.push_back(in[arg.getArgNumber()]);
       }
-      if (!constantIn)
-        continue;
       const auto &slot = h->args[arg.getArgNumber()];
+      auto known = plan->control.find(h->base);
+      const bool mayTell =
+          slot.kind != Header::Arg::Reg &&
+          (known == plan->control.end() || !known->second.walks.count(slot.at));
+      if (mayTell) {
+        onWay.push_back({h, slot});
+        someStack |= !stackIn.empty();
+      }
+      const bool stackHere = mayTell && !stackIn.empty();
+      if (!constantIn && !stackHere)
+        continue;
       LoopPlan::Control &c = plan->control[h->base];
       bool fresh = false;
+      if (stackHere)
+        for (unsigned i = 0; i < slot.bytes; ++i)
+          fresh |= c.stackBytes.insert(slot.at + i).second;
       const size_t had = c.bytes.size();
-      if (slot.kind == Header::Arg::Reg)
-        fresh |= c.regs.insert(unsigned(slot.at)).second;
-      else
+      if (slot.kind == Header::Arg::Reg) {
+        const unsigned reg = unsigned(slot.at);
+        fresh |= c.regs.insert(reg).second;
+        if (auto it = arrivals.find(h->key); it != arrivals.end())
+          for (const Arrival &a : it->second)
+            if (auto k = constOf(a.state[reg]);
+                k && !image.mappedBytes(k->getLimitedValue(), 1).empty())
+              fresh |= c.addressRegs.insert(reg).second;
+      } else if (constantIn) {
         for (unsigned i = 0; i < slot.bytes; ++i) {
           fresh |= c.bytes.insert(slot.at + i).second;
-          for (int64_t off : addressAround(h->key, slot.at + i))
+          for (int64_t off : addressAround(h->key, slot.at + i)) {
             fresh |= c.bytes.insert(off).second;
+            fresh |= c.addressBytes.insert(off).second;
+          }
         }
+      }
       if (!fresh)
         continue;
       plan->dirty = learnt = true;
-      static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+      static const bool trace = tracing();
       if (trace)
         llvm::errs() << "vm-blame data " << llvm::utohexstr(h->base[1])
                      << (slot.kind == Header::Arg::Reg ? " register "
@@ -4391,6 +4821,11 @@ private:
         firstSlot = slot;
       }
     }
+    if (someStack)
+      for (auto &[h, slot] : onWay)
+        for (unsigned i = 0; i < slot.bytes; ++i)
+          if (plan->control[h->base].stackBytes.insert(slot.at + i).second)
+            plan->dirty = learnt = true;
     if (!first)
       return learnt;
     lastLearnt = stats.evaluated;
@@ -4408,6 +4843,7 @@ private:
         for (unsigned i = 0; i < firstSlot.bytes; ++i) {
           const Byte *now = slotByte(m, firstSlot.at + i);
           constant &= slotConstant(m, firstSlot.at + i) ||
+                      slotStackAddress(m, firstSlot.at + i) ||
                       (now && now->v && !now->stackOff && choosesAddress(now->v));
         }
       }
@@ -4490,8 +4926,15 @@ private:
     if (w == 1)
       return Set{0, 1};
     Operation *def = v.getDefiningOp();
-    if (!def)
-      return std::nullopt;
+    if (!def) {
+      auto known = argKnown.find(v); // see matchTwoValuedOp
+      if (known == argKnown.end())
+        return std::nullopt;
+      const APInt &one = known->second.One, open = ~(known->second.Zero | one);
+      if (!open.isPowerOf2())
+        return std::nullopt;
+      return Set{one.getZExtValue(), (one | open).getZExtValue()};
+    }
     auto of = [&](Value x) { return valuesOf(x, done, depth + 1); };
     Set out;
     if (auto sel = dyn_cast<arith::SelectOp>(def)) {
@@ -5512,7 +5955,7 @@ private:
     LV target;
     std::map<Block *, SmallVector<LV>> visited;
     std::optional<std::pair<uint64_t, uint64_t>> fetch;
-    uint64_t data = 0; // `lastData` there
+    Position data; // `lastData` there
     Operation *stopped = nullptr;
     // Stopped at a branch on input data whose sides did not join.
     cf::CondBranchOp split;
@@ -5523,7 +5966,7 @@ private:
       Location loc;
       bool isRet, cut;
       std::optional<std::pair<uint64_t, uint64_t>> fetch;
-      uint64_t data;
+      Position data;
     };
     std::map<uint64_t, Hop> hops;
     SmallVector<uint64_t> followed;
@@ -5746,7 +6189,7 @@ private:
     Operation *mark;
     unsigned evaluated, depth;
     std::optional<std::pair<uint64_t, uint64_t>> fetch;
-    uint64_t data;
+    Position data;
     std::string failure;
     size_t assumed, found;
     explicit Speculation(Evaluator &ev)
@@ -5834,7 +6277,7 @@ private:
     Speculation spec(*this);
     auto rollback = [&] { return spec.rollback(); };
     const auto savedFetch = lastFetch;
-    const uint64_t savedData = lastData;
+    const Position savedData = lastData;
     const unsigned savedDepth = diamondDepth;
 
     SideState sideT(cbr.getLoc(), frame);
@@ -5936,7 +6379,7 @@ private:
     lastFetch = (sideT.fetch == sideF.fetch) ? sideT.fetch : savedFetch;
     lastData = sideT.data == sideF.data ? sideT.data : savedData;
 
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     auto traceArms = [&] {
       if (!trace)
         return;
@@ -6173,7 +6616,7 @@ private:
           hop->cut &= here.cut;
           if (hop->fetch != here.fetch)
             hop->fetch = fetchBefore;
-          if (hop->data != here.data)
+          if (!(hop->data == here.data))
             hop->data = spec.data;
         }
         return here.vals;
@@ -6193,7 +6636,7 @@ private:
     lastFetch = hop ? hop->fetch : fetchBefore;
     lastData = hop ? hop->data : spec.data;
     webFailures.erase(cbr);
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     if (trace)
       llvm::errs() << "vm-web " << cbr.getLoc() << ": " << paths
                    << " paths meet at "
@@ -6741,8 +7184,23 @@ private:
         }
       return TwoValued{v, APInt(1, 1), APInt(1, 0)};
     }
-    if (!def)
-      return std::nullopt;
+    if (!def) {
+      // An argument of a header, of which all bits but one are known (a
+      // virtual condition kept over a merge).
+      auto known = argKnown.find(v);
+      if (known == argKnown.end())
+        return std::nullopt;
+      const llvm::KnownBits is = known->second;
+      const APInt open = ~(is.Zero | is.One);
+      if (!open.isPowerOf2())
+        return std::nullopt;
+      const BitInfo bit = extractBit(v, open.logBase2());
+      if (!bit.sym)
+        return std::nullopt;
+      const APInt set = is.One | open;
+      return bit.inverted ? TwoValued{bit.sym, is.One, set}
+                          : TwoValued{bit.sym, set, is.One};
+    }
 
     auto collapse = [](TwoValued tv) -> TwoValued {
       if (tv.cond && tv.cTrue == tv.cFalse)
@@ -7068,7 +7526,7 @@ private:
   /// With KRAFTWERK_VM_TRACE=1: the ops that compute `lv`, which stopped the
   /// evaluation.
   void traceValue(const char *what, const LV &lv) const {
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     if (!trace)
       return;
     static const unsigned limit =
@@ -7168,7 +7626,7 @@ private:
   /// With KRAFTWERK_VM_TRACE=1: an operation that made an untracked value from
   /// tracked ones, or put one on the stack.
   void traceLost(Operation &op, const DenseMap<Value, LV> &env) const {
-    static const bool trace = getenv("KRAFTWERK_VM_TRACE");
+    static const bool trace = tracing();
     if (!trace)
       return;
     auto lost = [&](Value v) { return valueIn(env, v).kind == LV::None; };
@@ -7216,7 +7674,7 @@ private:
               : std::min(opts.maxUnrolled, opts.maxEvaluated))) {
       // Perhaps a loop that is long before it has repeated often, or
       // branches that join again: their paths multiply.
-      unrolled |= mostSplits >= 3 || splits >= 8 || lastData != 0;
+      unrolled |= mostSplits >= 3 || splits >= 8 || lastData.at() != 0;
       return fail("the evaluation budget ran out"), false;
     }
     Location loc = op.getLoc();
@@ -7224,8 +7682,7 @@ private:
     // compare with a run of the code. "stops": without them, which for a large
     // function are millions.
     static const bool trace =
-        getenv("KRAFTWERK_VM_TRACE") &&
-        llvm::StringRef(getenv("KRAFTWERK_VM_TRACE")) != "stops";
+        tracing() && llvm::StringRef(getenv("KRAFTWERK_VM_TRACE")) != "stops";
     if (trace)
       if (auto at = addrOf(loc);
           at && *at != lastTraced) {
@@ -7287,9 +7744,9 @@ private:
           if (w == 8 && v->kind == LV::Val &&
               matchPattern(v->v, m_ConstantInt(&k)))
             lastFetch = {at, k.getZExtValue()};
-          if (w < arch->pointerBytes * 8u && v->kind == LV::Val &&
-              !rewritten.count(at) && matchPattern(v->v, m_ConstantInt(&k)))
-            lastData = at;
+          if (v->kind == LV::Val && !rewritten.count(at) &&
+              matchPattern(v->v, m_ConstantInt(&k)))
+            readData(at, k, loc);
           env[ld.getResult()] = *v;
           return true;
         }
@@ -9378,23 +9835,40 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
                     "that calls it with constant bytecode (see its xrefs)");
     return giveUp(ev.failure);
   }
+  if (!stats.interpreters && ev.wideDispatches.size() > 1) {
+    stats.interpreters = 1;
+    stats.insns = ev.wideDispatches.size();
+  }
   if (!stats.interpreters)
     return giveUp("no interpreter run (no dispatch over fetched bytecode)");
-  // A virtual call enters the function with them changed.
+  // What is assumed of initial memory must hold where virtual calls enter the
+  // function again, and what another one assumes where it is called; that is
+  // assumed here, too, unless it was stored.
   bool changed = false;
-  for (auto [at, now] : ev.storedAtCalls)
-    if (auto it = stats.assumptions.find(at); it != stats.assumptions.end()) {
-      changed = true;
-      if (getenv("KRAFTWERK_VM_TRACE"))
-        llvm::errs() << "vm-call changes " << llvm::utohexstr(at) << " from "
-                     << unsigned(it->second) << " to "
-                     << (now ? std::to_string(*now) : "something unknown")
-                     << "\n";
+  if (auto own = ev.calls.find(0); own != ev.calls.end())
+    for (auto [at, was] : stats.assumptions)
+      changed |= !ev.holdsAtCalls(own->second, at, was);
+  if (plan)
+    for (const LoopPlan::Callee &c : plan->callees) {
+      auto of = ev.calls.find(c.entry.function);
+      if (of == ev.calls.end())
+        continue;
+      for (auto [at, was] : c.assumptions) {
+        changed |= !ev.holdsAtCalls(of->second, at, was);
+        if (!of->second.stored.count(at))
+          stats.assumptions.try_emplace(at, was);
+      }
     }
   if (changed)
     return giveUp("a recursion of virtual code that changes memory the "
                   "evaluation takes to hold its initial value");
   ev.recordEnvAssumptions();
+  if (plan)
+    for (const LoopPlan::Callee &c : plan->callees)
+      if (ev.calls.count(c.entry.function))
+        for (const std::string &one : c.envAssumptions)
+          if (!llvm::is_contained(stats.envAssumptions, one))
+            stats.envAssumptions.push_back(one);
   fn.getBody().dropAllReferences();
   fn.getBody().getBlocks().clear();
   fn.getBody().takeBody(out.getBody());
@@ -9405,7 +9879,7 @@ LogicalResult attempt(func::FuncOp fn, const BinaryImage &image,
 /// What the evaluated function `fn` (at `addr`) does, for calls of it. Its
 /// calls of itself are taken to do the same: by induction over their depth.
 CallSummary summarize(func::FuncOp fn, uint64_t addr,
-                      const common::ArchInfo *arch) {
+                      const common::ArchInfo *arch, const BinaryImage &image) {
   eraseDeadTimeReads(fn);
   Value sp = fn.getArgument(arch->spIdx);
   auto inFrame = [&](Value at) {
@@ -9422,20 +9896,88 @@ CallSummary summarize(func::FuncOp fn, uint64_t addr,
                ? call
                : mach::CallOp();
   };
+  // An API that uses no memory of the program (nor sets what the evaluation
+  // follows across calls).
+  auto harmless = [&](StringRef name) {
+    return importSummary(name, arch->pointerBytes).pure &&
+           !name.ends_with("lsSetValue");
+  };
+  auto ofPureImport = [&](mach::CallOp call) {
+    APInt to;
+    if (auto ld = call.getTarget().getDefiningOp<mach::LoadOp>()) {
+      if (!matchPattern(ld.getAddr(), m_ConstantInt(&to)))
+        return false;
+      auto name = image.importAt(to.getZExtValue());
+      return name && harmless(*name);
+    }
+    if (!matchPattern(call.getTarget(), m_ConstantInt(&to)))
+      return false;
+    auto it = image.importThunks().find(to.getZExtValue());
+    return it != image.importThunks().end() && harmless(it->second);
+  };
+  auto global = [&](Value at) -> std::optional<uint64_t> {
+    APInt k;
+    if (!matchPattern(at, m_ConstantInt(&k)) ||
+        image.mappedBytes(k.getZExtValue(), 1).empty())
+      return std::nullopt;
+    return k.getZExtValue();
+  };
   CallSummary out;
-  out.pure = true;
+  // Whether `v`, stored to a global, may be computed from the stack pointer.
+  // Notes the arguments it may be computed from: all, if it was in memory.
+  auto usesStack = [&](Value v) {
+    SmallVector<Value> work{v};
+    DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value x = work.pop_back_val();
+      if (x == sp ||
+          (isa<BlockArgument>(x) && x.getParentBlock() != &fn.front()))
+        return true;
+      if (!seen.insert(x).second)
+        continue;
+      Operation *def = x.getDefiningOp();
+      if (!def) {
+        out.leaks.insert(cast<BlockArgument>(x).getArgNumber());
+        continue;
+      }
+      if (llvm::any_of(def->getOperands(), [](Value o) {
+            return isa<mach::MemType>(o.getType());
+          }))
+        for (unsigned i = 0; i < fn.getNumArguments(); ++i)
+          if (i != arch->spIdx && i != arch->memIdx)
+            out.leaks.insert(i);
+      for (Value o : def->getOperands())
+        if (!isa<mach::MemType>(o.getType()))
+          work.push_back(o);
+    }
+    return false;
+  };
+  out.pure = out.confined = true;
   for (unsigned i = 0; i < fn.getNumArguments(); ++i)
     if (i != arch->spIdx && i != arch->memIdx)
       out.preserved.insert(i);
+  auto uses = [&](Value addr) {
+    const bool own = inFrame(addr);
+    out.pure &= own;
+    out.confined &= own || global(addr);
+    return !own;
+  };
   fn.walk([&](Operation *op) {
-    if (isa<mach::CallOp>(op))
-      out.pure &= bool(ofItself(op));
-    else if (auto st = dyn_cast<mach::StoreOp>(op))
-      out.pure &= inFrame(st.getAddr());
-    else if (auto ld = dyn_cast<mach::LoadOp>(op))
-      out.pure &= inFrame(ld.getAddr());
-    else if (isa<mach::OpaqueOp>(op))
-      out.pure = false;
+    if (auto call = dyn_cast<mach::CallOp>(op)) {
+      if (!ofItself(op) && !ofPureImport(call))
+        out.pure = out.confined = false;
+    } else if (auto st = dyn_cast<mach::StoreOp>(op)) {
+      if (uses(st.getAddr()) && out.confined) {
+        const unsigned n =
+            st.getValue().getType().getIntOrFloatBitWidth() / 8;
+        for (unsigned i = 0; i < n; ++i)
+          out.writes.insert(*global(st.getAddr()) + i);
+        out.confined &= !usesStack(st.getValue());
+      }
+    } else if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+      uses(ld.getAddr());
+    } else if (isa<mach::OpaqueOp>(op))
+      out.pure = out.confined = false;
     else if (auto ret = dyn_cast<func::ReturnOp>(op))
       for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
         Value v = ret.getOperand(i), arg = fn.getArgument(i);
@@ -9445,6 +9987,11 @@ CallSummary summarize(func::FuncOp fn, uint64_t addr,
           out.preserved.erase(i);
       }
   });
+  if (out.pure || !out.confined) {
+    out.confined = false;
+    out.writes.clear();
+    out.leaks.clear();
+  }
   for (BlockArgument a : fn.getArguments()) {
     unsigned i = a.getArgNumber();
     bool read = false;
@@ -9560,7 +10107,8 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
       if (trace)
         llvm::errs() << "vm-probe " << llvm::utohexstr(addr) << ": "
                      << probing.evaluated << " ops, "
-                     << (plan.own ? "enters a virtual machine"
+                     << (plan.own ? "enters a virtual machine at data " +
+                                        llvm::utohexstr(plan.own->data)
                                   : probing.failure)
                      << "\n";
       f->erase();
@@ -9651,10 +10199,13 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           inRounds += stats.evaluated;
           if (kept)
             savePlan(kept, plan, code);
-          if (stats.evaluated > limits.maxEvaluated)
-            limits.maxEvaluated = std::max(
-                limits.maxEvaluated,
-                std::min(2 * limits.maxEvaluated, options.maxRound));
+          // Out of operations: twice as many for the next one, which is worth
+          // it also if this one learnt nothing.
+          const uint64_t had = limits.maxEvaluated;
+          if (stats.evaluated > had)
+            limits.maxEvaluated =
+                std::max(had, std::min(2 * had, options.maxRound));
+          const bool goesOn = limits.maxEvaluated > had;
           if (trace)
             llvm::errs() << "vm-loops " << llvm::utohexstr(addr) << " round "
                          << round << ": " << plan.headers.size()
@@ -9664,53 +10215,80 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
                          << (plan.dirty || done ? ""
                                                 : ", stopped: " + stats.failure)
                          << "\n";
-          for (auto [blk, data] : plan.recursive) {
+          for (const auto &[point, state] : plan.recursive) {
+            Block *blk = point.first;
+            const uint64_t data = point.second.atEntry();
             for (uint64_t at : functionStarts(image, entryAddr)) {
               auto e = entryPointOf(at, assume);
-              if (!e || e->block != blk || e->data != data)
+              if (!e || e->block != blk || e->data != data ||
+                  ofAnother(*e, state, *arch, [&](uint64_t a) {
+                    return image.isExecutable(a);
+                  }))
                 continue;
-              plan.callees.push_back({*e, {}, false, {}});
+              if (trace)
+                llvm::errs() << "vm-callee " << llvm::utohexstr(at) << "\n";
+              LoopPlan::Callee callee;
+              callee.entry = *e;
+              plan.callees.push_back(std::move(callee));
               plan.dirty = true;
               break;
             }
           }
           bool bad = false;
           for (LoopPlan::Callee &c : plan.callees) {
-            if (c.verified || plan.dirty)
+            // At once when it is found: what is behind its calls depends on
+            // what it does. Then again when all else is settled.
+            const bool first = !std::exchange(c.evaluated, true);
+            if (c.verified || (plan.dirty && !first))
               continue;
             // It must not depend on what differs at its virtual calls.
             auto g = fragment(c.entry.function);
             LoopPlan of;
             of.ownLoss = c.loss;
-            DevirtualizeStats unused;
+            DevirtualizeStats its;
             c.verified = g && depth < 3 &&
                          evaluate(*g, c.entry.function, assume, true, &of,
-                                  unused, depth + 1);
+                                  its, depth + 1);
             if (c.verified) {
-              CallSummary now = summarize(*g, c.entry.function, arch);
-              if (!(now == c.summary)) {
+              CallSummary now = summarize(*g, c.entry.function, arch, image);
+              if (!(now == c.summary) || its.assumptions != c.assumptions ||
+                  its.envAssumptions != c.envAssumptions) {
                 c.summary = now;
+                c.assumptions = std::move(its.assumptions);
+                c.envAssumptions = std::move(its.envAssumptions);
                 plan.dirty = true;
               }
             }
             if (g)
               g->erase();
-            bad |= !c.verified;
+            bad |= !c.verified && !plan.dirty;
           }
           if (bad) {
             stats.failure = "a recursive function that does not devirtualize";
             break;
           }
           if (done && !plan.dirty && plan.calledItself) {
-            CallSummary now = summarize(result, addr, arch);
+            CallSummary now = summarize(result, addr, arch, image);
             CallSummary &was = plan.ownSummary;
+            // (Pure is less than confined, that is less than neither.)
             bool holds = (now.pure || !was.pure) &&
+                         (now.pure || !was.confined ||
+                          (now.confined &&
+                           llvm::includes(was.writes, now.writes) &&
+                           llvm::includes(was.leaks, now.leaks))) &&
                          llvm::includes(now.unread, was.unread) &&
                          llvm::includes(now.preserved, was.preserved);
             if (everything) {
               // Less, until what is assumed is what comes out.
               if (!holds) {
                 now.pure &= was.pure;
+                if (!was.pure) {
+                  now.confined &= was.confined;
+                  now.writes.insert(was.writes.begin(), was.writes.end());
+                  now.leaks.insert(was.leaks.begin(), was.leaks.end());
+                }
+                if (!now.confined)
+                  now.writes.clear(), now.leaks.clear();
                 llvm::set_intersect(now.unread, was.unread);
                 llvm::set_intersect(now.preserved, was.preserved);
                 was = now;
@@ -9740,7 +10318,7 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           }
           if (done && !plan.dirty)
             return finish(true);
-          if (!plan.dirty)
+          if (!plan.dirty && !goesOn)
             break;
           if (inRounds >= limits.maxAllRounds) {
             stats.failure = "the evaluation budget of all rounds ran out";

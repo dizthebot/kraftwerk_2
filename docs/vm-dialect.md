@@ -50,7 +50,8 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   goes to the caller of the whole function. Branches on input data fork at
   any depth there. `KRAFTWERK_VM_TRACE=1` prints the addresses evaluated, to
   compare with an emulator's trace. `KRAFTWERK_VM_TRACE=stops`
-  prints only what stopped it and what the plan learnt.
+  prints only what stopped it and what the plan learnt, `rounds` one line for
+  each round of the plan.
   `KRAFTWERK_VM_PLAN=FILE` keeps the plan in a file after each round, and a
   later run goes on from it (for the same binary and function only).
 - Loops over constants are unrolled. Once a virtual branch forks more than 8
@@ -60,7 +61,10 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   arguments are what differs between the ways in. Which parts differ is found
   by repeating the evaluation until no way in brings a new one. A merged
   constant that a jump needs (a state variable, a virtual return address) is
-  made part of the point instead. The bits of an argument that are the same
+  made part of the point instead; so are the stack addresses in a slot, unless
+  they are more than eight (a pointer that walks through the frame). The
+  position is where the bytecode was last read, by a load of any width, lists
+  of the machine's own that are read again and again aside. The bits of an argument that are the same
   on all ways in stay known (fixed bits of saved flags), checked at each way
   in like the rest; arguments that count are given up at once. A pointer into
   the frame merged with

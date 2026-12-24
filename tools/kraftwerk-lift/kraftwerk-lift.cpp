@@ -106,6 +106,12 @@ static cl::opt<unsigned long long> stopAt(
 static cl::opt<std::string> emulateArgs(
     "emulate-args", cl::init(""),
     cl::desc("with --emulate-loader: command-line arguments of the program"));
+static cl::list<std::string> emulateCalls(
+    "emulate-call", cl::value_desc("FUNCTION[:ARG,...]"),
+    cl::desc("with --emulate-loader: where the program was stopped, call this "
+             "function (arguments: numbers or strings) before its state is "
+             "taken; may be given more than once. For protected code that "
+             "makes its handlers when it first needs them"));
 static cl::opt<bool> emulateLog(
     "emulate-log", cl::desc("with --emulate-loader: print API calls and "
                             "resolved slots"));
@@ -643,6 +649,14 @@ int main(int argc, char **argv) {
         eo.maxInstructions = emulateLimit;
       if (!emulateArgs.empty())
         eo.commandLine += " " + emulateArgs;
+      for (const std::string &text : emulateCalls) {
+        auto call = kraftwerk::parseEmulateCall(*image, text);
+        if (!call) {
+          errs() << "--emulate-call: " << toString(call.takeError()) << "\n";
+          return 1;
+        }
+        eo.calls.push_back(std::move(*call));
+      }
       auto run = kraftwerk::emulateLoader(*image, eo);
       if (!run) {
         errs() << inputFile << ": " << toString(run.takeError()) << "\n";

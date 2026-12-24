@@ -117,6 +117,12 @@ static cl::opt<unsigned long long> emulateStopAt(
     "emulate-stop-at", cl::init(0),
     cl::desc("with --emulate-loader: run the program up to this address and "
              "test from that state (instead of the loader hand-over)"));
+static cl::list<std::string> emulateCalls(
+    "emulate-call", cl::value_desc("FUNCTION[:ARG,...]"),
+    cl::desc("with --emulate-loader: where the program was stopped, call this "
+             "function (arguments: numbers or strings) before its state is "
+             "taken; may be given more than once. For protected code that "
+             "makes its handlers when it first needs them"));
 static cl::opt<unsigned> showSkips(
     "show-skips", cl::init(0),
     cl::desc("print why the first N skipped trials were skipped"));
@@ -799,11 +805,19 @@ public:
         r = rng() % 64;
       else if (argKinds[i] == "ptr")
         r = scratch + kScratchSize / 2 + 8 * (rng() % 64);
-      else if (argKinds[i] == "ptrs" || argKinds[i] == "str") {
+      else if (argKinds[i] == "ptrs" || argKinds[i] == "str" ||
+               StringRef(argKinds[i]).starts_with("=")) {
         // A pointer to 32 pointers to random bytes, or to a text.
         r = scratch + kScratchSize / 2 + 0x1000 * (i + 1);
         std::vector<uint8_t> bytes;
-        if (argKinds[i] == "str") {
+        if (StringRef(argKinds[i]).starts_with("=")) {
+          // "=ONE|TWO": these texts, one trial after the other.
+          SmallVector<StringRef> texts;
+          StringRef(argKinds[i]).drop_front().split(texts, '|');
+          StringRef text = texts[n % texts.size()];
+          bytes.assign(text.bytes_begin(), text.bytes_end());
+          bytes.push_back(0);
+        } else if (argKinds[i] == "str") {
           for (unsigned n = rng() % 40; n; --n)
             bytes.push_back(0x20 + rng() % 0x5f);
           bytes.push_back(0);
@@ -2778,6 +2792,14 @@ int main(int argc, char **argv) {
       eo.maxInstructions = emulateLimit;
     if (!emulateArgs.empty())
       eo.commandLine += " " + emulateArgs;
+    for (const std::string &text : emulateCalls) {
+      auto call = kraftwerk::parseEmulateCall(*image, text);
+      if (!call) {
+        errs() << "--emulate-call: " << toString(call.takeError()) << "\n";
+        return 2;
+      }
+      eo.calls.push_back(std::move(*call));
+    }
     auto run = emulateLoader(*image, eo);
     if (!run) {
       errs() << toString(run.takeError()) << "\n";

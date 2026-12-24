@@ -42,9 +42,9 @@
 # PROBE: ops, enters a virtual machine
 # PROBE: vm_outer: devirtualized
 
-# Pointers into the frame: each way in with another one is another point of
-# the program, so these are exact.
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_single:small,small --func=vm_nested:small,small --func=vm_states:small,small --func=vm_rec:small --func=vm_outer:small --func=vm_pointer:small,ptr --func=vm_alias:small,ptr 2>&1 | FileCheck %s --check-prefix=DIFF
+# Pointers into the frame, in a register or in memory (vm_merged): each way in
+# with another one is another point of the program, so these are exact.
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_single:small,small --func=vm_nested:small,small --func=vm_states:small,small --func=vm_rec:small --func=vm_outer:small --func=vm_pointer:small,ptr --func=vm_alias:small,ptr --func=vm_merged:small,ptr 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS vm_single (200 trials)
 # DIFF: PASS vm_nested (200 trials)
 # DIFF: PASS vm_states (200 trials)
@@ -52,10 +52,14 @@
 # DIFF: PASS vm_outer (200 trials)
 # DIFF: PASS vm_pointer (200 trials)
 # DIFF: PASS vm_alias (200 trials)
+# DIFF: PASS vm_merged (200 trials)
 
-# Merged with an input, such a pointer may write any tracked slot: refused.
-# RUN: kraftwerk-lift %t --func=vm_merged --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=MERGED
-# MERGED: vm_merged: not devirtualized: a store through an untracked address
+# A pointer that walks through the frame is another one each time around: it is
+# not told apart for long, and the store through it may write any tracked slot.
+# Refused, and soon.
+# RUN: env KRAFTWERK_VM_TRACE=rounds kraftwerk-lift %t --func=vm_walk --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=WALK
+# WALK-NOT: {{[0-9][0-9][0-9][0-9][0-9]}} ops
+# WALK: vm_walk: not devirtualized: a store through an untracked address
 
 # So is a stack that grows with the input, and soon.
 # RUN: kraftwerk-lift %t --func=vm_grow --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=GROW

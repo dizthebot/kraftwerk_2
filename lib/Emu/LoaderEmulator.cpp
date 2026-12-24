@@ -14,6 +14,7 @@
 #include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include <unicorn/unicorn.h>
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <utility>
 
 using namespace llvm;
 using namespace kraftwerk;
@@ -47,6 +49,7 @@ struct Emulator {
   std::unique_ptr<WinEnvironment> env;
   LoaderRun run;
   std::set<unsigned> executedSegments;
+  bool calling = false; // a call of EmulateOptions::calls, not the program
 
   Emulator(const BinaryImage &img, const EmulateOptions &o)
       : image(img), opts(o) {}
@@ -164,12 +167,85 @@ struct Emulator {
     int seg = e->segmentIndex(addr);
     if (seg < 0)
       return;
-    if (e->opts.stopOnNewSection && !e->opts.stopAt && e->env->apiCalls > 0 &&
+    if (e->opts.stopOnNewSection && !e->calling && !e->opts.stopAt && e->env->apiCalls > 0 &&
         !e->executedSegments.count(unsigned(seg))) {
       e->stop(formatv("entered a new section at {0:x}", addr).str(), true);
       return;
     }
     e->executedSegments.insert(unsigned(seg));
+  }
+
+  /// Calls a function on the state where the program was stopped. Registers
+  /// are as before afterwards.
+  Error call(const EmulateOptions::Call &c) {
+    uc_context *saved = nullptr;
+    if (uc_context_alloc(uc, &saved) != UC_ERR_OK)
+      return createStringError("unicorn: no context");
+    uc_context_save(uc, saved);
+    auto restore = llvm::scope_exit([&] {
+      uc_context_restore(uc, saved);
+      uc_context_free(saved);
+    });
+    // Below what the program uses: the strings, the arguments passed on the
+    // stack above the callee's home space, the return address.
+    uint64_t at = reg(UC_X86_REG_RSP) - 0x100;
+    std::vector<uint64_t> values;
+    for (const auto &arg : c.args) {
+      if (const uint64_t *number = std::get_if<uint64_t>(&arg)) {
+        values.push_back(*number);
+        continue;
+      }
+      const std::string &text = std::get<std::string>(arg);
+      at = (at - (text.size() + 1)) & ~uint64_t(15);
+      if (uc_mem_write(uc, at, text.c_str(), text.size() + 1) != UC_ERR_OK)
+        return createStringError("no room on the stack for the arguments");
+      values.push_back(at);
+    }
+    const size_t slots = std::max<size_t>(4, values.size());
+    at = ((at - slots * 8) & ~uint64_t(15)) - 8;
+    const uint64_t ret = WinEnvironment::kExitThunk;
+    if (uc_mem_write(uc, at, &ret, 8) != UC_ERR_OK)
+      return createStringError("no room on the stack for the arguments");
+    static const int regs[4] = {UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8,
+                                UC_X86_REG_R9};
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (i < 4)
+        uc_reg_write(uc, regs[i], &values[i]);
+      else
+        uc_mem_write(uc, at + 8 + i * 8, &values[i], 8);
+    }
+    uc_reg_write(uc, UC_X86_REG_RSP, &at);
+    std::string why;
+    bool returned = false;
+    auto before = std::exchange(env->onStop, [&](const std::string &reason) {
+      if (why.empty()) {
+        why = reason;
+        returned = reg(UC_X86_REG_RIP) == WinEnvironment::kExitThunk;
+      }
+      uc_emu_stop(uc);
+    });
+    // (A fault stops through the run; the reason is this call's.)
+    const std::string reason = std::exchange(run.stopReason, "");
+    const bool handedOver = run.handedOver;
+    const uint64_t stoppedAt = run.stoppedAt;
+    calling = true;
+    uc_err err = uc_emu_start(uc, c.function, 0, 0, opts.maxInstructions);
+    calling = false;
+    wideReturns.finish();
+    env->onStop = std::move(before);
+    if (why.empty())
+      why = run.stopReason;
+    run.stopReason = reason;
+    run.handedOver = handedOver;
+    run.stoppedAt = stoppedAt;
+    if (returned)
+      return Error::success();
+    if (why.empty())
+      why = err != UC_ERR_OK ? std::string("unicorn: ") + uc_strerror(err)
+                             : "instruction limit";
+    return createStringError(
+        formatv("the call of {0:x} did not return: {1}", c.function, why)
+            .str());
   }
 
   void collect() {
@@ -304,6 +380,10 @@ Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &image,
     }
     e.run.stoppedAt = e.reg(UC_X86_REG_RIP);
   }
+  if (e.run.handedOver)
+    for (const EmulateOptions::Call &c : opts.calls)
+      if (Error err = e.call(c))
+        return std::move(err);
   e.collect();
   return std::move(e.run);
 }

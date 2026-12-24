@@ -9,7 +9,43 @@
 #include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
+using namespace llvm;
 using namespace kraftwerk;
+
+Expected<EmulateOptions::Call>
+kraftwerk::parseEmulateCall(const BinaryImage &image, StringRef text) {
+  EmulateOptions::Call call;
+  auto [function, args] = text.split(':');
+  if (function.getAsInteger(0, call.function)) {
+    auto at = image.symbolAddress(function);
+    if (!at)
+      return createStringError("no function '" + function + "'");
+    call.function = *at;
+  }
+  while (!args.empty()) {
+    if (args.consume_front("\"")) {
+      const size_t end = args.find('"');
+      if (end == StringRef::npos)
+        return createStringError("a string without its end: '" + args + "'");
+      call.args.emplace_back(args.take_front(end).str());
+      args = args.drop_front(end + 1);
+      if (!args.empty() && !args.consume_front(","))
+        return createStringError("no comma after a string: '" + args + "'");
+      continue;
+    }
+    auto [arg, rest] = args.split(',');
+    uint64_t number = 0;
+    int64_t negative = 0;
+    if (!arg.getAsInteger(0, number))
+      call.args.emplace_back(number);
+    else if (!arg.getAsInteger(0, negative))
+      call.args.emplace_back(uint64_t(negative));
+    else
+      call.args.emplace_back(arg.str());
+    args = rest;
+  }
+  return call;
+}
 
 void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {
   for (const auto &[addr, bytes] : run.memory)
