@@ -42,6 +42,10 @@
 //   pi_walks:   the same machine; goes through a list whose nodes are 64 KB
 //               apart, by an address it keeps in memory, and runs the code each
 //               names
+//   pi_fill:    the same machine; a loop stores into an array above the return
+//               address, with the way out of the handler on the stack below
+//   pi_drain:   the same from the array's end, after another loop: the index
+//               counts down
 //   pi_took:    after the same machine, a branch one side of which reads one of
 //               two numbers by the condition and then calls an import
 //   pi_many:    the same machine with twenty virtual branches in a row, whose
@@ -77,6 +81,7 @@ fa_handlers:
   .quad fa_first
 pi_handlers:
   .quad pi_y, pi_add, pi_dec, pi_jnz, pi_jnzb, pi_jle, pi_jsel, pi_find, pi_walk
+  .quad pi_put, pi_jne, pi_putd
 pi_targets:
   .quad pi_loop, pi_deep_loop
 .altmacro
@@ -91,6 +96,7 @@ pi_targets:
 .noaltmacro
   .quad pi_le_low     // 22
   .quad pi_sel_loop, pi_find_loop, pi_walk_loop
+  .quad pi_fill_loop, pi_drain_wait, pi_drain_loop // 26
 pi_bytes:             // each branch of pi_many reads its own
   .byte 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
 
@@ -592,6 +598,9 @@ fa_back:
 .equ PI_JSEL, 6       // PI_JNZ without a branch; one more jump to the way out
 .equ PI_FIND, 7       // rsi += the place of 7 in pi_keys
 .equ PI_WALK, 8       // rsi = 3 * rsi or rsi + 5, for each of pi_nodes
+.equ PI_PUT, 9        // rbp[rbx++] = sil; rsi += 3, its way out on the stack
+.equ PI_JNE, 10       // if rbx != rdi, go on at pi_targets[...]
+.equ PI_PUTD, 11      // rbp[rbx-- - 1] = sil; rsi += 3
 .equ PI_JNZB, 4       // the same with the byte at pi_bytes[the next byte]
 .macro pi op, arg=0
   push \op + (\arg << 8)
@@ -648,6 +657,53 @@ pi_deep_loop:
   pop rsi
   pop rbx
   ret
+
+// n = (x & 31) + 1;  for (i = 0; i != n; i++) a[i] = y + 3 * i;   a[n - 1]
+// The array is in the caller's part of the frame.
+.macro pi_array
+  push rbp
+  push rbx
+  push rsi
+  push rdi
+  lea rbp, [rsp + 40]
+  mov rsi, rdx
+  mov edi, ecx
+  and edi, 31
+  inc edi
+.endm
+.macro pi_array_end
+  movzx eax, byte ptr [rbp + rdi - 1]
+  pop rdi
+  pop rsi
+  pop rbx
+  pop rbp
+  ret
+.endm
+.globl pi_fill
+.type pi_fill, @function
+pi_fill:
+  pi_array
+  xor ebx, ebx
+pi_fill_loop:
+  pi PI_PUT
+  pi PI_JNE, 26
+  pi_array_end
+
+// The same from the end, all 32: for (i = 32; i--;) a[i] = y + 3 * (31 - i);
+// A loop of n rounds before it, so that not everything is unrolled.
+.globl pi_drain
+.type pi_drain, @function
+pi_drain:
+  pi_array
+  mov rbx, rdi
+pi_drain_wait:
+  pi PI_DEC
+  pi PI_JNZ, 27
+  mov ebx, 32
+pi_drain_loop:
+  pi PI_PUTD
+  pi PI_JNZ, 28
+  pi_array_end
 
 // x <= 28 (unsigned) ? 3 * y + 1 : y
 .globl pi_le
@@ -827,6 +883,26 @@ pi_dec:
 pi_jnz:
   test rbx, rbx
   jz pi_leave
+  movzx eax, byte ptr [rip + pi_code + 1]
+  lea r9, [rip + pi_targets]
+  mov rax, qword ptr [r9 + rax*8]
+  mov qword ptr [rip + pi_next], rax
+  jmp pi_leave
+pi_put:
+  push qword ptr [rip + pi_next]
+  mov byte ptr [rbp + rbx], sil
+  add rsi, 3
+  inc rbx
+  jmp qword ptr [rip + __kraftwerk_iat]
+pi_putd:
+  push qword ptr [rip + pi_next]
+  mov byte ptr [rbp + rbx - 1], sil
+  dec rbx
+  add rsi, 3
+  jmp qword ptr [rip + __kraftwerk_iat]
+pi_jne:
+  cmp rbx, rdi
+  je pi_leave
   movzx eax, byte ptr [rip + pi_code + 1]
   lea r9, [rip + pi_targets]
   mov rax, qword ptr [r9 + rax*8]

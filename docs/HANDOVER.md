@@ -1,4 +1,4 @@
-# Kraftwerk handover (2026-12-22)
+# Kraftwerk handover (2026-12-24)
 
 Start here in a new session, then read `docs/design.md`.
 
@@ -896,7 +896,25 @@ crc32 devirtualizes (22 of 26; 11 virtual instructions, about 6 minutes, difftes
 - **Limits**: `maxUnrolled` (8 million) for the attempt that unrolls, after which the loop plan always gets its turn if there is a virtual machine (before: only after 8 branches). The rounds start with `maxEvaluated` (16 million); one that runs out doubles it for the next, up to `maxRound` (128 million; parse_serial ran out of 14 GB with 256) and `maxAllRounds` (600 million, about what 34 rounds took before) in total. `KRAFTWERK_VM_EVALUATED` sets the first two, for tests.
 - **Without assertions**: `~/llvm/23.1.6/install-noassert` (build tree `build-noassert`, otherwise as `install-full`), used by Kraftwerk's tree `build-fast`: 8 to 10% faster, same output, same sweep and difftests. Kraftwerk's own assertions follow LLVM's setting. Use `build-fast` for real work and measurements, `build` and `build-full` (with assertions) for the tests.
 
-check_license no longer runs out: its plan settles with 334 headers and it stops at an unresolved jump at 0x1403c5f1a, the next thing to look at. expected_serial (41 minutes): its plan settles too; it stops at a recursive function that does not devirtualize ("no interpreter run" with the callee). parse_serial had 226 headers after 11 rounds.
+check_license no longer runs out with that: its plan settles with 334 headers and it stops at an unresolved jump at 0x1403c5f1a (solved since, see the next section). expected_serial (41 minutes): its plan settles too; it stops at a recursive function that does not devirtualize ("no interpreter run" with the callee). parse_serial had 226 headers after 11 rounds.
+
+## Arrays on the stack, indexed by a counter (2026-12-24)
+
+check_license's jump at 0x1403c5f1a was a load from the frame (rsp at entry - 48, where the machine had pushed it). The program's own loop `for (i...) serial[i] = ...` stores through `rsp at entry + 24 + 2 * i`, with `i` merged at the loop's header: a store anywhere, so everything known of the stack was dropped. In `lib/VM/Devirtualize.cpp`:
+
+- **`lowestStackOffset`**: the stack pointer at entry plus numbers that are not negative. A header's argument counts as one if it only counts up (`countsUp`: from a number below 2^46, by less than 2^16 each time round, so below 2^57 for as long as any program runs). Such a store drops only what is at the array and above. What is not known yet, the ways back into the header, is assumed; `joinHeader` checks them, and an argument that does something else is noted in the plan (`Slots::wild`). **No test fails without that check**: in `pi_drain`, whose counter goes down, the header is opened again with the way back known, and the counter is refused there already.
+- Such an address does not hit the image either, under the assumption stated for pointers from the entry registers.
+- **`blame`, second try**: if what was needed is read from memory and there is no constant to tell ways apart, the addresses of the unknown stores before it are looked at. A loop that fills an array from its end is unrolled by that.
+- **`KRAFTWERK_VM_PLAN=FILE`** keeps what the rounds learnt, and a later run goes on from there: the last rounds of a function that takes long can be looked at (or a long run cut in pieces) without the ones before.
+- Lift format 43. Tests: `pi_fill`, `pi_drain` in `vm-windows.test`.
+
+The sweep stays at 117 of 155 functions (829 s in total, 811 before), 100 of them passing the difftest on random numbers and on small ones. The other 17 pass with arguments that fit, checked again now, so none is known to be wrong: name_hash `:str`; parse_serial and expected_serial `:str,ptr`; check_license `:str,str`; crc32 `:str,8`; op_xorshift `:int,int` (100 trials on two specs take longer than the script's two minutes); mix `:small,small,small,small` (its recursion depth is an argument). expected_serial and mix ran with `--bridge-calls --max-insns=20000000`. Of the machine entered per instruction, 22 of 26 devirtualize, all passing.
+
+**check_license still does not devirtualize**: it gets past that jump, but its plan had not settled after about 25 minutes in pieces (610 headers, a round takes more than 128,000,000 operations; the default limit of 200,000,000 for all rounds ends it after 223 s). Measured on the way:
+- A round costs about 225,000 operations for each time the machine is entered; half of it is the decryption of the bytecode (0x720000808aaa to 0x720000808f44, all constants, about 250 instructions for each virtual one), 20% the two routines at 0x1402ba0b9 and 0x1402ba493.
+- Going on with a round that reached its limit, instead of starting the next, learns as much for the same operations (252 headers after 128 million, 237 after 132 million).
+- Telling the ways apart as soon as a store depends on the machine's allocation counter (0x1402b6e80) made 60% fewer unknown stores, but not fewer operations. Not kept.
+- **Next**: the 610 headers are 168 points (code, last data read). 108 of them are one: code 0x720000808ca3, data 0x720000434240, the last entry of a list of 32 the machine searches at each entry. After the search the last data read is the same for every instruction, so only control values tell them apart: the bytecode's own address should be what counts there.
 
 ## Less to evaluate, less to keep (2026-12-23)
 
@@ -955,7 +973,7 @@ hex_digit and check_license stopped at the jump at 0x720000809004: its target ha
 - **`x << 32 >> 32`** is the low half of x, and `partOf` looks through shifts by constants. `~a & a` written that way (the protector's `xor eax, eax`) was not seen to be 0: check_license forked on comparisons of a counter that was a constant.
 - **Fixed: a wrong result.** The fold of a slice read the known bits of the whole value at the offset within the part `partOf` had found; a flag could become 0. Older than this work (insertions and concatenations could do it, too), but only the shifts made a test fail (`vm_less` returned y always).
 Tests: `vm_zero`, `vm_le` in `vm-frame.test`; `pi_le` in `vm-windows.test` (the slots are written outside the machine: inside, the evaluation splits again, which hides that a condition is not known). Each rule has a test failing without it, the two about shifts only together.
-`kLiftFormat` is 42: stored lifts of earlier versions are dropped. **When bisecting with `kraftwerk-server --tool=lift`, results come from the project database of the binary, whatever build made them; use `kraftwerk-lift` or `kraftwerk-difftest`.**
+`kLiftFormat` is 43: stored lifts of earlier versions are dropped. **When bisecting with `kraftwerk-server --tool=lift`, results come from the project database of the binary, whatever build made them; use `kraftwerk-lift` or `kraftwerk-difftest`.**
 
 Result: 21 of the 26 functions of the machine entered per instruction: hex_digit (41 virtual instructions, 150 s) and name_hash (16, 19 minutes) are new. All 21 pass the difftest with the final code (name_hash with `:str`). The sweep stays at 115, its difftest at 100, with nothing changed.
 
@@ -1273,9 +1291,10 @@ Still open, at 600 s: check_license (now after 31 s) and hex_digit (not run agai
    (writable globals read before written hold their initial value: `DevirtualizeOptions::assumeInitialGlobals`,
    tried only after the exact evaluation fails; listed in the note, `kraftwerk.vm.assumes` and the difftest; with it,
    `assumeArgumentsOutsideImage`: stores through pointers passed in registers do not write the image). The VM that
-   enters per virtual instruction (sections of 2026-12-21/22; 21 of 26): mix (a recursion that enters with the handler
-   table filled, "Branches that overlap"), check_license, parse_serial, expected_serial and crc32 (the limit of
-   operations, "Loops that go on at one of two merged addresses").
+   enters per virtual instruction (sections of 2026-12-21 to 24; 22 of 26): open are mix (a recursion that enters with the
+   handler table filled, "Branches that overlap"), check_license, parse_serial and expected_serial (the limit of
+   operations; next step in "Arrays on the stack, indexed by a counter"). Also open: one crc32 of the machines with their
+   context in a global, at an unresolved indirect jump at 0x1401b534d.
    Next, in order: handler summaries evaluated once and reused (long programs); dispatches compiled as compares instead of
    table jumps (vm_keyed's SHL has no `vm.insn` of its own); branches on user data inside the program (fork the trace into
    `vm` regions instead of refusing); the protected AArch64 dispatcher (docs/aarch64-plan.md), which needs an AArch64

@@ -398,19 +398,25 @@ VM devirtualization of commercially protected test programs (small C
 functions: arithmetic, constants, a serial check), each function compared
 with the original by `kraftwerk-difftest` on random inputs:
 
-| Protector family | Functions | Devirtualized and equal | Not devirtualized | Over 50 s |
-|---|---:|---:|---:|---:|
-| Stack VM, two versions | 26 + 26 | 26 + 26 | 0 | 0 |
-| Register VM with its context in a global, three variants | 78 | 58 | 13 | 7 |
+| Protector family | Functions | Devirtualized and equal | Not devirtualized |
+|---|---:|---:|---:|
+| Stack VM, two versions | 26 + 26 | 26 + 26 | 0 |
+| Register VM with its context in a global, three variants | 78 | 65 | 13 |
+| VM unpacked by its loader and entered for each instruction | 26 | 22 | 4 |
 
-No function is devirtualized to a wrong result: where the evaluation cannot
-be exact it stops and the function stays as it was. The remaining stops of
-the second family are encrypted virtual stack pointers whose next address
-needs more solver time than the 2 s allowed, a store through an argument
-pointer (which may alias the protector's data, so its context is forgotten),
-and long evaluations. `docs/HANDOVER.md` lists each with its address.
+(2026-12-24. The slowest of them takes a little over two minutes; most take
+seconds.)
 
-243 lit tests pass (`build` and `build-full`).
+None of these functions was devirtualized to a wrong result: where the
+evaluation cannot be exact it stops and the function stays as it was, with the
+reason. What is left are the serial check and what it calls, in both of the
+last two families, and one crc32: jumps and stores whose address the
+evaluation loses track of, and for the last family programs that need more
+operations than the limit. `docs/HANDOVER.md` has the details.
+
+All lit tests pass: 246 with every front end built (`build-full`; one more
+needs a tool that is not installed), 229 without RISC-V and the other optional
+parts (`build`).
 
 ## Kraftwerk Studio
 

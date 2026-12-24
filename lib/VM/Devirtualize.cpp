@@ -88,6 +88,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/KnownBits.h"
 
+#include <fstream>
 #include <functional>
 #include <list>
 #include <map>
@@ -254,6 +255,9 @@ struct LoopPlan {
     };
     std::map<std::pair<bool, int64_t>, Open> open;
     std::set<uint64_t> addresses; // globals that may hold stack addresses
+    // Arguments that do more than count up from a small number (see
+    // `countsUp`), as in `open`.
+    std::set<std::pair<bool, int64_t>> wild;
     bool unknownStore = false, externalCall = false, stackEscaped = false;
     int64_t escapedFloor = INT64_MAX;
   };
@@ -439,6 +443,130 @@ std::optional<func::FuncOp> liftWrittenFragment(LiftedCode &code,
   if (f)
     code.written[std::move(key)] = *f;
   return f;
+}
+
+/// KRAFTWERK_VM_PLAN=FILE: what the loop plan has learnt is kept there after
+/// each round, and a later run starts from it (to look at the last rounds of
+/// a function without the ones before). Not what it knows of recursion.
+/// Program points are blocks of lifted code: written as the address, the
+/// bytes if the evaluation wrote the code itself, and the block's number.
+void savePlan(const char *file, const LoopPlan &plan, const LiftedCode &code) {
+  std::map<uint64_t, std::string> names;
+  auto name = [&](func::FuncOp f, uint64_t addr, bool down,
+                  ArrayRef<uint8_t> bytes) {
+    for (auto [i, block] : llvm::enumerate(f.getBody()))
+      names[uint64_t(reinterpret_cast<uintptr_t>(&block))] =
+          llvm::formatv("{0} {1} {2} {3}", addr, int(down), i,
+                        bytes.empty() ? "-" : llvm::toHex(bytes))
+              .str();
+  };
+  for (const auto &[at, f] : code.fragments)
+    name(f, at.first, at.second, {});
+  for (const auto &[at, f] : code.written)
+    name(f, std::get<0>(at), std::get<1>(at), std::get<2>(at));
+  std::error_code ec;
+  llvm::raw_fd_ostream os(file, ec);
+  if (ec)
+    return;
+  auto list = [&](const auto &of) {
+    os << " " << of.size();
+    for (auto x : of)
+      os << " " << x;
+  };
+  auto key = [&](char kind, const LoopPlan::Key &k) {
+    auto it = names.find(k[0]);
+    if (it == names.end())
+      return false;
+    os << kind << " " << it->second;
+    list(ArrayRef(k).drop_front());
+    return true;
+  };
+  for (const auto &[k, h] : plan.headers) {
+    if (!key('H', k))
+      continue;
+    list(h.regs), list(h.lostRegs), list(h.bytes), list(h.lostBytes);
+    list(h.addressRegs), list(h.addressBytes), list(h.addresses);
+    os << " " << h.wild.size();
+    for (const auto &[reg, at] : h.wild)
+      os << " " << int(reg) << " " << at;
+    os << " " << h.open.size();
+    for (const auto &[at, open] : h.open)
+      os << " " << int(at.first) << " " << at.second << " " << int(open.bits)
+         << " " << open.times;
+    os << " " << int(h.unknownStore) << " " << int(h.externalCall) << " "
+       << int(h.stackEscaped) << " " << h.escapedFloor << "\n";
+  }
+  for (const auto &[k, c] : plan.control)
+    if (key('C', k)) {
+      list(c.regs), list(c.bytes);
+      os << "\n";
+    }
+}
+
+void loadPlan(const char *file, LoopPlan &plan, LiftedCode &code,
+              const BinaryImage &image) {
+  std::ifstream is(file);
+  char kind;
+  while (is >> kind) {
+    uint64_t addr;
+    int down;
+    size_t index, n;
+    std::string hex, bytes;
+    is >> addr >> down >> index >> hex;
+    if (hex != "-")
+      bytes = llvm::fromHex(hex);
+    auto f = hex == "-" ? liftFragmentOf(code, image, addr, down)
+                        : liftWrittenFragment(code, image, addr, down,
+                                              {bytes.begin(), bytes.end()});
+    auto list = [&](auto insert) {
+      is >> n;
+      for (size_t i = 0; i < n && is; ++i) {
+        std::string x; // signed or not
+        is >> x;
+        insert(x[0] == '-' ? uint64_t(std::stoll(x)) : std::stoull(x));
+      }
+    };
+    auto set = [&](auto &of) {
+      list([&](uint64_t x) {
+        of.insert(typename std::decay_t<decltype(of)>::value_type(x));
+      });
+    };
+    LoopPlan::Key key{0};
+    list([&](uint64_t x) { key.push_back(x); });
+    const bool known = f && index < f->getBody().getBlocks().size();
+    if (known)
+      key[0] = uint64_t(reinterpret_cast<uintptr_t>(
+          &*std::next(f->getBody().begin(), index)));
+    if (kind == 'C') {
+      LoopPlan::Control c;
+      set(c.regs), set(c.bytes);
+      if (known)
+        plan.control[key] = c;
+      continue;
+    }
+    LoopPlan::Slots h;
+    set(h.regs), set(h.lostRegs), set(h.bytes), set(h.lostBytes);
+    set(h.addressRegs), set(h.addressBytes), set(h.addresses);
+    is >> n;
+    for (size_t i = 0; i < n && is; ++i) {
+      int reg;
+      int64_t at;
+      is >> reg >> at;
+      h.wild.insert({reg != 0, at});
+    }
+    is >> n;
+    for (size_t i = 0; i < n && is; ++i) {
+      int reg, bits;
+      int64_t at;
+      LoopPlan::Slots::Open open;
+      is >> reg >> at >> bits >> open.times;
+      open.bits = uint8_t(bits);
+      h.open[{reg != 0, at}] = open;
+    }
+    is >> h.unknownStore >> h.externalCall >> h.stackEscaped >> h.escapedFloor;
+    if (known)
+      plan.headers[key] = h;
+  }
 }
 
 struct ImportTarget {
@@ -1379,6 +1507,8 @@ private:
       if (x.getType().isInteger(1))
         continue;
       if (auto a = dyn_cast<BlockArgument>(x)) {
+        if (counting.contains(x)) // a loop's counter, no address
+          continue;
         if (a.getOwner() != sp.getOwner() || x == entryMem ||
             stackArgs.count(x))
           return refuse("not an entry register", x);
@@ -3490,6 +3620,124 @@ private:
     h.state = std::move(state);
   }
 
+  /// Arguments of headers taken to count up (`countsUp`).
+  DenseSet<Value> counting;
+  static std::pair<bool, int64_t> wildSlot(const Header::Arg &arg) {
+    return {arg.kind == Header::Arg::Reg, arg.at};
+  }
+  const Header *headerOf(Block *block) const {
+    for (const auto &[key, h] : headers)
+      if (h.block == block)
+        return &h;
+    for (const Header &h : widened)
+      if (h.block == block)
+        return &h;
+    return nullptr;
+  }
+  /// Whether `v` only counts up: from a number below 2^46, on each way around
+  /// a loop by less than 2^16 at a time. It then stays below 2^57 for as long
+  /// as any program runs. What is not known yet of a header's argument, the
+  /// ways into it still to come, is assumed and added to `assumed`;
+  /// `joinHeader` checks it.
+  bool countsUp(Value v, DenseSet<Value> &assumed) {
+    SmallVector<Value> work{v};
+    while (!work.empty()) {
+      Value x = work.pop_back_val();
+      APInt k;
+      if (matchPattern(x, m_ConstantInt(&k))) {
+        if (k.getActiveBits() > 46 ||
+            !image.mappedBytes(k.getZExtValue(), 1).empty())
+          return false; // (an address is no number)
+        continue;
+      }
+      if (auto arg = dyn_cast<BlockArgument>(x)) {
+        if (counting.contains(x) || !assumed.insert(x).second)
+          continue;
+        const Header *h = headerOf(arg.getOwner());
+        if (!h || !x.getType().isInteger(64))
+          return false;
+        const auto &slot = h->args[arg.getArgNumber()];
+        if (!plan)
+          return false;
+        auto slots = plan->headers.find(h->key);
+        if (slots == plan->headers.end() ||
+            slots->second.wild.count(wildSlot(slot)))
+          return false;
+        for (const auto &in : h->incoming)
+          work.push_back(in[arg.getArgNumber()]);
+        continue;
+      }
+      Operation *def = x.getDefiningOp();
+      if (auto ext = dyn_cast<arith::ExtUIOp>(def);
+          ext && ext.getIn().getType().getIntOrFloatBitWidth() <= 32)
+        continue;
+      if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+        work.push_back(sel.getTrueValue());
+        work.push_back(sel.getFalseValue());
+        continue;
+      }
+      auto add = dyn_cast<arith::AddIOp>(def);
+      if (!add || !matchPattern(add.getRhs(), m_ConstantInt(&k)) ||
+          k.getActiveBits() > 16)
+        return false;
+      work.push_back(add.getLhs());
+    }
+    return true;
+  }
+  /// How many bits the number `v` has at most, if that is less than 62.
+  std::optional<unsigned> bitsAtMost(Value v, DenseSet<Value> &assumed) {
+    APInt k;
+    std::optional<unsigned> bits;
+    if (matchPattern(v, m_ConstantInt(&k))) {
+      bits = k.getActiveBits();
+    } else if (auto ext = v.getDefiningOp<arith::ExtUIOp>()) {
+      bits = ext.getIn().getType().getIntOrFloatBitWidth();
+    } else if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
+      auto a = bitsAtMost(mul.getLhs(), assumed);
+      auto b = bitsAtMost(mul.getRhs(), assumed);
+      if (a && b)
+        bits = *a + *b;
+    } else if (auto shl = v.getDefiningOp<arith::ShLIOp>()) {
+      auto a = bitsAtMost(shl.getLhs(), assumed);
+      if (a && matchPattern(shl.getRhs(), m_ConstantInt(&k)) && k.ult(62))
+        bits = *a + k.getZExtValue();
+    } else if (countsUp(v, assumed)) {
+      bits = 57;
+    }
+    return bits && *bits < 62 ? bits : std::nullopt;
+  }
+  /// The lowest offset from the stack pointer at entry that `addr` can be at:
+  /// that and numbers that are not negative added to it (an array in the
+  /// frame, indexed by a loop's counter).
+  std::optional<int64_t> lowestStackOffset(Value addr) {
+    DenseSet<Value> assumed;
+    int64_t low = 0;
+    unsigned bases = 0, terms = 0;
+    SmallVector<Value> work{addr};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      APInt k;
+      if (v == entrySp) {
+        ++bases;
+      } else if (matchPattern(v, m_ConstantInt(&k)) &&
+                 k.getSignificantBits() <= 40) {
+        low += k.getSExtValue();
+      } else if (auto add = v.getDefiningOp<arith::AddIOp>();
+                 add && (exprUsesValue(v, entrySp) ||
+                         matchPattern(add.getRhs(), m_Constant()))) {
+        work.push_back(add.getLhs());
+        work.push_back(add.getRhs());
+      } else if (exprUsesValue(v, entrySp) || ++terms > 2 ||
+                 !bitsAtMost(v, assumed)) {
+        return std::nullopt;
+      }
+    }
+    if (bases != 1)
+      return std::nullopt;
+    counting.insert(assumed.begin(), assumed.end());
+    return low;
+  }
+
   /// Another way into a header: a branch to it if the state there covers
   /// `state`; else notes what differs and returns false. A header without a
   /// block is only compared with.
@@ -3612,6 +3860,18 @@ private:
       return true;
     cf::BranchOp::create(b, loc, h.block, values);
     h.incoming.push_back(values);
+    for (auto [arg, value] : llvm::zip(h.block->getArguments(), values)) {
+      if (!counting.contains(arg))
+        continue;
+      DenseSet<Value> assumed;
+      if (countsUp(value, assumed)) {
+        counting.insert(assumed.begin(), assumed.end());
+        continue;
+      }
+      // Not a counter: this evaluation took it for one.
+      slots.wild.insert(wildSlot(h.args[arg.getArgNumber()]));
+      plan->dirty = true;
+    }
     return true;
   }
 
@@ -4044,10 +4304,18 @@ private:
   }
 
   /// `lv` was needed as a constant: the constants merged into it belong into
-  /// the keys of the points that merged them.
+  /// the keys of the points that merged them. Something read from memory
+  /// again may only be unknown because of stores to an address that is not (an
+  /// array indexed by a loop's counter): if there is nothing else, the
+  /// constants merged into these addresses do.
   void blame(const LV &lv) {
+    if (!blame(lv, /*stores=*/false))
+      blame(lv, /*stores=*/true);
+  }
+  bool blame(const LV &lv, bool stores) {
     if (!plan || !lv.v)
-      return;
+      return false;
+    bool learnt = false;
     const Header *first = nullptr; // of those with something new to tell apart
     typename Header::Arg firstSlot;
     resume.clear();
@@ -4060,16 +4328,30 @@ private:
     DenseSet<Value> seen;
     while (!work.empty()) {
       Value v = work.pop_back_val();
-      if (isa<mach::MemType>(v.getType()) || !seen.insert(v).second)
+      if (!seen.insert(v).second)
         continue;
       if (Operation *def = v.getDefiningOp()) {
-        llvm::append_range(work, def->getOperands());
+        auto isMemory = [](Value x) { return isa<mach::MemType>(x.getType()); };
+        if (isMemory(v)) {
+          if (auto st = dyn_cast<mach::StoreOp>(def))
+            work.push_back(st.getAddr());
+          llvm::copy_if(def->getOperands(), std::back_inserter(work), isMemory);
+          continue;
+        }
+        for (Value x : def->getOperands())
+          if (stores || !isMemory(x))
+            work.push_back(x);
         continue;
       }
       auto arg = cast<BlockArgument>(v);
       Header *h = byBlock.lookup(arg.getOwner());
       if (!h)
         continue;
+      if (isa<mach::MemType>(v.getType())) {
+        for (auto &in : h->incoming)
+          work.push_back(in[arg.getArgNumber()]);
+        continue;
+      }
       bool constantIn = false;
       for (auto &in : h->incoming) {
         constantIn |= matchPattern(in[arg.getArgNumber()], m_Constant()) ||
@@ -4092,7 +4374,7 @@ private:
         }
       if (!fresh)
         continue;
-      plan->dirty = true;
+      plan->dirty = learnt = true;
       static const bool trace = getenv("KRAFTWERK_VM_TRACE");
       if (trace)
         llvm::errs() << "vm-blame data " << llvm::utohexstr(h->base[1])
@@ -4110,7 +4392,7 @@ private:
       }
     }
     if (!first)
-      return;
+      return learnt;
     lastLearnt = stats.evaluated;
     // The ways into it, now told apart. (Those that have a merged value
     // there already come again from the others.)
@@ -4140,6 +4422,7 @@ private:
       retire(std::move(h->second));
       headers.erase(h);
     }
+    return learnt;
   }
 
   /// Whether `addr` is a constant address among the globals that hold stack
@@ -7174,12 +7457,14 @@ private:
         } else {
           if (writesStack) {
             bool dummy = false;
-            next->token = flushStackToMem(*next, minMaterializedStackOff,
-                                          next->token, loc, dummy);
+            int64_t floor = minMaterializedStackOff;
+            if (auto low = lowestStackOffset(addr.v))
+              floor = std::max(floor, *low);
+            next->token =
+                flushStackToMem(*next, floor, next->token, loc, dummy);
             next->stackEscaped = true;
-            next->escapedFloor =
-                std::min(next->escapedFloor, minMaterializedStackOff);
-            for (auto it = next->bytes.lower_bound(minMaterializedStackOff);
+            next->escapedFloor = std::min(next->escapedFloor, floor);
+            for (auto it = next->bytes.lower_bound(floor);
                  it != next->bytes.end();) {
               if (!it->second.retAddr)
                 it = next->bytes.erase(it);
@@ -9348,6 +9633,9 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
         LoopPlan plan;
         if (given)
           plan = *given;
+        const char *kept = given ? nullptr : getenv("KRAFTWERK_VM_PLAN");
+        if (kept)
+          loadPlan(kept, plan, code, image);
         bool everything = false; // what calls of itself do: from everything
                                  // down, instead of from nothing up
         constexpr unsigned kMaxRounds = 64;
@@ -9361,6 +9649,8 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
                                              : 1);
           bool done = once(source, &plan, unrolled);
           inRounds += stats.evaluated;
+          if (kept)
+            savePlan(kept, plan, code);
           if (stats.evaluated > limits.maxEvaluated)
             limits.maxEvaluated = std::max(
                 limits.maxEvaluated,

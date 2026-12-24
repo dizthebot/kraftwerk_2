@@ -51,6 +51,8 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   any depth there. `KRAFTWERK_VM_TRACE=1` prints the addresses evaluated, to
   compare with an emulator's trace. `KRAFTWERK_VM_TRACE=stops`
   prints only what stopped it and what the plan learnt.
+  `KRAFTWERK_VM_PLAN=FILE` keeps the plan in a file after each round, and a
+  later run goes on from it (for the same binary and function only).
 - Loops over constants are unrolled. Once a virtual branch forks more than 8
   times, the evaluation starts again and keeps loops (`LoopPlan`): where a
   jump goes to a handler is a point of the virtual program (handler, position
@@ -62,7 +64,9 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   on all ways in stay known (fixed bits of saved flags), checked at each way
   in like the rest; arguments that count are given up at once. A pointer into
   the frame merged with
-  anything else is only a number: a store through it is refused.
+  anything else is only a number: a store through it is refused. A store into an
+  array in the frame, indexed by an argument that only counts up, changes
+  nothing below the array; that the argument does is checked at each way in.
 - Recursion: virtual code that keeps running deeper in the stack is looked for
   among the functions whose first virtual instruction it is (`EntryPoint`, the
   state there in terms of the function's inputs). Arriving there again is a
