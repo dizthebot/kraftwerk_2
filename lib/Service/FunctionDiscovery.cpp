@@ -416,7 +416,9 @@ public:
             if (in.mnemonic == "lea" || in.mnemonic == "adr" || in.mnemonic == "adrp")
               w.leaRefs.push_back(*r);
           }
-        if (hist.size() >= 8)
+        // (AArch64 compilers schedule other code between the table's address
+        // and the br)
+        if (hist.size() >= (a64 ? 24 : 8))
           hist.erase(hist.begin());
         hist.push_back(in);
         byEnd[a + in.length] = in;
@@ -497,7 +499,7 @@ public:
     std::vector<Insn> again;
     for (const Insn &j : deferred) {
       std::vector<Insn> chain{j};
-      for (uint64_t at = j.addr; chain.size() < 12;) {
+      for (uint64_t at = j.addr; chain.size() < (a64 ? 24 : 12);) {
         auto it = byEnd.find(at);
         if (it == byEnd.end())
           break;
@@ -547,6 +549,13 @@ public:
       return t < entry || t >= it->second;
     if (t > entry ? k.startBetween(entry, t, entry) : k.startBetween(t, entry - 1, entry))
       return true;
+    // compilers put `bti c` (a call may land here) at function entries only
+    if (a64 && t != entry) {
+      Insn in = dis.decode(img, t);
+      if (in.mnemonic == "bti" &&
+          (StringRef(in.text).contains(" c") || StringRef(in.text).contains(" jc")))
+        return true;
+    }
     // a jump to an aligned prologue right after padding: the next function
     // (thunks like "xor r9d, r9d; jmp impl")
     // (a thunk's jump over nothing but padding needs no prologue there)
@@ -651,9 +660,11 @@ public:
       StringRef m = in.mnemonic, t = in.text;
       const int before = score;
       if (a64) {
-        if (m == "paciasp" || m == "pacibsp" || (m == "hint" && (t.contains("#25") || t.contains("#27"))))
+        // (`pacia x30, sp` is the Armv8.3 encoding of the same signing)
+        if (m == "paciasp" || m == "pacibsp" || (m == "hint" && (t.contains("#25") || t.contains("#27"))) ||
+            ((m == "pacia" || m == "pacib") && t.contains(" x30, sp")))
           score += 3;
-        else if (m == "bti" && t.contains(" c"))
+        else if (m == "bti" && (t.contains(" c") || t.contains(" jc")))
           score += 2;
         else if (m == "stp" && t.contains("x29, x30") && t.contains("[sp"))
           score += 3;

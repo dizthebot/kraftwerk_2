@@ -1,0 +1,18 @@
+# Function discovery in stripped AArch64 code built with BTI and pointer
+# authentication:
+# - a jump table whose address is loaded more than 8 instructions before the
+#   br: its cases belong to the function (it ended at the br before)
+# - a (conditional) jump to a `bti c` is a tail call: the target is a function
+#   of its own, not a part of the one that jumps
+# - `bti c; pacia x30, sp` is a prologue (as `paciasp` is): a handler that is
+#   referenced nowhere is found in the gap
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-s -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/discover-handlers.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{"list":true}' | FileCheck %s
+# CHECK:      5 functions
+# CHECK-NEXT: 0x200000-0x200010 seed
+# CHECK-NEXT: 0x200010-0x20007c call
+# CHECK-NEXT: 0x20007c-0x20008c call
+# CHECK-NEXT: 0x20008c-0x200098 jump
+# CHECK-NEXT: 0x200098-0x2000b4 prologue
