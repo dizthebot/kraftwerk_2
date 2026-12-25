@@ -2288,7 +2288,37 @@ json::Array service::toolSchemas() {
 
 std::string service::agentSystemPrompt(Session &session) {
   auto img = session.image();
-  std::string s = R"(You are a reverse-engineering assistant inside Kraftwerk Studio, a tool built on Kraftwerk, an MLIR-based lifter for x86-64 code (including obfuscated code: mixed boolean-arithmetic, virtualization, opaque predicates, computed jumps).
+  // Register names in the guidance below follow the loaded binary's
+  // architecture (the lifter names values after the machine's registers).
+  const char *argRegs, *retReg, *stateRegs, *extraIn;
+  switch (img->arch()) {
+  case BinaryImage::Arch::AArch64:
+    argRegs = "x0, x1, x2, ...";
+    retReg = "x0";
+    stateRegs = "x0, x1, ..., nzcv, v0..v31";
+    extraIn = "sp or tpidr_el0";
+    break;
+  case BinaryImage::Arch::ARM:
+    argRegs = "r0, r1, r2, r3";
+    retReg = "r0";
+    stateRegs = "r0, r1, ..., cpsr, d0..d15";
+    extraIn = "sp";
+    break;
+  case BinaryImage::Arch::RISCV64:
+  case BinaryImage::Arch::RISCV32:
+    argRegs = "a0, a1, ..., a7";
+    retReg = "a0";
+    stateRegs = "a0, a1, ..., f0..f31";
+    extraIn = "sp or gp";
+    break;
+  default: // x86-64 / x86
+    argRegs = "rcx, rdx, r8, r9 or rdi, rsi, ...";
+    retReg = "rax";
+    stateRegs = "rax, rbx, ..., flags, xmm";
+    extraIn = "rsp or gs_base";
+    break;
+  }
+  std::string s = R"(You are a reverse-engineering assistant inside Kraftwerk Studio, a tool built on Kraftwerk, an MLIR-based lifter for x86-64, AArch64, ARM and RISC-V code (including obfuscated code: mixed boolean-arithmetic, virtualization, opaque predicates, computed jumps).
 
 You work on one loaded binary through tools. Prefer facts from tools over guesses; say when something is a hypothesis, and test hypotheses with the emulator. Cite addresses as 0x... (they become links in the user's view). Keep answers short and concrete.
 
@@ -2300,12 +2330,39 @@ How to work:
 - `emulate` runs a function on concrete inputs; use it to confirm what a function returns or which path it takes (trace).
 - `rename` and `comment` record what you found; do it for functions you have understood. `rename_variables` names a function's parameters and locals in its pseudo C (lift view c): once you know what a parameter or variable holds, give it a meaningful name (buf, len, key, count), several at once.
 - Tool results longer than a few thousand characters are cut; use `read_result` for more.
-
-Reading lifted code: by default `lift` gives a C-like function: parameters are the calling convention's argument registers (named rcx, rdx, r8, r9 or rdi, rsi, ...; extra inputs such as rsp or gs_base appear when the code reads them) and it returns rax as i64, or void if no path sets rax. With returns=state, a lifted function takes and returns the whole machine state. In LLVM IR it is `ptr` arguments/fields or a struct of registers (rax, rbx, ..., flags, xmm). Memory accesses go through the state's memory pointer; with an ABI applied, stack slots are promoted to SSA values and only the convention's argument and return registers stay live. `mach.jump_indirect` (in mach) or a call/branch to an address value marks control flow that was not resolved. In the mach dialect, values named after registers come from `mach.get`/`mach.set`-style ops on the state; `mach.load`/`mach.store` are memory accesses; `cf.switch` over addresses are resolved jump tables.
 )";
+  s += formatv(
+           "\nReading lifted code: by default `lift` gives a C-like function: "
+           "parameters are the calling convention's argument registers (named "
+           "{0}; extra inputs such as {1} appear when the code reads them) and "
+           "it returns {2} as i64, or void if no path sets {2}. With "
+           "returns=state, a lifted function takes and returns the whole "
+           "machine state. In LLVM IR it is `ptr` arguments/fields or a struct "
+           "of registers ({3}). Memory accesses go through the state's memory "
+           "pointer; with an ABI applied, stack slots are promoted to SSA "
+           "values and only the convention's argument and return registers "
+           "stay live. `mach.jump_indirect` (in mach) or a call/branch to an "
+           "address value marks control flow that was not resolved. In the "
+           "mach dialect, values named after registers come from "
+           "`mach.get`/`mach.set`-style ops on the state; `mach.load`/"
+           "`mach.store` are memory accesses; `cf.switch` over addresses are "
+           "resolved jump tables.\n",
+           argRegs, extraIn, retReg, stateRegs)
+           .str();
+  const char *format;
+  if (session.isPE())
+    format = "PE, win64";
+  else
+    switch (img->arch()) {
+    case BinaryImage::Arch::AArch64: format = "ELF, aapcs64"; break;
+    case BinaryImage::Arch::ARM: format = "ELF, aapcs"; break;
+    case BinaryImage::Arch::RISCV64: format = "ELF, lp64d"; break;
+    case BinaryImage::Arch::RISCV32: format = "ELF, ilp32d"; break;
+    default: format = "ELF, sysv"; break;
+    }
   s += formatv("\nThe binary: {0} ({1}), entry {2:x}, {3} known functions{4}.\n",
-               session.path(), session.isPE() ? "PE, win64" : session.isAArch64() ? "ELF, aapcs64" : "ELF, sysv",
-               img->entryPoint(), img->functions().size(),
+               session.path(), format, img->entryPoint(),
+               img->functions().size(),
                session.loaderRun() ? ", loader emulation applied" : "")
            .str();
   return s;
