@@ -1,0 +1,21 @@
+# A read-only PT_LOAD densely full of AArch64 prologues and returns is a code
+# payload (firmware remaps it executable): discover and lift it as code. A
+# read-only data segment with no prologues stays data.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -fuse-ld=lld -T %S/../Inputs/aarch64/ro-code.ld %S/../Inputs/aarch64/ro-code.s -o %t/ro.elf
+#
+# The code in the read-only .rocode segment decodes as instructions.
+# RUN: kraftwerk-server %t/ro.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x300030","count":3}' | FileCheck %s --check-prefix=CODE
+# CODE: 0x300030 {{.*}}bti c
+# CODE-NEXT: 0x300034 {{.*}}mov x0,
+# CODE-NEXT: 0x300038 {{.*}}ret
+#
+# `handler` in that segment is a discovered function that lifts.
+# RUN: kraftwerk-lift %t/ro.elf --func=0x300090 --abi=aapcs64 | FileCheck %s --check-prefix=LIFT
+# LIFT: func.func @
+# LIFT: arith.constant 42
+#
+# The read-only data segment is not promoted: its bytes stay data.
+# RUN: kraftwerk-server %t/ro.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x400000","count":1}' | FileCheck %s --check-prefix=DATA
+# DATA-NOT: {{(bti|mov|ret|paciasp)}}

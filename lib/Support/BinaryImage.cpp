@@ -1814,6 +1814,38 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
   if (auto *mo = dyn_cast<MachOObjectFile>(obj))
     addMachO(img, *mo);
   img.addImportThunks();
+  // Firmware (e.g. a multi-blob MBN) can map a payload read-only that it
+  // will run once remapped: an r-- PT_LOAD densely full of AArch64
+  // prologues and returns is code, so discovery and lifting should treat
+  // it as such. Gated so read-only data (no prologues) is never disturbed,
+  // and only where the image already has real AArch64 code.
+  if (img.archKind == Arch::AArch64) {
+    bool haveCode = false;
+    for (const Segment &s : img.segs)
+      haveCode |= s.executable;
+    for (Segment &s : img.segs) {
+      if (!haveCode || s.executable || s.writable || s.bytes.size() < 0x1000)
+        continue;
+      uint64_t pro = 0, rets = 0;
+      for (size_t i = 0; i + 4 <= s.bytes.size(); i += 4) {
+        uint32_t w = support::endian::read32le(s.bytes.data() + i);
+        if (w == 0xd503245f || w == 0xd503233f || w == 0xd50323bf)
+          ++pro; // bti c, paciasp, pacibsp
+        else if (w == 0xd65f03c0 || w == 0xd65f0bff || w == 0xd65f0fff)
+          ++rets; // ret, retaa, retab
+      }
+      // At least three of each per 4 KiB (code runs ~8-20; data has none).
+      if (pro >= 8 && rets >= 8 && pro * 4096 >= s.bytes.size() * 3 &&
+          rets * 4096 >= s.bytes.size() * 3) {
+        s.executable = true;
+        img.notes.push_back(
+            ("read-only segment at 0x" + Twine::utohexstr(s.addr) +
+             " holds code (" + Twine(pro) + " prologues, " + Twine(rets) +
+             " returns): lifted as code")
+                .str());
+      }
+    }
+  }
   if (isa<ELFObjectFileBase>(obj))
     img.addEntryStubFunctions();
   return img;
