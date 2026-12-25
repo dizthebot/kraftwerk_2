@@ -7202,6 +7202,10 @@ int kraftwerkServerMain(int argc, const char *const *argv,
   if (port != 0 && svr.bind_to_port(host, int(port))) {
     listenPort = port;
   } else if (port == 0 || portFallback) {
+    if (port != 0)
+      llvm::errs() << "warning: could not bind " << host << ":" << port
+                   << " (likely already in use); --port-fallback is choosing "
+                      "another port\n";
     svr.stop(); // httplib refuses every bind after a failed one until then
     int any = svr.bind_to_any_port(host);
     listenPort = any > 0 ? unsigned(any) : 0;
