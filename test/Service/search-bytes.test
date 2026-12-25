@@ -1,0 +1,29 @@
+# search_bytes: a multi-byte hex pattern matches whole and at the right
+# offset (a past bug split the pattern into StringRefs over a freed string,
+# so it searched for the first and last byte and reported wrong offsets, or
+# failed with "odd number of hex digits" depending on heap state).
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,a -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/search-bytes.s -o %t/s.elf
+#
+# The four-byte `bti c` at each of the three function starts, nothing else.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"pattern":"5f 24 03 d5","limit":20}' | FileCheck %s --check-prefix=BTI
+# BTI:      0x200000
+# BTI-NEXT: 0x20000c
+# BTI-NEXT: 0x200018
+# BTI-NEXT: ; 3 matches
+#
+# A wildcard byte in the middle still matches the four-byte stride.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"pattern":"5f 24 ?? d5"}' | FileCheck %s --check-prefix=WILD
+# WILD: ; 3 matches
+#
+# An eight-byte (sixteen-hex-digit) pattern parses without "odd number of
+# hex digits": `bti c` followed by `mov x0, #1` (20 00 80 d2) at a only.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"pattern":"5f 24 03 d5 20 00 80 d2"}' | FileCheck %s --check-prefix=WIDE
+# WIDE:      0x200000
+# WIDE-NEXT: ; 1 matches
+#
+# The two-byte run 5f d5 occurs only where the mis-tokenizer would have
+# looked (inside `ret`), proving the four-byte search above was not that.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"pattern":"5f d6"}' | FileCheck %s --check-prefix=RET
+# RET: ; 3 matches

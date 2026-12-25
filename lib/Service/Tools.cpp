@@ -636,7 +636,10 @@ std::vector<Tool> makeTools() {
                [](ToolContext &ctx, const json::Object &a) {
                  std::vector<int> pat;
                  llvm::SmallVector<llvm::StringRef> toks;
-                 llvm::StringRef(argStr(a, "pattern")).split(toks, ' ', -1, false);
+                 // Keep the string alive: splitting into StringRefs that point
+                 // into a temporary would read freed memory.
+                 std::string pattern = argStr(a, "pattern");
+                 llvm::StringRef(pattern).split(toks, ' ', -1, false);
                  for (llvm::StringRef tk : toks) {
                    if (tk == "??" || tk == "?")
                      pat.push_back(-1);
