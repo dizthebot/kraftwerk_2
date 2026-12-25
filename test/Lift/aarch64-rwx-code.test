@@ -1,0 +1,47 @@
+# Code in a writable segment (firmware): literal pools and offset tables
+# resolve jumps; one that can change at run time keeps its default. Privileged system
+# registers and maintenance instructions are calls, not the end of the lift.
+# REQUIRES: aarch64-cross
+# RUN: clang --target=aarch64-linux-gnu -march=armv8.4-a -nostdlib -static -fuse-ld=lld -Wl,--omagic -Wl,-e,thunk %S/../Inputs/aarch64/rwx-code.s -o %t
+# RUN: kraftwerk-lift %t --func=thunk --resolve --abi=aapcs64 | FileCheck %s --check-prefix=THUNK
+# THUNK-NOT: mach.jump_indirect
+# THUNK: arith.constant 42 : i64
+# THUNK-NOT: mach.jump_indirect
+# RUN: kraftwerk-lift %t --func=table --resolve --abi=aapcs64 | FileCheck %s --check-prefix=TABLE
+# TABLE-DAG: arith.constant 11 : i64
+# TABLE-DAG: arith.constant 22 : i64
+# TABLE-DAG: arith.constant 33 : i64
+# TABLE-DAG: arith.constant 44 : i64
+# Exactly the entries within the bound, not the data after the table.
+# RUN: env KRAFTWERK_RESOLVE_TARGETS=1 kraftwerk-lift %t --func=masked --resolve 2>&1 >/dev/null | FileCheck %s --check-prefix=MASKED
+# MASKED: targets 0x{{[0-9A-F]+}} table: {{[0-9A-F]+ [0-9A-F]+ [0-9A-F]+$}}
+# RUN: env KRAFTWERK_RESOLVE_TARGETS=1 kraftwerk-lift %t --func=shifted --resolve 2>&1 >/dev/null | FileCheck %s --check-prefix=SHIFTED
+# SHIFTED: targets 0x{{[0-9A-F]+}} table: {{[0-9A-F]+ [0-9A-F]+$}}
+
+# RUN: kraftwerk-lift %t --func=patched --resolve --abi=aapcs64 | FileCheck %s --check-prefix=PATCHED
+# PATCHED-NOT: arith.constant 42 : i64
+# PATCHED: mach.call %arg0(
+# RUN: kraftwerk-lift %t --func=empty_slot --resolve --abi=aapcs64 | FileCheck %s --check-prefix=OPEN
+# OPEN-NOT: arith.constant 42 : i64
+# OPEN: mach.jump_indirect
+# RUN: kraftwerk-lift %t --func=ptr_table --resolve --abi=aapcs64 | FileCheck %s --check-prefix=PTRS
+# RUN: kraftwerk-lift %t --func=global_ptr --resolve --abi=aapcs64 | FileCheck %s --check-prefix=PTRS
+# PTRS-DAG: arith.constant 42 : i64
+# PTRS-DAG: mach.jump_indirect
+
+# RUN: kraftwerk-lift %t --func=sysregs --resolve --abi=aapcs64 | FileCheck %s --check-prefix=SYS
+# SYS: %[[T:.*]] = mach.opaque "a64_mrs_tpidr_el2"()
+# SYS: mach.opaque "a64_msr_daifset"(%c7_i64
+# SYS: mach.opaque "a64_msr_vbar_el2"(%arg0)
+# SYS: mach.opaque "a64_sys_tlbi_alle2"()
+# SYS: mach.opaque "a64_sys_at_s1e2r"(%arg0)
+# SYS: %[[R:.*]] = mach.opaque "a64_mrs_s3_4_c15_c0_1"()
+# SYS: arith.addi %[[R]], %[[T]]
+# SYS-NOT: mach.jump_indirect
+# RUN: kraftwerk-lift %t --func=spsel --resolve --abi=aapcs64 | FileCheck %s --check-prefix=SPSEL
+# SPSEL: mach.jump_indirect
+
+# The same results as the code itself.
+# RUN: kraftwerk-difftest %t --resolve --abi=aapcs64 --trials=100 --func=thunk --func=table:small --func=masked:small --func=shifted:any | FileCheck %s --check-prefix=DIFF
+# DIFF-NOT: FAIL
+# DIFF-COUNT-4: PASS

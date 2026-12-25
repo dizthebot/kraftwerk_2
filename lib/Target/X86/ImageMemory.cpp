@@ -13,6 +13,9 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Endian.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 using namespace kraftwerk;
@@ -140,4 +143,42 @@ llvm::ArrayRef<uint8_t> x86::imageBytes(const BinaryImage &image,
                  << "\n";
   }
   return out;
+}
+
+llvm::ArrayRef<uint8_t> x86::codeTableBytes(const BinaryImage &image,
+                                            const ChainWrites &writes,
+                                            uint64_t addr, size_t size) {
+  if (image.arch() != BinaryImage::Arch::AArch64 ||
+      image.protectionsMayChange() ||
+      (size >= 8 && !image.isExecutable(addr)) ||
+      writes.mayWrite(addr, addr + size, /*exact=*/true))
+    return {};
+  return image.mappedBytes(addr, size);
+}
+
+llvm::ArrayRef<uint8_t> x86::literalPoolBytes(const BinaryImage &image,
+                                              mach::LoadOp ld, uint64_t addr,
+                                              size_t size) {
+  if (image.arch() != BinaryImage::Arch::AArch64)
+    return {};
+  auto loc = dyn_cast<NameLoc>(ld.getLoc());
+  if (!loc)
+    return {};
+  llvm::StringRef name = loc.getName().getValue();
+  uint64_t pc;
+  if (!name.consume_front("0x") || name.getAsInteger(16, pc))
+    return {};
+  llvm::ArrayRef<uint8_t> code = image.mappedBytes(pc, 4);
+  if (code.size() != 4)
+    return {};
+  uint32_t w = llvm::support::endian::read32le(code.data());
+  // LDR (literal), general and SIMD&FP: opc 011 V 00 imm19 Rt.
+  if ((w & 0x3b000000) != 0x18000000 ||
+      pc + uint64_t(llvm::SignExtend64<19>((w >> 5) & 0x7ffff) * 4) != addr)
+    return {};
+  llvm::ArrayRef<uint8_t> bytes =
+      codeTableBytes(image, writesOn(ld.getMem()), addr, size);
+  if (llvm::all_of(bytes, [](uint8_t b) { return b == 0; }))
+    return {};
+  return bytes;
 }

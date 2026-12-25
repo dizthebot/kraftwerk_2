@@ -9,6 +9,7 @@
 #ifndef KRAFTWERK_TARGET_X86_IMAGEMEMORY_H
 #define KRAFTWERK_TARGET_X86_IMAGEMEMORY_H
 
+#include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
 #include "mlir/IR/Value.h"
@@ -48,6 +49,25 @@ ChainWrites writesOn(mlir::Value mem);
 llvm::ArrayRef<uint8_t> imageBytes(const BinaryImage &image,
                                    const ChainWrites *writes, uint64_t addr,
                                    size_t size);
+
+/// Firmware maps code readable, writable and executable, so its literal
+/// pools and jump tables are not read-only data. The next two read them on
+/// AArch64 images that do not change protections, unless a store on the
+/// load's chain to a known address writes there; empty otherwise.
+///
+/// The literal pool slot `ld` reads: the instruction at the load's location
+/// must be an LDR (literal) of `addr` (a global in the same segment, reached
+/// by adrp + ldr, can change). A zero slot is one that is filled in later.
+llvm::ArrayRef<uint8_t> literalPoolBytes(const BinaryImage &image,
+                                         mach::LoadOp ld, uint64_t addr,
+                                         size_t size);
+/// An entry of a jump table: an address in executable memory, or an offset
+/// (narrower than an address) in any (some firmware maps its constants
+/// writable too). Nothing says that the table is constant: good for jump
+/// targets that keep the unresolved default.
+llvm::ArrayRef<uint8_t> codeTableBytes(const BinaryImage &image,
+                                       const ChainWrites &writes,
+                                       uint64_t addr, size_t size);
 
 } // namespace kraftwerk::x86
 

@@ -303,6 +303,7 @@ def : Sem<["LDRAAwriteback", "LDRABwriteback"],
 def : Sem<["BRK", "UDF", "HLT"], [(trap)]>;
 def : Sem<["MRS"], [(set (op 0), (mrs 1))]>;
 def : Sem<["MSR"], [(msr 0, (op 1))]>;
+def : Sem<["MSRpstateImm1", "MSRpstateImm4"], [(msrimm 1)]>;
 
 //===--- FP/SIMD moves and the popcount idiom ------------------------------===//
 

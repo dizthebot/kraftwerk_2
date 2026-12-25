@@ -46,6 +46,7 @@ def nzcv    : StmtOp<"nzcv">;     // (nzcv FOP, args...): N Z C V
 def ccmp    : StmtOp<"ccmp">;     // (ccmp COND, FOP, A, B, N): else imm N
 def setnzcv : StmtOp<"setNZCV">;  // (setnzcv V): low 4 bits, N = bit 3
 def msr     : StmtOp<"msr">;      // (msr N, V)
+def msrimm  : StmtOp<"msrImm">;   // (msrimm N): PSTATE field, imm N
 
 def X0 : Reg<"X0">; def X1 : Reg<"X1">; def X2 : Reg<"X2">;
 def X8 : Reg<"X8">; def X16 : Reg<"X16">; def X17 : Reg<"X17">;

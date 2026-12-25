@@ -1061,7 +1061,12 @@ int kraftwerk::runA64Forms(mlir::MLIRContext &ctx, const A64Options &o) {
       auto j = liftAndJit(ctx, formImage, kAt, "form", o);
       if (!j) {
         std::string why = toString(j.takeError());
-        if (StringRef(why).contains("not modelled")) {
+        // System registers and maintenance call the environment
+        // (__kraftwerk_a64_mrs_*, ...), which has no body here.
+        bool system = name == "MRS" || name == "SYSxt" ||
+                      StringRef(name).starts_with("MSR");
+        if (StringRef(why).contains("not modelled") ||
+            (system && StringRef(why).contains("materialize symbols"))) {
           ++skippedForms; // e.g. system registers
           continue;
         }

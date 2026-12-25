@@ -1248,6 +1248,8 @@ struct FoldImageLoadsPass
             fromWritable = !bytes.empty();
           }
           if (bytes.empty())
+            bytes = x86::literalPoolBytes(image, ld, a, w / 8);
+          if (bytes.empty())
             continue;
           APInt v(w, 0);
           for (unsigned i = 0; i < w / 8; ++i)

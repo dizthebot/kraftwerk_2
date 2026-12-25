@@ -349,16 +349,49 @@ private:
     return r;
   }
 
+  /// `v` as the low `bits` bits of another value, zero-extended: through
+  /// zero extensions, truncations and masks (`and x8, x10, #0xffffffff`).
+  static std::pair<Value, unsigned> lowBitsOf(Value v) {
+    unsigned bits = v.getType().getIntOrFloatBitWidth();
+    for (unsigned depth = 0; depth < 8; ++depth) {
+      APInt m;
+      if (auto e = v.getDefiningOp<arith::ExtUIOp>())
+        v = e.getIn();
+      else if (auto t = v.getDefiningOp<arith::TruncIOp>())
+        v = t.getIn();
+      else if (auto s = v.getDefiningOp<mach::SliceOp>();
+               s && s.getOffset() == 0)
+        v = s.getInput();
+      else if (auto a = v.getDefiningOp<arith::AndIOp>();
+               a && matchPattern(a.getRhs(), m_ConstantInt(&m)) && m.isMask()) {
+        bits = std::min(bits, m.countr_one());
+        v = a.getLhs();
+      } else
+        break;
+      bits = std::min(bits, v.getType().getIntOrFloatBitWidth());
+    }
+    return {v, bits};
+  }
+
   /// Values of `v` allowed on the edge where `cond` is `taken`, given that
   /// `v` is already known to lie in `cur`.
   ConstantRange edgeRegion(Value cond, Value v, bool taken,
-                           const ConstantRange &cur) {
+                           const ConstantRange &cur, unsigned depth = 0) {
     unsigned w = cur.getBitWidth();
     auto full = ConstantRange::getFull(w);
     // not(c) is xori(c, true).
     if (auto x = cond.getDefiningOp<arith::XOrIOp>())
       if (auto k = constOf(x.getRhs()); k && (*k & 1))
-        return edgeRegion(x.getLhs(), v, !taken, cur);
+        return edgeRegion(x.getLhs(), v, !taken, cur, depth);
+    // Conditions of two flags (b.hi: neither lower nor equal): both hold, or
+    // one of them does.
+    Operation *two = cond.getDefiningOp();
+    if (isa_and_present<arith::OrIOp, arith::AndIOp>(two) && depth < 8) {
+      ConstantRange a = edgeRegion(two->getOperand(0), v, taken, cur, depth + 1);
+      ConstantRange b = edgeRegion(two->getOperand(1), v, taken, cur, depth + 1);
+      return isa<arith::AndIOp>(two) == taken ? a.intersectWith(b)
+                                              : a.unionWith(b);
+    }
     auto cmp = cond.getDefiningOp<arith::CmpIOp>();
     if (!cmp)
       return full;
@@ -381,8 +414,31 @@ private:
         in = sl.getInput();
       else if (auto tr = side.getDefiningOp<arith::TruncIOp>())
         in = tr.getIn();
-      if (in != v || cur.getUnsignedMax().getActiveBits() > sw)
-        return full;
+      // The check is on v plus a constant (sub x10, x21, #128; cmp x10, #188)
+      // while the address was folded to use v itself.
+      if (sw == w && stripOffset(side) == stripOffset(v)) {
+        if (!taken)
+          pred = llvm::CmpInst::getInversePredicate(pred);
+        return ConstantRange::makeAllowedICmpRegion(
+                   pred, ConstantRange(APInt(sw, uint64_t(*k), /*isSigned=*/true)))
+            .subtract(APInt(w, uint64_t(offsetOf(side) - offsetOf(v)),
+                            /*isSigned=*/true, /*implicitTrunc=*/true));
+      }
+      if (in != v || cur.getUnsignedMax().getActiveBits() > sw) {
+        // Or both are the same low bits of one value.
+        auto [sv, sbits] = lowBitsOf(side);
+        auto [vv, vbits] = lowBitsOf(v);
+        if (sv != vv || sbits != vbits)
+          return full;
+        if (!taken)
+          pred = llvm::CmpInst::getInversePredicate(pred);
+        ConstantRange r = ConstantRange::makeAllowedICmpRegion(
+            pred, ConstantRange(APInt(sw, uint64_t(*k), /*isSigned=*/true)));
+        if (sbits < sw)
+          r = r.intersectWith(ConstantRange(
+              APInt::getZero(sw), APInt::getOneBitSet(sw, sbits)));
+        return r.zextOrTrunc(w);
+      }
       lowBits = true;
     }
     if (!taken)
@@ -556,6 +612,9 @@ public:
   /// pointers not derived from sp (assumed not to hit the slot): good for
   /// targets, not for a complete set.
   bool isApprox(Value v) const { return approxKnown.count(v); }
+  /// The load of the target's own jump table entry, narrower than an address
+  /// (an offset): such a table is constant even where code is writable.
+  void setOffsetTable(Value load) { offsetTable = load; }
 
   std::optional<std::vector<APInt>> of(Value v) {
     if (failedOnce.count(v))
@@ -1148,6 +1207,7 @@ private:
   unsigned maxValues;
   bool partial;
   int spIdx = -1;
+  Value offsetTable;
   llvm::DenseMap<Value, SmallVector<Value, 4>> stackSrc;
   llvm::DenseSet<Value> approxLoads, approxKnown;
   llvm::DenseMap<Value, std::optional<int64_t>> spOffsetMemo;
@@ -1643,6 +1703,14 @@ public:
             writes = &writesFor(ld.getMem());
           bytes = imageBytes(image, writes, addr, w / 8);
         }
+        // A table in writable code (firmware). Trusted to be constant only
+        // as the offset table the jump itself reads.
+        if (bytes.empty() && w % 8 == 0 && image.isExecutable(addr) &&
+            get(ld.getAddr()).size() > 1) {
+          bytes = codeTableBytes(image, writesFor(ld.getMem()), addr, w / 8);
+          if (!bytes.empty() && x != offsetTable)
+            approxLoads.insert(x);
+        }
         if ((bytes.size() != w / 8 || w % 8) && partial)
           continue;
         if (bytes.size() != w / 8 || w % 8)
@@ -1753,6 +1821,28 @@ public:
       if (image.isExecutable(uint64_t(*k)))
         return {uint64_t(*k)};
       return {};
+    }
+    if (vs) {
+      // base + ext(load32(table)) << k: the offset table of this jump.
+      Value e = target, table;
+      if (auto add = e.getDefiningOp<arith::AddIOp>())
+        e = uniqueConstant(add.getRhs())   ? add.getLhs()
+            : uniqueConstant(add.getLhs()) ? add.getRhs()
+                                           : Value();
+      for (unsigned d = 0; e && d < 8; ++d) {
+        Operation *op = e.getDefiningOp();
+        if (auto ld = dyn_cast_or_null<mach::LoadOp>(op)) {
+          if (ld.getType().getIntOrFloatBitWidth() < 64)
+            table = e;
+          break;
+        }
+        if (!op || !(isa<arith::ExtSIOp, arith::ExtUIOp>(op) ||
+                     (isa<arith::ShLIOp, arith::MulIOp>(op) &&
+                      constOf(op->getOperand(1)))))
+          break;
+        e = op->getOperand(0);
+      }
+      vs->setOffsetTable(table);
     }
     // The exact set (a dispatcher over constant states and read-only
     // tables): complete when every value is code.
@@ -1870,7 +1960,25 @@ public:
       return e.getZExtValue();
     };
     Affine a;
-    if (!decompose(ld.getAddr(), 1, a) || a.terms.size() != 1)
+    if (!decompose(ld.getAddr(), 1, a))
+      return {};
+    // One slot in writable code (adr x16, slot; ldr x16, [x16]; br x16):
+    // where it leads now. It may change, so the jump keeps its default.
+    if (a.terms.empty()) {
+      ArrayRef<uint8_t> bytes =
+          codeTableBytes(image, writesOn(ld.getMem()), uint64_t(a.c), ew / 8);
+      if (bytes.empty())
+        return {};
+      APInt e(ew, 0);
+      for (unsigned j = 0; j < ew / 8; ++j)
+        e.insertBits(APInt(8, bytes[j]), 8 * j);
+      auto off = through(e);
+      uint64_t t = off ? (uint64_t(base) + *off) & ~clearLow : 0;
+      if (!off || t % 4 || !image.isExecutable(t))
+        return {};
+      return {t};
+    }
+    if (a.terms.size() != 1)
       return {};
     Value idx = a.terms[0].first;
     int64_t scale = a.terms[0].second;
@@ -1885,6 +1993,11 @@ public:
           writes = writesOn(ld.getMem());
         bytes = imageBytes(image, &*writes, addr, ew / 8);
       }
+      if (bytes.empty()) {
+        if (!writes)
+          writes = writesOn(ld.getMem());
+        bytes = codeTableBytes(image, *writes, addr, ew / 8);
+      }
       if (bytes.empty())
         return std::nullopt;
       uint64_t e = 0;
@@ -1895,6 +2008,11 @@ public:
         return std::nullopt;
       return (uint64_t(base) + *off) & ~clearLow;
     };
+    // Data next to code counts as executable too (firmware's one segment).
+    auto isCode = [&](uint64_t t) {
+      return image.isExecutable(t) &&
+             (image.arch() != BinaryImage::Arch::AArch64 || t % 4 == 0);
+    };
     ConstantRange r = ra.rangeAt(idx, at);
     std::vector<uint64_t> out;
     // A table is contiguous and does not reach into the next known
@@ -1902,16 +2020,19 @@ public:
     // wider than the table (a proven but loose bound) ends at the first
     // entry that is not a code address. Cases only say "if the target is
     // X, continue at X", so dropping some keeps the lift exact.
+    bool bounded = !r.isFullSet() && !r.isWrappedSet() && !r.isEmptySet() &&
+                   !(r.getUnsignedMax() - r.getUnsignedMin())
+                        .ugt(opts.maxTableEntries);
+    // The first entry (an index checked as `x - 128` starts at 128).
+    uint64_t first = uint64_t(a.c);
+    if (bounded)
+      first += r.getUnsignedMin().getZExtValue() * uint64_t(scale);
     const std::vector<uint64_t> &starts = image.functions();
-    auto nextStart = std::upper_bound(starts.begin(), starts.end(),
-                                      uint64_t(a.c));
+    auto nextStart = std::upper_bound(starts.begin(), starts.end(), first);
     uint64_t limit = nextStart == starts.end() ? ~0ull : *nextStart;
     auto inTable = [&](uint64_t i) {
       return uint64_t(a.c) + i * uint64_t(scale) + ew / 8 <= limit;
     };
-    bool bounded = !r.isFullSet() && !r.isWrappedSet() && !r.isEmptySet() &&
-                   !(r.getUnsignedMax() - r.getUnsignedMin())
-                        .ugt(opts.maxTableEntries);
     if (bounded) {
       uint64_t lo = r.getUnsignedMin().getZExtValue();
       uint64_t hi = r.getUnsignedMax().getZExtValue();
@@ -1919,7 +2040,7 @@ public:
         auto t = tableEntry(i);
         if (!t && i == lo)
           return {}; // not a constant table
-        if (!t || !image.isExecutable(*t))
+        if (!t || !isCode(*t))
           break;
         if (!llvm::is_contained(out, *t))
           out.push_back(*t);
@@ -1934,7 +2055,7 @@ public:
       static bool noScan = getenv("KRAFTWERK_NO_TABLE_SCAN");
       for (uint64_t i = 0; !noScan && i < opts.maxScannedEntries && inTable(i); ++i) {
         auto t = tableEntry(i);
-        if (!t || !image.isExecutable(*t) ||
+        if (!t || !isCode(*t) ||
             (*t > jmp ? *t - jmp : jmp - *t) > opts.scanDistance)
           break;
         if (!llvm::is_contained(out, *t))

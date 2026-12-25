@@ -499,6 +499,18 @@ static constexpr unsigned sysreg(unsigned op0, unsigned op1, unsigned crn,
   return (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
 }
 
+/// The first operand (msr) or last one (mrs) of the instruction's text as part
+/// of a C name: `TPIDR_EL2` -> `tpidr_el2`, `S3_4_C15_C0_1` likewise.
+std::string SemBuilder::sysName(bool last) {
+  std::string text = dec.print(*inst, curPc);
+  llvm::StringRef t = llvm::StringRef(text).split(' ').second;
+  t = (last ? t.rsplit(',').second : t.split(',').first).trim();
+  std::string out;
+  for (char c : t)
+    out += llvm::isAlnum(c) ? llvm::toLower(c) : '_';
+  return out;
+}
+
 Value SemBuilder::mrs(unsigned i) {
   unsigned r = unsigned(rawImm(i));
   switch (r) {
@@ -514,9 +526,16 @@ Value SemBuilder::mrs(unsigned i) {
                                   ValueRange{});
   case sysreg(3, 3, 0, 0, 7): // DCZID_EL0: 64-byte blocks (DC ZVA)
     return cst(4, 64);
-  default:
+  case sysreg(3, 3, 2, 4, 0): // RNDR, RNDRRS: also set NZCV
+  case sysreg(3, 3, 2, 4, 1):
     fail("system register not modelled");
     return cst(0, 64);
+  default:
+    // The processor's configuration and exception state (firmware, kernels):
+    // a value from the environment, never folded with another read.
+    return mach::OpaqueOp::create(b, loc, b.getI64Type(),
+                                  "a64_mrs_" + sysName(/*last=*/true),
+                                  ValueRange{});
   }
 }
 
@@ -531,9 +550,22 @@ void SemBuilder::msr(unsigned i, Value v) {
     return;
   case sysreg(3, 3, 4, 4, 0): // FPCR: dropped (default mode assumed)
     return;
+  case sysreg(3, 0, 4, 2, 0): // SPSel: another stack pointer
+    return fail("system register not modelled");
   default:
-    fail("system register not modelled");
+    // Visible as a call. Address translation is assumed to keep the code
+    // and data of the function where they are.
+    mach::OpaqueOp::create(b, loc, b.getI64Type(),
+                           "a64_msr_" + sysName(/*last=*/false), v);
   }
+}
+
+void SemBuilder::msrImm(unsigned i) {
+  std::string name = sysName(/*last=*/false);
+  if (name == "spsel") // another stack pointer
+    return fail("system register not modelled");
+  mach::OpaqueOp::create(b, loc, b.getI64Type(), "a64_msr_" + name,
+                         ValueRange{cst(rawImm(i), 64)});
 }
 
 //===----------------------------------------------------------------------===//
@@ -707,7 +739,23 @@ void SemBuilder::sys(unsigned i) {
         op2 == 1) ||
        (crm == 5 && op2 == 1)))
     return;
-  fail("system instruction not modelled");
+  // The other dc z*/g* by address zero memory or set tags.
+  if (op1 == 3 && crn == 7 && crm == 4)
+    return fail("system instruction not modelled");
+  // TLB and cache maintenance, address translation (result in PAR_EL1): no
+  // effect on registers or on the data, but visible.
+  std::string text = dec.print(*inst, curPc);
+  auto [mn, rest] = llvm::StringRef(text).split(' ');
+  std::string kind = "a64_sys_" + mn.str() + "_";
+  if (mn == "sys")
+    kind += std::to_string(op1) + "_" + std::to_string(crn) + "_" +
+            std::to_string(crm) + "_" + std::to_string(op2);
+  else
+    kind += sysName(/*last=*/false);
+  SmallVector<Value> args;
+  if (mcop(i + 4).isReg() && dec.reg(mcop(i + 4).getReg()).kind != RegRef::ZR)
+    args.push_back(op(i + 4));
+  mach::OpaqueOp::create(b, loc, b.getI64Type(), kind, args);
 }
 
 //===----------------------------------------------------------------------===//

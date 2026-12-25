@@ -135,9 +135,13 @@ public:
   Value cls(Value a);
   /// Byte reversal within each `lw`-bit lane (rev16, rev32).
   Value revLanes(unsigned lw, Value a);
-  /// The value of a system register read (mrs); null if not modelled.
+  /// System register read and write (mrs, msr). Registers without a model
+  /// are mach.opaque `a64_mrs_<reg>()` and `a64_msr_<reg>(v)`; those that
+  /// change other state (SPSel, RNDR) are refused.
   Value mrs(unsigned i);
   void msr(unsigned i, Value v);
+  /// msr of a PSTATE field (daifset, pan, ...) with immediate i.
+  void msrImm(unsigned i);
 
   //===--- Floating point (FPCR = 0: round to nearest even, no flush, ---===//
   //===--- NaNs propagated) ---------------------------------------------===//
@@ -230,11 +234,13 @@ public:
   /// x0 = syscall(x8; x0-x5), memory may change, other registers kept.
   void svc(unsigned i);
   /// sys (dc/ic): dc zva zeroes its 64-byte block; user-level cache
-  /// maintenance is a no-op; anything else is refused. Operands i..i+3 are
-  /// op1, CRn, CRm, op2, i+4 the register.
+  /// maintenance is a no-op; other maintenance (tlbi, at, privileged dc) is
+  /// mach.opaque `a64_sys_<name>`. Operands i..i+3 are op1, CRn, CRm, op2,
+  /// i+4 the register.
   void sys(unsigned i);
 
 private:
+  std::string sysName(bool last);
   const llvm::MCOperand &mcop(unsigned i);
   int64_t rawImm(unsigned i);
   Value readReg(const RegRef &r);
