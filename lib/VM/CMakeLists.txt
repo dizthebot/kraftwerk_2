@@ -1,4 +1,5 @@
 add_mlir_library(KraftwerkVM
+  CaseSplit.cpp
   Devirtualize.cpp
 
   ADDITIONAL_HEADER_DIRS

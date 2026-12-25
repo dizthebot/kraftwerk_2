@@ -59,8 +59,10 @@ struct ResolveOptions {
   std::function<std::optional<uint64_t>(
       mlir::Value, llvm::ArrayRef<std::pair<mlir::Value, bool>>, unsigned)>
       proveConstantValueUnder;
-  /// proveConstantValue with up to the given number of inputs.
-  std::function<std::optional<uint64_t>(mlir::Value, unsigned maxLeaves)>
+  /// proveConstantValue with up to the given numbers of inputs and operations
+  /// (0: the usual).
+  std::function<std::optional<uint64_t>(mlir::Value, unsigned maxLeaves,
+                                        unsigned maxOps)>
       proveConstantValueWide;
   /// MBA simplification before stack promotion in each iteration (an
   /// encoded stack address `(a ^ b) + 2 * (a & b)` is `a + b`, which the

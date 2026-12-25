@@ -975,7 +975,8 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
 
 namespace {
 std::optional<uint64_t> proveConstantValueWith(Value val, unsigned lowBits,
-                                               unsigned maxLeaves);
+                                               unsigned maxLeaves,
+                                               unsigned most = 0);
 } // namespace
 
 std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
@@ -988,13 +989,15 @@ std::optional<uint64_t> kraftwerk::mba::proveConstantValue(Value val,
 }
 
 std::optional<uint64_t>
-kraftwerk::mba::proveConstantValueWide(Value val, unsigned maxLeaves) {
-  return proveConstantValueWith(val, 0, maxLeaves);
+kraftwerk::mba::proveConstantValueWide(Value val, unsigned maxLeaves,
+                                       unsigned maxOps) {
+  return proveConstantValueWith(val, 0, maxLeaves, maxOps);
 }
 
 namespace {
 std::optional<uint64_t> proveConstantValueWith(Value val, unsigned lowBits,
-                                               unsigned maxLeaves) {
+                                               unsigned maxLeaves,
+                                               unsigned most) {
   unsigned w = widthOf(val);
   if (!w || w > 64)
     return std::nullopt;
@@ -1005,7 +1008,7 @@ std::optional<uint64_t> proveConstantValueWith(Value val, unsigned lowBits,
   static unsigned maxOps = getenv("KRAFTWERK_PROVE_CONST_OPS")
                                ? unsigned(atoi(getenv("KRAFTWERK_PROVE_CONST_OPS")))
                                : 2000;
-  if (!build(val, c, maxOps, maxLeaves))
+  if (!build(val, c, most ? most : maxOps, maxLeaves))
     return std::nullopt;
   if (c.ops.empty())
     return std::nullopt;

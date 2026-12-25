@@ -74,9 +74,11 @@ std::optional<bool> proveConstantCondition(mlir::Value cond);
 /// Z3. Returns that constant (zero-extended), or nullopt if not proven.
 std::optional<uint64_t> proveConstantValue(mlir::Value val,
                                            unsigned lowBits = 0);
-/// proveConstantValue with up to `maxLeaves` inputs instead of the usual 12.
+/// proveConstantValue with up to `maxLeaves` inputs instead of the usual 12,
+/// and `maxOps` operations (0: the usual 2000).
 std::optional<uint64_t> proveConstantValueWide(mlir::Value val,
-                                               unsigned maxLeaves);
+                                               unsigned maxLeaves,
+                                               unsigned maxOps = 0);
 
 /// The value of `val` on a path where every fact (as for
 /// proveConditionUnder) holds, if it is one constant there: read from one
