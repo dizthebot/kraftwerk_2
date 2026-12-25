@@ -71,10 +71,16 @@ std::string escapeText(llvm::StringRef s) {
 uint64_t argAddr(ToolContext &ctx, const json::Object &a, llvm::StringRef key,
                  std::optional<uint64_t> def = std::nullopt) {
   const json::Value *v = a.get(key);
+  // Many tools take the target under `addr`, but `lift` also accepts `name`;
+  // callers reach for `name` on the others too. Resolve it rather than fail
+  // with a terse "missing argument 'addr'".
+  if (!v && key == "addr")
+    v = a.get("name");
   if (!v) {
     if (def)
       return *def;
-    throw ToolError{"missing argument '" + key.str() + "'"};
+    throw ToolError{"missing argument '" + key.str() +
+                    "' (an address, 0x-hex, or a function/symbol name)"};
   }
   if (auto n = v->getAsUINT64())
     return *n;
@@ -610,19 +616,41 @@ std::vector<Tool> makeTools() {
 
   t.push_back({"search_strings",
                "Search printable strings (ASCII and UTF-16) in the image by "
-               "case-insensitive regular expression.",
-               schema({{"pattern", prop("string", "regular expression")},
+               "regular expression. The dialect is LLVM's (POSIX extended): "
+               "alternation a|b, groups, classes [..], quantifiers * + ? {m,n} "
+               "(all greedy), anchors ^ $. No inline flags like (?i), no "
+               "look-around, no non-greedy *?. Case-insensitive by default "
+               "(pass case_sensitive true for exact case); a leading (?i) is "
+               "accepted and ignored.",
+               schema({{"pattern", prop("string", "regular expression (LLVM/POSIX extended)")},
+                       {"case_sensitive", prop("boolean", "match case exactly (default false)")},
                        {"limit", prop("integer", "default 50")}},
                       {"pattern"}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string pattern = argStr(a, "pattern");
                  if (pattern.empty())
                    throw ToolError{"pattern is required (got empty); the arg "
-                                   "key is 'pattern', a case-insensitive regex"};
-                 llvm::Regex re(pattern, llvm::Regex::IgnoreCase);
+                                   "key is 'pattern', an LLVM/POSIX-extended regex"};
+                 // A leading inline-flag group (e.g. (?i)) is not supported by
+                 // LLVM's regex and is redundant here (case-insensitive by
+                 // default); accept and drop it rather than reject the search.
+                 {
+                   llvm::StringRef p = pattern;
+                   if (p.consume_front("(?")) {
+                     size_t close = p.find(')');
+                     if (close != llvm::StringRef::npos &&
+                         p.take_front(close).find_first_not_of("imsxU") == llvm::StringRef::npos)
+                       pattern = p.drop_front(close + 1).str();
+                   }
+                 }
+                 bool cs = argBool(a, "case_sensitive", false);
+                 llvm::Regex re(pattern, cs ? llvm::Regex::NoFlags
+                                            : llvm::Regex::IgnoreCase);
                  std::string err;
                  if (!re.isValid(err))
-                   throw ToolError{"bad pattern: " + err};
+                   throw ToolError{"bad pattern: " + err +
+                                   " (LLVM/POSIX-extended regex: no (?i) inline "
+                                   "flags, look-around, or non-greedy *?)"};
                  int64_t lim = argInt(a, "limit", 50);
                  std::string out;
                  llvm::raw_string_ostream os(out);

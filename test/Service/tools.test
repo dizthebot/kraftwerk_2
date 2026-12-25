@@ -10,6 +10,21 @@
 # The callee's five arguments: four registers and a stack slot.
 # LIFT: call i64 @five_args(i64 {{.*}}, i64 {{.*}}, i64 {{.*}}, i64 {{.*}}, i64 {{.*}})
 
+# function_info (like other addr tools) accepts a `name`, not only `addr`, so a
+# sub_/symbol name does not fail with a terse "missing argument 'addr'".
+# RUN: kraftwerk-server %t.exe --tool=function_info --tool-args='{"name":"calls_five"}' | FileCheck %s --check-prefix=BYNAME
+# BYNAME: function calls_five at 0x
+# RUN: kraftwerk-server %t.exe --tool=function_info --tool-args='{}' | FileCheck %s --check-prefix=NOADDR
+# NOADDR: missing argument 'addr' (an address, 0x-hex, or a function/symbol name)
+
+# search_strings tolerates a redundant leading (?i) (it is case-insensitive by
+# default) rather than rejecting it, accepts case_sensitive, and names the
+# dialect when a pattern is rejected.
+# RUN: kraftwerk-server %t.exe --tool=search_strings --tool-args='{"pattern":"(?i)."}' | FileCheck %s --check-prefix=INLINEFLAG
+# INLINEFLAG: matches
+# RUN: kraftwerk-server %t.exe --tool=search_strings --tool-args='{"pattern":"(stage"}' | FileCheck %s --check-prefix=BADRE
+# BADRE: no (?i) inline flags, look-around, or non-greedy
+
 # helper(2) + 3 * helper(3) = 14 + 63
 # RUN: kraftwerk-server %t.exe --tool=emulate --tool-args='{"addr":"caller","args":["2","3"]}' | FileCheck %s --check-prefix=EMU
 # EMU: stop: the entry point returned

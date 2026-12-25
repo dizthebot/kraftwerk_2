@@ -1,0 +1,14 @@
+# An indirect call (through a function pointer) keeps its arguments even when a
+# leading argument register reads as poison: here a second call clobbers the
+# argument registers without defining x0, so x0 is unset at the call while
+# x1..x3 hold real arguments (a stack buffer and a length). A lifter that
+# stopped at the first unset register dropped every argument, printing
+# `(*(... (*)(void))ret)()`; the argument data flow (which buffer, what length)
+# was lost. The fix keeps the arguments through the last set register.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/indirect-call-args.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"invoke","view":"c"}' | FileCheck %s
+# The buffer and length are set up, then passed to the indirect call.
+# CHECK: = (*(uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))ret)({{.*}}, 0, buf_10, 1);
+# CHECK-NOT: (*(uint64_t (*)(void))ret)()

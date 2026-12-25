@@ -5487,10 +5487,41 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       }
       size_t intEnd = intArgs.size();
       if (liveFp.empty()) {
+        // Leading argument registers clobbered to poison by an earlier call do
+        // not prove a short argument list: if a later register is set, C's
+        // no-gap rule makes the clobbered ones arguments too. For an indirect
+        // call (through a function pointer, whose arity is unknown) skip a
+        // leading run of unset registers before the no-gap truncation, so real
+        // arguments are not lost when an earlier register reads as poison --
+        // e.g. a vtable-style call whose object in x0 came from a prior call.
+        size_t start = 0;
+        if (!llvm::isa<llvm::ConstantInt>(target)) {
+          // Only skip the leading run when there is a genuine argument after it
+          // -- a set register that is neither the call target itself nor the
+          // base the pointer was loaded from. Otherwise a call with no real
+          // arguments (where the only set register is the saved target) keeps
+          // its empty argument list.
+          auto realArg = [&](llvm::Value *v) {
+            return !unset(v) && v != target && !(targetBase && v == targetBase);
+          };
+          bool hasRealArg = false;
+          for (size_t j = 0; j < intArgs.size(); ++j)
+            if (realArg(state(intArgs[j]))) {
+              hasRealArg = true;
+              break;
+            }
+          if (hasRealArg)
+            while (start + 1 < intArgs.size() && unset(state(intArgs[start])))
+              ++start;
+        }
         // No argument after one that is unset (C passes no gaps).
-        for (size_t j = 0; j < intEnd; ++j)
-          if (unset(state(intArgs[j])))
+        for (size_t j = start; j < intEnd; ++j)
+          if (unset(state(intArgs[j]))) {
             intEnd = j;
+            break;
+          }
+        if (intEnd <= start)
+          intEnd = 0; // no set register past the leading run: no arguments
         while (intEnd > 0) {
           llvm::Value *v = state(intArgs[intEnd - 1]);
           if (unset(v) || (targetBase && v == targetBase) ||
