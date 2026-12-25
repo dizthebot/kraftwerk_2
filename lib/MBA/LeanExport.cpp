@@ -1,3 +1,4 @@
+#include "kraftwerk/Support/CompilerBuiltins.h"
 //===- LeanExport.cpp - Z3 proof steps as Lean theorems ---------------------===//
 //
 // Z3 terms map one to one onto Lean 4 core BitVec/Bool functions, with the

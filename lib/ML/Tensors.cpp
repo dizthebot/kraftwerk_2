@@ -1,3 +1,4 @@
+#include "kraftwerk/Support/CompilerBuiltins.h"
 //===- Tensors.cpp - Tensors of a model file and their statistics ---------===//
 
 #include "kraftwerk/ML/Tensors.h"

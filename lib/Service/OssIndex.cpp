@@ -1,3 +1,4 @@
+#include "kraftwerk/Support/CompilerBuiltins.h"
 //===- OssIndex.cpp - Local multi-version OSS function & CVE index --------===//
 //
 // Kraftwerk™ © 2026 Peter Garba

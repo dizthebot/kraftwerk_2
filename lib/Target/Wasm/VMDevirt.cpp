@@ -1,3 +1,4 @@
+#include "kraftwerk/Support/CompilerBuiltins.h"
 //===- VMDevirt.cpp - WebAssembly VM devirtualization ---------------------===//
 
 #include "kraftwerk/Target/Wasm/VMDevirt.h"

@@ -1,3 +1,4 @@
+#include "kraftwerk/Support/CompilerBuiltins.h"
 //===- Interpreter.cpp - Sandboxed WebAssembly interpreter ----------------===//
 
 #include "kraftwerk/Wasm/Interpreter.h"

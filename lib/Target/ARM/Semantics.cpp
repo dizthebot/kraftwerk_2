@@ -1,3 +1,4 @@
+#include "kraftwerk/Support/CompilerBuiltins.h"
 //===- Semantics.cpp - ARMv7 instruction semantics ------------------------===//
 //
 // Integer A32/T32 semantics on the MC operands. Operand roles come from the
