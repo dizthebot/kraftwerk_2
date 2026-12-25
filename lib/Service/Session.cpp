@@ -2126,10 +2126,12 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
       // An AArch64 literal pool a load earlier in this listing pointed at:
       // its bytes are data, not instructions (read as 8-byte pointers, so
       // the names they reference show; a 4-byte slot as a word).
-      if (auto it = litPool.find(a);
-          it != litPool.end() && !userItemIn(a, a + it->second)) {
+      if (auto it = litPool.find(a); it != litPool.end() && avail >= 4 &&
+                                     !userItemIn(a, a + it->second)) {
         unsigned w = it->second;
+        bool emitted = false;
         while (w >= 4 && avail >= 4 && out.size() < count) {
+          emitted = true;
           unsigned unit = w >= 8 && avail >= 8 && a % 8 == 0 ? 8 : 4;
           Insn d;
           d.addr = a;
@@ -2149,7 +2151,10 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
           avail -= unit;
           w -= unit;
         }
-        continue;
+        if (emitted)
+          continue;
+        // Could not emit (slot cut off by the segment end or `stop`): fall
+        // through and let the normal decode advance past `a`.
       }
       Insn in = disasm.decode(*img, a);
       if (img->arch() == BinaryImage::Arch::AArch64)
