@@ -16,6 +16,7 @@
 #include "llvm/MC/MCInst.h"
 #endif
 
+#include "llvm/ADT/Twine.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -23,6 +24,7 @@
 #include <array>
 #include <cstring>
 #include <deque>
+#include <map>
 
 using namespace kraftwerk;
 using namespace kraftwerk::service;
@@ -528,13 +530,75 @@ Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
   return out;
 }
 
+unsigned Disassembler::literalPoolWidth(const Insn &in) {
+  // `adr`/`adrp`/`prfm` also set memRef but point elsewhere, so the mnemonic
+  // distinguishes a literal load.
+  if (!in.memRef || (in.mnemonic != "ldr" && in.mnemonic != "ldrsw"))
+    return 0;
+  if (in.mnemonic == "ldrsw")
+    return 4;
+  // The destination register's letter gives the width.
+  llvm::StringRef rest = llvm::StringRef(in.text).split(' ').second.ltrim();
+  switch (rest.empty() ? '\0' : rest[0]) {
+  case 'q':
+    return 16;
+  case 'x':
+  case 'd':
+    return 8;
+  case 'w':
+  case 's':
+    return 4;
+  default:
+    return 0;
+  }
+}
+
+namespace {
+
+/// `width` bytes at `addr` as a data line (a literal pool datum).
+Insn a64DataSlot(const BinaryImage &image, uint64_t addr, unsigned width) {
+  Insn out;
+  out.addr = addr;
+  out.kind = Insn::Kind::Data;
+  llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);
+  width = std::min<unsigned>(width, bytes.size());
+  out.length = width;
+  out.bytes.assign(bytes.begin(), bytes.begin() + width);
+  const char *mn = width >= 16 ? ".octa" : width >= 8 ? ".quad" : ".word";
+  out.mnemonic = mn;
+  std::string hex;
+  for (unsigned i = width; i-- > 0;)
+    hex += llvm::formatv("{0:x-2}", bytes[i]).str();
+  out.text = (llvm::Twine(mn) + " 0x" + hex).str();
+  return out;
+}
+
+} // namespace
+
 std::vector<Insn> Disassembler::linear(const BinaryImage &image, uint64_t addr,
                                        unsigned count) const {
+  const bool a64 = image.arch() == BinaryImage::Arch::AArch64;
   std::vector<Insn> out;
+  // Addresses a literal load already pointed at, and the slot's width: shown
+  // as data, not decoded (AArch64 literal pools sit in the code).
+  std::map<uint64_t, unsigned> pool;
   for (unsigned i = 0; i < count; ++i) {
     if (image.bytesAt(addr).empty())
       break;
+    if (auto it = pool.find(addr); a64 && it != pool.end()) {
+      Insn data = a64DataSlot(image, addr, it->second);
+      if (data.length) {
+        addr += data.length;
+        out.push_back(std::move(data));
+        continue;
+      }
+    }
     Insn in = decode(image, addr);
+    if (a64)
+      if (unsigned w = literalPoolWidth(in); w && *in.memRef > addr) {
+        unsigned &have = pool[*in.memRef];
+        have = std::max(have, w);
+      }
     addr += in.length;
     out.push_back(std::move(in));
   }

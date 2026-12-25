@@ -2022,6 +2022,9 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
     return it != userDataTypes.end() && it->first < hi;
   };
   uint64_t a = addr;
+  // AArch64 literal pools: address a load in this listing pointed at -> the
+  // slot's width, shown as data rather than decoded.
+  std::map<uint64_t, unsigned> litPool;
   // In a data section: decoding from a code mark (c) to the end of its flow.
   bool codeRun = false;
   while (out.size() < count && a < stop) {
@@ -2120,7 +2123,39 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count,
       continue;
     }
     if (seg->executable || codeRun) {
+      // An AArch64 literal pool a load earlier in this listing pointed at:
+      // its bytes are data, not instructions (read as 8-byte pointers, so
+      // the names they reference show; a 4-byte slot as a word).
+      if (auto it = litPool.find(a);
+          it != litPool.end() && !userItemIn(a, a + it->second)) {
+        unsigned w = it->second;
+        while (w >= 4 && avail >= 4 && out.size() < count) {
+          unsigned unit = w >= 8 && avail >= 8 && a % 8 == 0 ? 8 : 4;
+          Insn d;
+          d.addr = a;
+          d.kind = Insn::Kind::Data;
+          d.length = unit;
+          uint64_t v = 0;
+          for (unsigned j = 0; j < unit; ++j)
+            v |= uint64_t(p[j]) << (8 * j);
+          d.mnemonic = unit == 8 ? "dq" : "dd";
+          d.text = llvm::formatv("{0} {1:x}", d.mnemonic, v).str();
+          if (unit == 8 && v && segFor(v))
+            d.memRef = v;
+          d.bytes.assign(p, p + unit);
+          out.push_back(std::move(d));
+          a += unit;
+          p += unit;
+          avail -= unit;
+          w -= unit;
+        }
+        continue;
+      }
       Insn in = disasm.decode(*img, a);
+      if (img->arch() == BinaryImage::Arch::AArch64)
+        if (unsigned w = Disassembler::literalPoolWidth(in);
+            w && *in.memRef > a && seg->executable)
+          litPool[*in.memRef] = std::max(litPool[*in.memRef], w);
       // A user item starts inside: it wins (the sweep lines up there).
       if (in.length > 1 && userItemIn(a, a + in.length)) {
         Insn d;

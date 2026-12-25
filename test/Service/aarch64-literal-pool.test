@@ -1,0 +1,19 @@
+# A literal pool embedded in AArch64 code (a vector constant, a pointer and a
+# word loaded PC-relative) is shown as data in the listing, not decoded as
+# instructions (Session::listing / Disassembler::literalPoolWidth).
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,--image-base=0x200000 -Wl,-Ttext=0x201000 %S/../Inputs/aarch64/literal-pool.s -o %t/lit.elf
+# RUN: kraftwerk-server %t/lit.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x201000","count":10}' | FileCheck %s
+#
+# The three loads decode as instructions, the ret ends the function.
+# CHECK: 0x201000 {{.*}}ldr q0,
+# CHECK: 0x201004 {{.*}}ldr x1,
+# CHECK: 0x201008 {{.*}}ldr w2,
+# CHECK: 0x20100c {{.*}}ret
+# The 16-byte vector constant: two little-endian qwords, not instructions.
+# CHECK: 0x201010 dq 0x706050403020100
+# CHECK: 0x201018 dq 0xf0e0d0c0b0a0908
+# The 8-byte pointer slot, then the 4-byte word.
+# CHECK: 0x201020 dq 0xdeadbeefcafef00d
+# CHECK: 0x201028 dd 0x11223344

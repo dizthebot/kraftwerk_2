@@ -65,6 +65,11 @@ public:
   /// of the segment.
   std::vector<Insn> linear(const BinaryImage &image, uint64_t addr,
                            unsigned count) const;
+  /// If `in` is an AArch64 PC-relative literal load (`ldr`/`ldrsw` of a
+  /// label), the width in bytes of the datum it reads from the code (a
+  /// literal pool, which a linear decode would otherwise mistake for
+  /// instructions); 0 otherwise. `in.memRef` is the slot's address.
+  static unsigned literalPoolWidth(const Insn &in);
   /// Instructions reachable from `entry` through fall-through and direct
   /// jumps (calls are not followed, indirect jumps end a path, and jumps to
   /// other known function starts are tail calls). When `detectTags` is true,
