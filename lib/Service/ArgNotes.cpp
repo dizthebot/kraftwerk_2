@@ -105,12 +105,24 @@ std::optional<std::string> argnotes::cString(const BinaryImage &image, uint64_t 
 }
 
 std::optional<std::string> argnotes::autoString(const BinaryImage &image, uint64_t addr, unsigned unit) {
-  if (addr < 0x100 || (unit != 1 && unit != 2) || image.isExecutable(addr))
+  if (addr < 0x100 || (unit != 1 && unit != 2))
     return std::nullopt;
+  // Firmware keeps its strings in the segment of its code. AArch64 only:
+  // there an address that is not a multiple of 4 cannot be an instruction,
+  // and printable instructions up to a NUL are all but impossible (on x86,
+  // `push esi; push 0x402040` is such bytes).
+  size_t minChars = 3;
   for (const auto &sg : image.segments())
     if (addr >= sg.addr && addr < sg.addr + sg.bytes.size()) {
-      if (sg.executable || sg.name == ".reloc" || sg.name == ".pdata")
+      if (sg.name == ".reloc" || sg.name == ".pdata")
         return std::nullopt;
+      if (sg.executable) {
+        if (image.arch() != BinaryImage::Arch::AArch64 ||
+            llvm::binary_search(image.functions(), addr))
+          return std::nullopt;
+        if (addr % 4 == 0)
+          minChars = 5; // more than one instruction
+      }
       break;
     }
   llvm::ArrayRef<uint8_t> b = image.bytesAt(addr);
@@ -120,7 +132,7 @@ std::optional<std::string> argnotes::autoString(const BinaryImage &image, uint64
   for (size_t i = 0; i + unit <= b.size() && out.size() < 512; i += unit) {
     unsigned ch = b[i] | (unit == 2 ? b[i + 1] << 8 : 0);
     if (ch == 0)
-      return out.size() >= 3 ? std::optional<std::string>(std::move(out)) : std::nullopt;
+      return out.size() >= minChars ? std::optional<std::string>(std::move(out)) : std::nullopt;
     if (ch >= 0x80 || (ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r'))
       return std::nullopt;
     out += char(ch);

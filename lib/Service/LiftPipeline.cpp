@@ -3576,6 +3576,13 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
   auto isCode = [&](uint64_t a) {
     if (a < 0x1000 || image.importAt(a))
       return false;
+    // AArch64: data between the code where no instruction can start, or
+    // where a word is `udf` (upper half zero: small numbers, zeros).
+    if (image.arch() == BinaryImage::Arch::AArch64) {
+      llvm::ArrayRef<uint8_t> b = image.bytesAt(a);
+      if (a % 4 != 0 || (b.size() >= 4 && b[2] == 0 && b[3] == 0))
+        return false;
+    }
     for (const BinaryImage::Segment &sg : image.segments())
       if (a >= sg.addr && a < sg.addr + sg.bytes.size())
         return sg.executable;
@@ -3775,7 +3782,8 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
       }
     }
   // A code address used as a value: stored (a callback in a structure or
-  // on the stack), passed or returned: the function there, `&sub_X`.
+  // on the stack), passed or returned: the function there, `&sub_X`. A
+  // string kept with the code stays a constant (the printer shows its text).
   const unsigned pbits = image.arch() == BinaryImage::Arch::X86_64 ||
                                  image.arch() == BinaryImage::Arch::AArch64 ||
                                  image.arch() == BinaryImage::Arch::RISCV64
@@ -3783,7 +3791,9 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
                              : 32u;
   auto asFunction = [&](llvm::Use &u) {
     auto *k = llvm::dyn_cast<llvm::ConstantInt>(u.get());
-    if (!k || k->getBitWidth() != pbits || !isCode(k->getZExtValue()))
+    if (!k || k->getBitWidth() != pbits || !isCode(k->getZExtValue()) ||
+        argnotes::autoString(image, k->getZExtValue(), 1) ||
+        argnotes::autoString(image, k->getZExtValue(), 2))
       return;
     u.set(llvm::ConstantExpr::getPtrToInt(functionAt(k->getZExtValue(), plain), k->getType()));
     ++named;

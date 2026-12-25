@@ -55,9 +55,10 @@ unsigned charPointer(const TypeLibrary *lib, llvm::StringRef spelling);
 /// The NUL-terminated string at `addr` (`unit` bytes per character, at
 /// most 200) if it is printable ASCII (tabs and newlines too).
 std::optional<std::string> cString(const BinaryImage &image, uint64_t addr, unsigned unit);
-/// Strict string detection for untyped constant addresses: read-only,
-/// non-executable data holding at least 3 printable ASCII characters
-/// followed by NUL (`unit` = 1 narrow, 2 UTF-16LE).
+/// Strict string detection for untyped constant addresses: data holding at
+/// least 3 printable ASCII characters followed by NUL (`unit` = 1 narrow,
+/// 2 UTF-16LE). In an executable segment only on AArch64, where no known
+/// function starts; at least 5 if an instruction could be there (aligned).
 std::optional<std::string> autoString(const BinaryImage &image, uint64_t addr, unsigned unit);
 } // namespace argnotes
 

@@ -1,0 +1,24 @@
+# Strings in the segment of the code (firmware): the address of one prints as
+# its text, not as a function `&sub_X`. An address that is not a multiple of 4
+# is no function either; a real function's address still is.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,--section-start=.fw=0x200000 %S/../Inputs/aarch64/strings-in-code.s -o %t/named.elf
+# RUN: llvm-objcopy --strip-all %t/named.elf %t/fw.elf
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x200000","view":"c"}' | FileCheck %s
+# CHECK: sub_200034("panic: %s")
+# CHECK: sub_200034("64-bit guest vectors")
+# CHECK-NEXT: sub_200034(0x200081)
+# CHECK-NEXT: sub_200034(0x200074)
+# CHECK-NEXT: sub_200034(&sub_200044)
+#
+# The first call of _start is not one of __libc_start_main, the string not main.
+# RUN: kraftwerk-lift %t/fw.elf --list-functions 2>&1 | FileCheck %s --check-prefix=FUNCS
+# FUNCS-NOT: main
+#
+# The same with symbols on the strings.
+# RUN: mkdir %t/named
+# RUN: kraftwerk-server %t/named.elf --project-dir=%t/named --tool=lift --tool-args='{"addr":"0x200000","view":"c"}' | FileCheck %s --check-prefix=NAMED
+# NAMED: logmsg("panic: %s")
+# NAMED: logmsg("64-bit guest vectors")
+# NAMED: logmsg(&callback)

@@ -1852,7 +1852,7 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
 }
 
 bool BinaryImage::addFunctionStart(uint64_t a, StringRef name) {
-  if (!isExecutable(a))
+  if (!isExecutable(a) || (archKind == Arch::AArch64 && a % 4 != 0))
     return false;
   bool added = false;
   if (!std::binary_search(funcs.begin(), funcs.end(), a)) {
@@ -2278,6 +2278,10 @@ unsigned BinaryImage::addEntryStubFunctionsA64() {
   // glibc __libc_start_main(main, argc, argv, init, fini, ...), Bionic
   // __libc_init(raw_args, onexit, main, structors).
   std::map<unsigned, uint64_t> known;
+  // glibc's _start passes on rtld_fini, x0 at entry: `mov x5, x0`. Without
+  // it, a call to an unnamed function is any call (firmware that logs a
+  // string first), not one of __libc_start_main.
+  bool passesRtldFini = false;
   uint64_t pc = entry;
   for (unsigned n = 0; n < 64 && isExecutable(pc); ++n) {
     ArrayRef<uint8_t> b = bytesAt(pc);
@@ -2324,6 +2328,8 @@ unsigned BinaryImage::addEntryStubFunctionsA64() {
     } else if ((w & 0xffe0ffe0) == 0xaa0003e0) { // mov xd, xm
       unsigned rm = (w >> 16) & 31;
       auto it = known.find(rm);
+      if (rd == 5 && rm == 0 && it == known.end())
+        passesRtldFini = true;
       if (it != known.end() && rm != 31)
         known[rd] = it->second;
       else
@@ -2347,7 +2353,7 @@ unsigned BinaryImage::addEntryStubFunctionsA64() {
         arg(2, "main");
         return added;
       }
-      if (tn == "__libc_start_main" || (target.empty() && known.count(0))) {
+      if (tn == "__libc_start_main" || (target.empty() && passesRtldFini && known.count(0))) {
         arg(0, "main");
         arg(3, "__libc_csu_init");
         arg(4, "__libc_csu_fini");

@@ -3,7 +3,14 @@
 # read-only data segment with no prologues stays data.
 # REQUIRES: aarch64-cross
 # RUN: rm -rf %t && mkdir -p %t
-# RUN: clang --target=aarch64-linux-gnu -nostdlib -fuse-ld=lld -T %S/../Inputs/aarch64/ro-code.ld %S/../Inputs/aarch64/ro-code.s -o %t/ro.elf
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -fuse-ld=lld -T %S/../Inputs/aarch64/ro-code.ld %S/../Inputs/aarch64/ro-code.s -o %t/linked.elf
+# Without section headers: only the r-- of the program header is left (the
+# section .rocode is marked executable).
+# RUN: llvm-objcopy --strip-sections %t/linked.elf %t/ro.elf
+# RUN: kraftwerk-lift %t/ro.elf --list-functions 2>&1 | FileCheck %s --check-prefix=NOTE
+# NOTE-NOT: segment at 0x400000
+# NOTE: read-only segment at 0x300000 holds code (13 prologues, 13 returns): lifted as code
+# NOTE-NOT: segment at 0x400000
 #
 # The code in the read-only .rocode segment decodes as instructions.
 # RUN: kraftwerk-server %t/ro.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x300030","count":3}' | FileCheck %s --check-prefix=CODE
