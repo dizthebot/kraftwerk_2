@@ -90,6 +90,8 @@ tests of the UI, also of the desktop's.
 | `POST /api/types/user` `{text}` | Replaces the C declarations: `{declared, errors: [{line, message}]}` (the declarations without errors are kept). Stored lifts and summaries are dropped. |
 | `POST /api/types/apply` `{key, decl, var}` | Applies a type: `func:ADDR` a prototype, `global:ADDR` / `local:FUNC:OFFSET` a type name and a variable name; an empty `decl` removes it. |
 | `POST /api/agent` `{messages, context}` | One agent turn; streams server-sent events: `token`, `tool_call`, `tool_result`, `navigate`, `annotate`, `done`, `error`. |
+| `GET /api/agent/tools` | The tool registry, as an array of OpenAI tool-call schemas: each is `{"type":"function","function":{"name",…,"parameters":{…}}}` — the name is `t.function.name`, not `t.name`. Which tools appear depends on what is open (native binary, model, Wasm, JS or DEX). |
+| `POST /api/agent/tool` `{name, arguments}` | Run one tool directly (UI testing/debugging); returns `{output}`. |
 | `GET/POST /api/agent/config` | Endpoint, model, temperature, context size, step cap. |
 
 Lifts run on a small thread pool with one `MLIRContext` per job, a timeout,
