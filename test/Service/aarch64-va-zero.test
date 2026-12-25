@@ -1,0 +1,20 @@
+# A non-relocatable ELF (here ET_EXEC) may link allocated code at virtual
+# address 0 (PIE/DYN objects, firmware trustlets). A past build dropped every
+# section with sh_addr == 0, so the VA-0 code segment vanished: list_segments
+# omitted it, discovery found nothing there, and its strings were missing,
+# with no warning. The VA-0 code must be mapped and disassembled.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,code0 -Wl,-T,%S/../Inputs/aarch64/va-zero.ld %S/../Inputs/aarch64/va-zero.s -o %t/s.elf
+#
+# The executable segment at 0 is listed (not only the data segment at 0x65000).
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=list_segments | FileCheck %s --check-prefix=SEGS
+# SEGS-DAG: 0x0
+# SEGS-DAG: 0x65000
+#
+# The code at 0 disassembles as the real prologue, not as dropped/empty.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x0","count":4}' | FileCheck %s --check-prefix=CODE
+# CODE:      0x0  bti c
+# CODE-NEXT: 0x4  mov x0, #7
+# CODE-NEXT: 0x8  add x0, x0, #1
+# CODE-NEXT: 0xc  ret

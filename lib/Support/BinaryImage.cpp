@@ -1287,8 +1287,17 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
       if (!(ELFSectionRef(sec).getFlags() & ELF::SHF_ALLOC))
         continue;
     }
-    if (sec.getAddress() == 0 && !bpfReloc)
-      continue;
+    if (sec.getAddress() == 0 && !bpfReloc) {
+      // A relocatable object's sections are unplaced (sh_addr 0); eBPF gets
+      // synthetic VAs below. But a non-relocatable ELF (ET_EXEC/ET_DYN) can
+      // legitimately link allocated content at virtual address 0 -- PIE
+      // binaries and firmware/trustlets (a QSEE keymaster trustlet puts its
+      // whole code segment at VA 0). Keep it, so the code is mapped,
+      // disassembled and discovered rather than silently dropped. PE/Mach-O
+      // at 0 stays filtered (there 0 is not meaningful content).
+      if (!isa<ELFObjectFileBase>(obj) || obj->isRelocatableObject())
+        continue;
+    }
     Segment seg;
     addSection(seg, sec);
     if (bpfReloc && sec.getAddress() == 0) {
