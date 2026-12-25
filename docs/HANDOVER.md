@@ -890,9 +890,31 @@ Tried and dropped, all with the same output but no gain in time:
 
 **What is left for the time**: the profile is flat (evaluating symbolic operations 45%, both sides of branches 16%, `enterPoint` 12%, `handleIndirectJump` 5%). Less time needs fewer evaluations: check_license evaluates again above all at 0x720000808CA3 (187 of 498 times). In 42 cases the registers differed only by where their values are defined, and 23 million operations went into those.
 
+## Learning the plan in fewer operations (2026-12-25)
+
+**check_license takes 268 s in one run, without a plan file and with the default limits** (before: about 870 s, in three pieces with settings of its own). Only `--emulate-call` and `--stop-at` are still needed. parse_serial 101 -> 63 s, crc32 136 -> 60 s, expected_serial 95 -> 80 s; the fast functions are as they were. About 15 s of each is the emulation of the loader.
+
+**What was measured first.** The guess at the end of the next section (half of the time is the machine's own decryption, on constants) was wrong: operations on constants are a quarter of the time, and the evaluator's profile is flat. The waste was in learning: the last round of check_license, which makes the code, has 18 million operations, all rounds together had 860 million. The ways out of a loop were evaluated to the end of the function before the loop had settled, and thrown away each time. Now 346 million. In `lib/VM/Devirtualize.cpp`:
+
+- **The shortest way goes on** (`Task::length`, `kAhead`): at a dispatch, a way that is more than 2000 operations ahead of another waits. Not sensitive to the number (300 to 50,000 tried). Test: `MANY` (45,875 operations before, 4020 now).
+- **Apart until it is needed** (`staysApart`, `carryOn`, `Control::until`): a value that told ways apart at a point, merged behind it, and needed much later was found out point by point, one failure for each. Now the first failure notes the place that needed it, and the ways stay apart until there. Test: `vm_late` (9 rounds without it, 3 with it). The plan file keeps it (`KEPT`); **plan files of earlier builds do not load**.
+- **`resumeBefore`**: if what was needed was merged in a header opened again since, the round goes on from the last point before that opening instead of ending. Without it parse_serial does not finish in 285 s. Only if something was learnt: else it fails in the same way until the operations run out (`vm_rec`, test `SOON`). Test: `vm_behind`.
+- **An address in memory that is one of two in the frame by a condition** goes into a header like one in a register (`passable(Byte)`); it was marked as lost. This is what "a store through an untracked address at 0x1403cb5aa" was, which came and went with the limits. Test: `vm_picked`, which did not devirtualize before.
+- Known bits of an argument that differ twice are given up (four times before), and a header may be opened again 8 times in a round (2 before). Thresholds: no test of their own.
+- **Limits**: the first round may take `maxRound` (128 million) right away. A round ends by itself when it has learnt nothing for long (`learntEnough`); 16 million only interrupted those that still did, and the plans learnt from such pieces had up to three times as many control values. `maxAllRounds` is 400 million (200 before), so what cannot be devirtualized may take five minutes instead of three. `KRAFTWERK_VM_EVALUATED` and `KRAFTWERK_VM_ALL_ROUNDS` are no longer needed for any function known.
+
+Tried and dropped: not opening a header again for a state that is the same but for where values are defined (learning got lost); all headers a value came through as control points (far too many); carrying every value (out of memory); a dirty round going on with the other ways after a failure (no effect); forgetting what headers had lost when a round fails (hid the bug with `passable`).
+
+**Checked**: all 26 functions of that family pass the difftest with the final code, every trial compared (check_license: the 23 pairs, with `--max-insns=300000000`; with the default one long name runs out of its budget). The sweep stays at 117 of 155 functions, the same ones, its difftest at 100. 540 random programs for the machine in `loop.S` (loops, jumps chosen far ahead, stores through pointers) devirtualize and pass; on 60 of them the operations went from 8.3 to 3.0 million. Lift format 45.
+
+**Open**:
+- **One function of the sweep ends or does not end by chance**: parse_serial of the smallest register VM variant (not devirtualized either way) is refused after 40 s or not within 285 s. 90% of the time is in Z3: each proof may take 2 s, nothing limits their sum, and which ones make it in time decides which way is gone. The build before this work does both, too. A limit in Z3's own steps (`rlimit`) instead of time would make it repeatable.
+- `c ? &a : &b` by a `cmov` of two frame addresses is not tracked, only `&a + (c ? 8 : 0)`.
+- Time: a round is what is left to make cheaper; the last four of check_license (79 million operations) learn next to nothing.
+
 ## Where the machine reads its code, and what a call leaves alone (2026-12-24)
 
-**All 26 functions of the machine entered per instruction devirtualize** (22 before): mix, parse_serial, expected_serial and check_license are new, all passing the difftest. They need a warm start (below); check_license also needs its plan learnt in pieces: 14 minutes from nothing, about 65 s with the plan. In `lib/VM/Devirtualize.cpp`:
+**All 26 functions of the machine entered per instruction devirtualize** (22 before): mix, parse_serial, expected_serial and check_license are new, all passing the difftest. They need a warm start (below); check_license also needed its plan learnt in pieces, 14 minutes from nothing (no longer, see the section above). In `lib/VM/Devirtualize.cpp`:
 
 - **`Position`** instead of one address "last data read": `data` (loads narrower than a pointer, as before) and `code` (loads of any width, of numbers that are not addresses in the image). The machine reads its entries of 12 bytes with loads of 8, so all its instructions looked like one place: the last entry of the list it searches each time it is entered. `TableReads` keeps such lists apart: a load that reads the same few places again and again, after ever other ones. Dispatches after wide reads count as virtual instructions if there are no others.
 - **Control values**: among the instructions of such a machine only slots that held an *address* are shared; a loop's counter tells ways apart where it was learnt. **Stack addresses** in memory are control values, too (`stackBytes`): the machine's registers hold operands' addresses, and two of them merged made a store through an unknown address. One that takes more than 8 places at one point is a pointer walking through the frame, and is given up (`walks`; without that, `vm_walk` took 93 s to be refused instead of 0.2).
@@ -909,7 +931,7 @@ The difftest has a kind for given texts, `:=ONE|TWO,=THREE|FOUR` (one trial afte
 
 The sweep stays at 117 of 155 functions (655 s in total, 829 before), its difftest at 100.
 
-How check_license was run (function, arguments and stop address as in the private notes):
+How check_license was run then (function, arguments and stop address as in the private notes; the three settings are no longer needed):
 ```
 KRAFTWERK_VM_PLAN=FILE KRAFTWERK_VM_EVALUATED=128000000 KRAFTWERK_VM_ALL_ROUNDS=1900000000 \
   kraftwerk-lift EXE --emulate-loader --emulate-args=... --stop-at=AFTER_THE_CALL \
@@ -917,7 +939,7 @@ KRAFTWERK_VM_PLAN=FILE KRAFTWERK_VM_EVALUATED=128000000 KRAFTWERK_VM_ALL_ROUNDS=
 ```
 again until it is done (the first piece without `KRAFTWERK_VM_EVALUATED`). Without a plan file the default limit of all rounds (200 million) ends it.
 
-**Next**: the time. A round costs what the machine's own decryption costs for each instruction (all constants); a run of code whose inputs are all constants could be emulated instead of evaluated.
+**Next**: the time. (The guess here was that the machine's own decryption, all constants, costs most of it. It does not, see the section above.)
 
 ## The whole address, and limits that grow (2026-12-23)
 

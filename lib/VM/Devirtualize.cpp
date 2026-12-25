@@ -299,6 +299,7 @@ struct LoopPlan {
     bool unknownStore = false, externalCall = false, stackEscaped = false;
     int64_t escapedFloor = INT64_MAX;
   };
+  using Place = std::pair<uint64_t, uint64_t>; // code, and `Position::at`
   struct Control {
     std::set<unsigned> regs;
     std::set<int64_t> bytes;
@@ -311,6 +312,9 @@ struct LoopPlan {
     // Of these, those that held ever more: a pointer that walks through the
     // stack, each step of which would be a point of its own.
     std::set<int64_t> walks;
+    // Of `bytes`, those that were told apart here and merged behind this
+    // before the code that needed them: they stay apart until there.
+    std::map<int64_t, std::set<Place>> until;
   };
   std::map<Key, Slots> headers;
   std::map<Key, Control> control; // by the key without control values
@@ -588,6 +592,12 @@ void savePlan(const char *file, const LoopPlan &plan, const LiftedCode &code) {
       list(c.regs), list(c.bytes);
       list(c.addressRegs), list(c.addressBytes);
       list(c.stackBytes), list(c.walks);
+      os << " " << c.until.size();
+      for (const auto &[at, places] : c.until) {
+        os << " " << at << " " << places.size();
+        for (const auto &[in, data] : places)
+          os << " " << in << " " << data;
+      }
       os << "\n";
     }
 }
@@ -631,6 +641,17 @@ void loadPlan(const char *file, LoopPlan &plan, LiftedCode &code,
       set(c.regs), set(c.bytes);
       set(c.addressRegs), set(c.addressBytes);
       set(c.stackBytes), set(c.walks);
+      is >> n;
+      for (size_t i = 0; i < n && is; ++i) {
+        int64_t at;
+        size_t places;
+        is >> at >> places;
+        for (size_t j = 0; j < places && is; ++j) {
+          LoopPlan::Place place;
+          is >> place.first >> place.second;
+          c.until[at].insert(place);
+        }
+      }
       if (known)
         plan.control[key] = c;
       continue;
@@ -827,6 +848,9 @@ public:
       bool dispatched = false; // at the start of the code a jump went to
       PathFacts facts = {};    // what the branches taken to here decided
       int path = -1;           // the last arrival on the way here
+      int64_t length = 0;      // operations on the way here
+      CarriedSlots carried = {};
+      LoopPlan::Place place = {};
     };
 
     DenseMap<Value, LV> initEnv;
@@ -834,7 +858,7 @@ public:
     for (auto [arg, lv] : llvm::zip(entrySrc->getArguments(), args))
       initEnv[arg] = lv;
 
-    SmallVector<Task> worklist;
+    std::vector<Task> worklist;
     worklist.push_back(Task{&out.front(), entrySrc, 0, std::move(initEnv),
                             Frame{entry, false, 0}, std::nullopt});
 
@@ -879,7 +903,8 @@ public:
             nextEnv[a] = sub.substLV(lv);
         return Task{dstOut, srcBlk, srcArgs ? 0u : resumeOpIdx,
                     std::move(nextEnv), cur.frame, cur.fetch, lastData,
-                    false, withFact(cond, val), onPath};
+                    false, withFact(cond, val), onPath, wayLength(), carried,
+                    lastPlace};
       };
       // A condition the path decides (junk on the stack pointer's alignment,
       // or a test a branch taken to here made): only that way.
@@ -927,20 +952,42 @@ public:
       return true;
     };
 
-    // Evaluates one way until it ends or forks; false: a failure.
+    // With a loop plan, the ways are gone along about equally far: a loop is
+    // back at its header, and may turn out to need another argument, before
+    // the ways out of it have gone through the rest of the function, which is
+    // evaluated again then.
+    const bool shortestFirst = plan && !plan->probe;
+    constexpr int64_t kAhead = 2000;
+
+    // Evaluates one way until it ends, forks or is far ahead; false: a failure.
     auto runTask = [&](Task task) -> bool {
       b.setInsertionPointToEnd(task.outBlk);
       lastFetch = task.fetch;
       lastData = task.data;
       pathFacts = task.facts;
       onPath = task.path;
-      Emitted emitted{task.outBlk};
+      wayFrom = int64_t(stats.evaluated) - task.length;
+      carried = task.carried;
+      lastPlace = task.place;
+      // (What is in the block already is held by others, too.)
+      Emitted emitted{task.outBlk,
+                      task.outBlk->empty() ? nullptr : &task.outBlk->back()};
 
       while (true) {
         pendingSplit = Value();
         const bool dispatched = std::exchange(task.dispatched, false);
         if (dispatched && stats.evaluated >= eraseAfter())
           eraseUnused(emitted, task.env);
+        if (dispatched && shortestFirst &&
+            llvm::any_of(worklist, [&](const Task &other) {
+              return other.length + kAhead < wayLength();
+            })) {
+          worklist.push_back(Task{b.getInsertionBlock(), task.blk, 0,
+                                  std::move(task.env), task.frame, lastFetch,
+                                  lastData, /*dispatched=*/true, pathFacts,
+                                  onPath, wayLength(), carried, lastPlace});
+          break;
+        }
         const bool goesOn = !dispatched || !plan ||
                             enterPoint(out, task.blk, task.env, task.frame);
         if (dispatched && goesOn)
@@ -1122,7 +1169,9 @@ public:
                       worklist.push_back(Task{dstOut, armBlk, 0,
                                               std::move(armEnv), armFrame,
                                               lastFetch, lastData, true,
-                                              withFact(tv->cond, val)});
+                                              withFact(tv->cond, val), onPath,
+                                              wayLength(), carried,
+                                              lastPlace});
                       return true;
                     };
                     if (known ? !pushArm(trueBB, *known,
@@ -1286,6 +1335,12 @@ public:
 
     while (!worklist.empty()) {
       allowSplit = true;
+      if (shortestFirst)
+        std::swap(worklist.back(),
+                  *std::min_element(worklist.begin(), worklist.end(),
+                                    [](const Task &a, const Task &b) {
+                                      return a.length < b.length;
+                                    }));
       Task task = std::move(worklist.back());
       worklist.pop_back();
       if (task.path >= 0 && outdated[task.path])
@@ -1309,7 +1364,8 @@ public:
           env[arg] = lv;
         worklist.push_back(Task{out.addBlock(), a.blk, 0, std::move(env),
                                 a.frame, a.fetch, a.data,
-                                /*dispatched=*/true, {}, a.path});
+                                /*dispatched=*/true, {}, a.path, a.length,
+                                a.carried, a.place});
       }
     }
     allowSplit = false;
@@ -3241,6 +3297,7 @@ private:
     SmallVector<LV> state; // in the block, arguments in place
     SmallVector<Arg> args;
     SmallVector<SmallVector<Value>> incoming; // for each way in
+    int opened = 0;                           // the first arrival
   };
   std::map<LoopPlan::Key, Header> headers;
   /// Headers opened again since (`explore`): their blocks' arguments are still
@@ -3257,6 +3314,13 @@ private:
     constexpr uint64_t kAtLeast = 200'000;
     return lastLearnt && stats.evaluated > 2 * *lastLearnt + kAtLeast;
   }
+  /// What the ways here were told apart by at a point before.
+  struct Carried {
+    uint8_t value;
+    LoopPlan::Key from;               // that point
+    std::set<LoopPlan::Place> until;  // none: need not stay apart
+  };
+  using CarriedSlots = std::shared_ptr<const std::map<int64_t, Carried>>;
   /// A way into a program point, as it came.
   struct Arrival {
     int path; // its number among all, in `cameFrom`
@@ -3265,7 +3329,15 @@ private:
     Frame frame;
     std::optional<std::pair<uint64_t, uint64_t>> fetch;
     Position data;
+    int64_t length; // operations on the way here
+    CarriedSlots carried;
+    LoopPlan::Place place;
   };
+  CarriedSlots carried;     // on this path (shared: never changed in place)
+  LoopPlan::Place lastPlace; // where the last point on it is
+  int64_t wayFrom = 0;
+  /// The operations on the way evaluated now, from the start.
+  int64_t wayLength() const { return int64_t(stats.evaluated) - wayFrom; }
   std::map<LoopPlan::Key, std::vector<Arrival>> arrivals;
   std::vector<int> cameFrom;  // for each arrival: the last one before it
   std::vector<bool> outdated; // by a change of the plan before it
@@ -3319,8 +3391,8 @@ private:
             !containsUntracked(lv.v));
   }
   bool passable(const Byte &byte) const {
-    if (byte.stackOff)
-      return byte.stackScale != 2;
+    if (byte.stackOff) // one of two by a condition, as in a register
+      return byte.stackScale != 2 || (byte.v && !containsUntracked(byte.v));
     return byte.v && !byte.retAddr && !containsUntracked(byte.v);
   }
   Value passed(const LV &lv, Location loc) {
@@ -3475,6 +3547,43 @@ private:
     return shared;
   }
 
+  /// At the point `base` with `state`: what tells the ways apart there is known
+  /// of the path from now on, until something else is in the slot or, if that
+  /// is where it is needed, the path gets there.
+  void carryOn(ArrayRef<LV> state, Block *blk, const LoopPlan::Key &base) {
+    lastPlace = {addrOf(blk->front().getLoc()).value_or(0), lastData.at()};
+    const Memory &m = *state[arch->memIdx].mem;
+    auto it = plan->control.find(base);
+    const LoopPlan::Control *control =
+        it != plan->control.end() && !it->second.bytes.empty() ? &it->second
+                                                               : nullptr;
+    if (!control &&
+        (!carried || llvm::none_of(*carried, [&](const auto &slot) {
+           return slot.second.until.count(lastPlace) ||
+                  slotConstant(m, slot.first) != slot.second.value;
+         })))
+      return;
+    auto now = carried ? std::make_shared<std::map<int64_t, Carried>>(*carried)
+                       : std::make_shared<std::map<int64_t, Carried>>();
+    for (auto at = now->begin(); at != now->end();) {
+      Carried &of = at->second;
+      const bool there = of.until.erase(lastPlace) && of.until.empty();
+      at = there || slotConstant(m, at->first) != of.value ? now->erase(at)
+                                                           : std::next(at);
+    }
+    if (control)
+      for (int64_t off : control->bytes)
+        if (auto value = slotConstant(m, off)) {
+          Carried &of = (*now)[off];
+          of.value = uint8_t(*value);
+          of.from = base;
+          if (auto until = control->until.find(off);
+              until != control->until.end())
+            of.until.insert(until->second.begin(), until->second.end());
+        }
+    carried = now->empty() ? nullptr : std::move(now);
+  }
+
   LoopPlan::Key pointKey(ArrayRef<LV> state, Block *blk, const Frame &frame,
                          LoopPlan::Key &base) const {
     const LoopPlan::Control control = controlAt(state, blk, frame, base);
@@ -3491,6 +3600,11 @@ private:
     const Memory &m = *state[arch->memIdx].mem;
     for (int64_t off : control.bytes)
       add(uint64_t(off), slotConstant(m, off));
+    if (carried)
+      for (auto &[off, what] : *carried)
+        if (!what.until.empty() && !control.bytes.count(off) &&
+            slotConstant(m, off) == what.value)
+          add(uint64_t(off), uint64_t(what.value));
     for (int64_t off : control.stackBytes) {
       if (control.walks.count(off))
         continue;
@@ -3654,9 +3768,12 @@ private:
           return virtualCall(c.entry, c.loss, &c, state, blk, env, frame, loc);
         }
     }
+    const CarriedSlots carriedHere = carried;
+    const LoopPlan::Place placeBefore = lastPlace;
     LoopPlan::Key base, key = pointKey(state, blk, frame, base);
     if (walksOn(state, blk, frame, base))
       key = pointKey(state, blk, frame, base);
+    carryOn(state, blk, base);
     if (isVirtual) {
       // A machine left and entered again (one entered for each instruction)
       // may have its operand stack on the native stack: deeper by what it
@@ -3694,7 +3811,8 @@ private:
     cameFrom.push_back(here.empty() ? onPath : cameFrom[here.front().path]);
     outdated.push_back(false);
     onPath = int(cameFrom.size()) - 1;
-    here.push_back({onPath, blk, state, frame, lastFetch, lastData});
+    here.push_back({onPath, blk, state, frame, lastFetch, lastData, wayLength(),
+                    carriedHere, placeBefore});
     auto slots = plan->headers.find(key);
     if (slots == plan->headers.end()) {
       auto [first, fresh] = visited.try_emplace(key, state);
@@ -3761,9 +3879,9 @@ private:
                const LoopPlan::Key &base, LoopPlan::Slots &slots,
                SmallVector<LV> state, Block *blk, DenseMap<Value, LV> &env,
                Location loc) {
-    // Loops in loops settle in rounds: opening the outer one again would
-    // evaluate the inner ones as often each time.
-    constexpr unsigned kMaxExplored = 2;
+    // Loops in loops: opening the outer one again evaluates the inner ones as
+    // often each time, unless they are settled.
+    constexpr unsigned kMaxExplored = 8;
     lastLearnt = stats.evaluated;
     if (++explored[key] > kMaxExplored)
       return false;
@@ -3841,12 +3959,12 @@ private:
     APInt differ = (there.Zero & ~here.Zero) | (there.One & ~here.One);
     if (differ.isZero())
       return true;
-    // Give up on what counts, and on what is different in every round.
+    // Give up on what counts, and on what is different again.
     bool all = counts(in, arg);
     for (unsigned i = 0; i * 8 < differ.getBitWidth(); ++i)
       if (differ.extractBitsAsZExtValue(
               std::min(8u, differ.getBitWidth() - i * 8), i * 8))
-        all |= ++slots.open[{reg, at + i}].times > 4;
+        all |= ++slots.open[{reg, at + i}].times > 1;
     for (unsigned i = 0; i * 8 < differ.getBitWidth(); ++i) {
       unsigned n = std::min(8u, differ.getBitWidth() - i * 8);
       LoopPlan::Slots::Open &open = slots.open[{reg, at + i}];
@@ -3862,6 +3980,7 @@ private:
     auto m = std::make_shared<Memory>(*state[arch->memIdx].mem);
     SmallVector<Value> values;
     h.block = out.addBlock();
+    h.opened = onPath;
     auto addArg = [&](typename Header::Arg::Kind kind, int64_t at,
                       unsigned bytes, Value v) -> Value {
       h.args.push_back({kind, at, bytes});
@@ -4715,6 +4834,7 @@ private:
     if (!plan || !lv.v)
       return false;
     bool learnt = false;
+    int earliest = INT_MAX; // opening of a header with something new
     const Header *first = nullptr; // of those with something new to tell apart
     typename Header::Arg firstSlot;
     resume.clear();
@@ -4796,6 +4916,7 @@ private:
       } else if (constantIn) {
         for (unsigned i = 0; i < slot.bytes; ++i) {
           fresh |= c.bytes.insert(slot.at + i).second;
+          staysApart(*h, slot.at + i);
           for (int64_t off : addressAround(h->key, slot.at + i)) {
             fresh |= c.bytes.insert(off).second;
             fresh |= c.addressBytes.insert(off).second;
@@ -4804,6 +4925,7 @@ private:
       }
       if (!fresh)
         continue;
+      earliest = std::min(earliest, h->opened);
       plan->dirty = learnt = true;
       static const bool trace = tracing();
       if (trace)
@@ -4826,9 +4948,10 @@ private:
         for (unsigned i = 0; i < slot.bytes; ++i)
           if (plan->control[h->base].stackBytes.insert(slot.at + i).second)
             plan->dirty = learnt = true;
+    if (learnt)
+      lastLearnt = stats.evaluated;
     if (!first)
-      return learnt;
-    lastLearnt = stats.evaluated;
+      return resumeBefore(earliest), learnt;
     // The ways into it, now told apart. (Those that have a merged value
     // there already come again from the others.)
     const LoopPlan::Key key = first->key;
@@ -4852,13 +4975,65 @@ private:
       resume.push_back(a);
       resume.back().path = cameFrom[a.path];
     }
+    if (resume.empty())
+      return resumeBefore(earliest), learnt;
+    dropPoint(key);
+    return learnt;
+  }
+
+  /// The stack byte or global `off` tells the ways into `h` apart from now on.
+  /// Those that already were at a point before, by the same value, have been
+  /// merged for nothing since: they stay apart until here, where it is needed.
+  /// (Else each point between is found out by one failure.)
+  void staysApart(const Header &h, int64_t off) {
+    auto it = arrivals.find(h.key);
+    if (it == arrivals.end())
+      return;
+    for (const Arrival &a : it->second) {
+      if (!a.carried)
+        continue;
+      auto was = a.carried->find(off);
+      if (was != a.carried->end() && was->second.from != h.base &&
+          slotConstant(*a.state[arch->memIdx].mem, off) == was->second.value)
+        plan->control[was->second.from].until[off].insert(lastPlace);
+    }
+  }
+
+  void dropPoint(const LoopPlan::Key &key) {
     arrivals.erase(key);
     visited.erase(key);
     if (auto h = headers.find(key); h != headers.end()) {
       retire(std::move(h->second));
       headers.erase(h);
     }
-    return learnt;
+  }
+
+  /// `blame`, if there is no way into the header it is about to go on with,
+  /// as what came in is of one opened again since: goes on from the last point
+  /// on this path before `opened`, the arrival that opened that one.
+  void resumeBefore(int opened) {
+    if (opened == INT_MAX)
+      return; // nothing new: it would only fail again
+    DenseSet<int> way;
+    for (int path = onPath; path >= 0; path = cameFrom[path])
+      if (path < opened)
+        way.insert(path);
+    int last = -1;
+    LoopPlan::Key key;
+    for (auto &[at, all] : arrivals)
+      for (const Arrival &a : all)
+        if (a.path > last && !outdated[a.path] && way.contains(a.path)) {
+          last = a.path;
+          key = at;
+        }
+    if (last < 0)
+      return;
+    forgetBehind(key);
+    for (Arrival &a : arrivals[key]) {
+      resume.push_back(a);
+      resume.back().path = cameFrom[a.path];
+    }
+    dropPoint(key);
   }
 
   /// Whether `addr` is a constant address among the globals that hold stack

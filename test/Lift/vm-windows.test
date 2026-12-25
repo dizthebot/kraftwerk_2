@@ -123,14 +123,14 @@
 # Two ways through a search in a list of 24: what tells them apart at some of
 # the entries does at each (else there are headers for all of them).
 # RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=FINDS
-# FINDS: vm-loops {{.*}} round 0: 9 headers
+# FINDS: vm-loops {{.*}} round 0: 11 headers
 # FINDS: pi_finds: devirtualized 4 virtual instructions
 # Where it is in a list tells the ways apart by the whole address: by the lowest
 # byte alone, in which the first ones differ, those 64 KB apart would be one.
 # RUN: env KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_walks --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=WALKS
 # WALKS: vm-blame data {{.*}} byte {{.*}}, 8 bytes more
 # WALKS-NOT: byte {{.*}}, 1 bytes more
-# WALKS: vm-loops {{.*}} round 0: 8 headers
+# WALKS: vm-loops {{.*}} round 0: 10 headers
 # WALKS: pi_walks: devirtualized 4 virtual instructions
 
 # A store into an array above the return address, indexed by a counter that only
@@ -147,9 +147,9 @@
 # What the rounds learnt is kept in a file, for a later run to go on from.
 # RUN: rm -f %t.plan
 # RUN: env KRAFTWERK_VM_PLAN=%t.plan KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_drain --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=PLAN1
-# PLAN1: round 2: 14 headers
+# PLAN1: round 2: 16 headers
 # RUN: env KRAFTWERK_VM_PLAN=%t.plan KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_drain --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=PLAN2
-# PLAN2: round 0: 14 headers, 8 with control values, 0 callees, 2354 ops
+# PLAN2: round 0: 16 headers, 8 with control values, 0 callees, 2364 ops
 # PLAN2-NOT: round 1:
 # PLAN2: pi_drain: devirtualized 98 virtual instructions
 
@@ -158,13 +158,13 @@
 # RUN: env KRAFTWERK_VM_EVALUATED=2000 KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=GROWS
 # GROWS: vm-unroll {{.*}}: 2001 ops, stopped: the evaluation budget ran out
 # GROWS: round 0: {{.*}}, 2001 ops
-# GROWS: round 1: {{.*}}, 3344 ops
+# GROWS: round 1: {{.*}}, 1826 ops
 # GROWS: pi_finds: devirtualized 4 virtual instructions
 # RUN: env KRAFTWERK_VM_EVALUATED=1000 kraftwerk-lift %t.exe --func=pi_deep --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=FEW
 # FEW: pi_deep: devirtualized
 # All rounds together have a limit, too: the second one would need 874.
-# RUN: env KRAFTWERK_VM_ALL_ROUNDS=5000 KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=TOGETHER
-# TOGETHER: round 0: {{.*}}, 5001 ops
+# RUN: env KRAFTWERK_VM_ALL_ROUNDS=4000 KRAFTWERK_VM_TRACE=stops kraftwerk-lift %t.exe --func=pi_finds --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=TOGETHER
+# TOGETHER: round 0: {{.*}}, 4001 ops
 # TOGETHER-NOT: round 1:
 # TOGETHER: pi_finds: not devirtualized: the evaluation budget of all rounds ran out
 
@@ -186,16 +186,19 @@
 # and each value that tells instructions apart. One loop, not one for each
 # instruction that a side of a branch happened to read last.
 # RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=pi_deep --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | grep -E 'vm-loops|devirtualized' | FileCheck %s --check-prefix=ROUNDS
-# ROUNDS: round 0: 3 headers, 2 with control values
+# ROUNDS: round 0: 5 headers, 2 with control values
 # ROUNDS-NEXT: round 1:
 # ROUNDS-NEXT: round 2:
 # ROUNDS-NEXT: pi_deep: devirtualized 23 virtual instructions
 
 # Twenty virtual branches in a row whose ways join again, each with bytecode
 # of its own: unrolling is given up early in a machine that was left, and the
-# plan settles.
+# plan settles. The ways are gone along about equally far: what is behind a
+# branch is not evaluated to the end (45,000 operations) before the plan knows
+# where they join.
 # RUN: env KRAFTWERK_VM_TRACE=1 kraftwerk-lift %t.exe --func=pi_many --resolve --devirtualize --abi=win64 --emit=mach 2>&1 >/dev/null | grep -E 'vm-unroll|vm-loops|devirtualized' | FileCheck %s --check-prefix=MANY
 # MANY: vm-unroll {{.*}} stopped: more than 16 virtual branches
+# MANY: round 0: {{.*}} callees, {{[0-9]?[0-9][0-9][0-9]}} ops
 # MANY-NOT: round 5:
 # MANY: pi_many: devirtualized
 

@@ -7,7 +7,7 @@
 handlers:
   .quad h_x, h_setx, h_y, h_sety, h_z, h_setz
   .quad h_imm, h_add, h_xor, h_mul, h_jz, h_jr, h_call, h_frame, h_store, h_exit
-  .quad h_storex
+  .quad h_storex, h_dup, h_load, h_pick
 
 .equ X, 0              // push x
 .equ SETX, 1           // pop x
@@ -26,6 +26,10 @@ handlers:
 .equ STORE, 14         // pop an address, then a value to store there
 .equ EXIT, 15          // pop the result; leave
 .equ STOREX, 16        // store x where the top of the stack points
+.equ DUP, 17            // push the top of the stack again
+.equ LOAD, 18           // pop an address, push what is there
+.equ PICK, 19           // pop; push a pointer to one of two slots, by whether
+                        // it is 0
 
 .macro dec reg, set    // reg -= 1
   .byte \reg, IMM, -1, ADD, \set
@@ -168,6 +172,98 @@ code_walk:
 2:
   .byte X, EXIT
 
+// Which of two jumps is taken is on the stack all the time, from the first one,
+// through loops that do not care, to the last one.
+// for (d = x ? 1 : 2, z = d, i = 0; i < 4; ++i)
+//   for (y = x; y; --y) z = (z ^ y) * 3;
+// return d == 1 ? z + 5 : z * 7;
+.macro scramble        // for (y = x; y; --y) z = (z ^ y) * 3;
+  .byte X, SETY
+1:
+  .byte Y
+  jz 2f
+  .byte Z, Y, XOR, IMM, 3, MUL, SETZ
+  dec Y, SETY
+  jmp_to 1b
+2:
+.endm
+code_late:
+  .byte X
+  jz 3f
+  .byte IMM, 0
+  jmp_to 4f
+3:
+  .byte IMM, 7
+4:
+  .byte DUP, JR
+  .byte IMM, 1, SETZ   // at 0, seven bytes
+  jmp_to 5f
+  .byte IMM, 2, SETZ   // at 7
+5:
+  scramble
+  scramble
+  scramble
+  scramble
+  .byte JR
+  .byte Z, IMM, 5, ADD, EXIT, EXIT, EXIT
+  .byte Z, IMM, 7, MUL, EXIT
+
+// Where a jump behind the loop goes to is written in it, by what a test says
+// that is always the same: d is one of two there.
+// z = (y + 7) ^ x; for (d = 0, i = x; i; --i) d = x == z ? 6 : 0;
+// return (d ? z + 5 : z) * 3;
+.macro slot n
+  .byte FRAME, IMM, 8 * \n, ADD
+.endm
+code_behind:
+  .byte Y, IMM, 7, ADD, X, XOR, SETZ, IMM, 0
+  slot 0
+  .byte STORE, X
+  slot 1
+  .byte STORE
+1:
+  slot 1
+  .byte LOAD
+  jz 4f
+  .byte X, Z, XOR
+  jz 2f
+  .byte IMM, 0
+  slot 0
+  .byte STORE
+  jmp_to 3f
+2:
+  .byte IMM, 6
+  slot 0
+  .byte STORE
+3:
+  slot 1
+  .byte LOAD, IMM, -1, ADD
+  slot 1
+  .byte STORE
+  jmp_to 1b
+4:
+  slot 0
+  .byte LOAD, JR
+  .byte Z, SETZ        // at 0, six bytes
+  jmp_to 5f
+  .byte Z, IMM, 5, ADD, SETZ
+5:
+  .byte Z, IMM, 3, MUL, EXIT
+
+// Where to store is on the stack: a slot of the frame, and one of two by a
+// condition the next time around.
+// p = &a; for (; x; --x) p = y ? &a : &b; a = 0; *p = 5; return a;
+code_picked:
+  .byte IMM, 0, FRAME, STORE, IMM, 5, FRAME
+1:
+  .byte X
+  jz 2f
+  .byte SETZ, Y, PICK
+  dec X, SETX
+  jmp_to 1b
+2:
+  .byte STORE, FRAME, LOAD, EXIT
+
 .p2align 3
 functions: .quad vm_rec
 
@@ -217,6 +313,9 @@ program vm_pointer, code_pointer
 program vm_alias, code_alias
 program vm_merged, code_merged
 program vm_walk, code_walk
+program vm_late, code_late
+program vm_picked, code_picked
+program vm_behind, code_behind
 
 dispatch:
   movzx eax, byte ptr [r10]
@@ -294,6 +393,21 @@ h_store:
 h_storex:
   mov rax, qword ptr [rsp]
   mov qword ptr [rax], r8
+  jmp dispatch
+h_pick:
+  pop rcx
+  xor eax, eax
+  test rcx, rcx
+  sete al
+  lea rax, [r11 + 8 * rax + 8]
+  push rax
+  jmp dispatch
+h_load:
+  pop rax
+  push qword ptr [rax]
+  jmp dispatch
+h_dup:
+  push qword ptr [rsp]
   jmp dispatch
 h_exit:
   pop rax

@@ -44,7 +44,7 @@
 
 # Pointers into the frame, in a register or in memory (vm_merged): each way in
 # with another one is another point of the program, so these are exact.
-# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_single:small,small --func=vm_nested:small,small --func=vm_states:small,small --func=vm_rec:small --func=vm_outer:small --func=vm_pointer:small,ptr --func=vm_alias:small,ptr --func=vm_merged:small,ptr 2>&1 | FileCheck %s --check-prefix=DIFF
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --devirtualize --bridge-calls --trials=200 --func=vm_single:small,small --func=vm_nested:small,small --func=vm_states:small,small --func=vm_rec:small --func=vm_outer:small --func=vm_pointer:small,ptr --func=vm_alias:small,ptr --func=vm_merged:small,ptr --func=vm_late:small,any --func=vm_behind:small,any --func=vm_picked:small,any --func=vm_picked:small,0 2>&1 | FileCheck %s --check-prefix=DIFF
 # DIFF: PASS vm_single (200 trials)
 # DIFF: PASS vm_nested (200 trials)
 # DIFF: PASS vm_states (200 trials)
@@ -53,13 +53,46 @@
 # DIFF: PASS vm_pointer (200 trials)
 # DIFF: PASS vm_alias (200 trials)
 # DIFF: PASS vm_merged (200 trials)
+# DIFF: PASS vm_late (200 trials)
+# DIFF: PASS vm_behind (200 trials)
+# DIFF: PASS vm_picked (200 trials)
+# DIFF: PASS vm_picked (200 trials)
 
 # A pointer that walks through the frame is another one each time around: it is
 # not told apart for long, and the store through it may write any tracked slot.
-# Refused, and soon.
+# Refused, and soon. (It may write the return address, too: one way out needs
+# that, another one the slot.)
 # RUN: env KRAFTWERK_VM_TRACE=rounds kraftwerk-lift %t --func=vm_walk --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=WALK
 # WALK-NOT: {{[0-9][0-9][0-9][0-9][0-9]}} ops
-# WALK: vm_walk: not devirtualized: a store through an untracked address
+# WALK: vm_walk: not devirtualized: {{a store through an untracked address|an unresolved indirect jump}}
+
+# What tells two ways apart at the first jump is needed again behind four loops:
+# they stay apart until there, which one failure tells, not one at each point
+# between. A later run knows that from the file.
+# RUN: rm -f %t.plan
+# RUN: env KRAFTWERK_VM_PLAN=%t.plan KRAFTWERK_VM_TRACE=rounds kraftwerk-lift %t --func=vm_late --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=LATE
+# LATE-NOT: round 3:
+# LATE: vm_late: devirtualized 162 virtual instructions
+# RUN: env KRAFTWERK_VM_PLAN=%t.plan KRAFTWERK_VM_TRACE=rounds kraftwerk-lift %t --func=vm_late --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=KEPT
+# KEPT-NOT: round 1:
+# KEPT: vm_late: devirtualized 162 virtual instructions
+
+# Where a jump behind a loop goes to was merged in the loop, in a header that
+# was opened again since: it goes on from before that one, in the same round.
+# RUN: env KRAFTWERK_VM_TRACE=rounds kraftwerk-lift %t --func=vm_behind --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=BEHIND
+# BEHIND-NOT: round 3:
+# BEHIND: vm_behind: devirtualized 108 virtual instructions
+
+# An address in memory that is one of two in the frame by a condition goes into
+# a loop as one in a register does.
+# RUN: kraftwerk-lift %t --func=vm_picked --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=PICKED
+# PICKED: vm_picked: devirtualized 26 virtual instructions
+
+# A recursion, found by a jump that is not known: nothing is learnt from it, so
+# the same way is not gone again until the operations run out.
+# RUN: env KRAFTWERK_VM_TRACE=rounds kraftwerk-lift %t --func=vm_rec --resolve --devirtualize --abi=sysv --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=SOON
+# SOON-NOT: {{[0-9][0-9][0-9][0-9][0-9]}} ops
+# SOON: vm_rec: devirtualized 17 virtual instructions
 
 # So is a stack that grows with the input, and soon.
 # RUN: kraftwerk-lift %t --func=vm_grow --resolve --devirtualize --abi=sysv --emit=mach 2>&1 | FileCheck %s --check-prefix=GROW

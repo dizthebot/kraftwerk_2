@@ -64,7 +64,12 @@ Status: first cut implemented (see "Status" below); the pipeline after it is the
   made part of the point instead; so are the stack addresses in a slot, unless
   they are more than eight (a pointer that walks through the frame). The
   position is where the bytecode was last read, by a load of any width, lists
-  of the machine's own that are read again and again aside. The bits of an argument that are the same
+  of the machine's own that are read again and again aside. Ways told apart at
+  a point and merged again behind it, by the same value, before the code that
+  needs it, stay apart until there. The ways are gone along about equally far
+  (the shortest one goes on): a loop is known before what is behind it is
+  evaluated to the end. A round in which the plan changed goes on from there,
+  to learn more, and makes no code; the last one, without a change, does. The bits of an argument that are the same
   on all ways in stay known (fixed bits of saved flags), checked at each way
   in like the rest; arguments that count are given up at once. A pointer into
   the frame merged with

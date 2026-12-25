@@ -404,10 +404,10 @@ with the original by `kraftwerk-difftest` on random inputs:
 | Register VM with its context in a global, three variants | 78 | 65 | 13 |
 | VM unpacked by its loader and entered for each instruction | 26 | 26 | 0 |
 
-(2026-12-24. Most take seconds, the slowest but one a little over two minutes.
-The serial check of the last family takes 14 minutes, in pieces with
-`KRAFTWERK_VM_PLAN`, and it and the three functions it calls are lifted from a
-state in which the program ran them before: `--stop-at`, `--emulate-call`.)
+(2026-12-25. Most take seconds, the slowest but one about a minute and a half.
+The serial check of the last family takes four and a half minutes. It and the
+three functions it calls are lifted from a state in which the program ran them
+before: `--stop-at`, `--emulate-call`.)
 
 None of these functions was devirtualized to a wrong result: where the
 evaluation cannot be exact it stops and the function stays as it was, with the
