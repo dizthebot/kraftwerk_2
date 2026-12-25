@@ -156,13 +156,13 @@ struct LoadedRange {
 /// dynamic segment lists. Firmware may be linked at 0 with the place it is
 /// loaded to in p_paddr only: when a segment has p_vaddr 0 and a p_paddr, all
 /// are put at their p_paddr. (Not that one alone: code finds its data by the
-/// distance between segments.)
+/// distance between segments.) `bias` is added to every address.
 template <class ELFT>
 static std::vector<LoadedRange>
 mapProgramHeaders(const ELFFile<ELFT> &elf, BinaryImage::Arch arch,
                   std::vector<BinaryImage::Segment> &segs,
                   std::map<uint64_t, std::string> &imports,
-                  std::vector<std::string> &notes) {
+                  std::vector<std::string> &notes, uint64_t bias = 0) {
   using Arch = BinaryImage::Arch;
   std::vector<LoadedRange> ranges;
   auto headers = elf.program_headers();
@@ -196,7 +196,7 @@ mapProgramHeaders(const ELFFile<ELFT> &elf, BinaryImage::Arch arch,
     if (!(have + rest))
       continue;
     BinaryImage::Segment seg;
-    seg.addr = physical && ph.p_paddr ? ph.p_paddr : ph.p_vaddr;
+    seg.addr = (physical && ph.p_paddr ? ph.p_paddr : ph.p_vaddr) + bias;
     seg.name = ".seg" + std::to_string(ranges.size());
     seg.executable = ph.p_flags & ELF::PF_X;
     seg.writable = ph.p_flags & ELF::PF_W;
@@ -369,6 +369,107 @@ mapProgramHeaders(const ELFFile<ELFT> &elf, BinaryImage::Arch arch,
     next += (8 * sizeof(Word) - 1) * sizeof(Word);
   }
   return ranges;
+}
+
+/// What an ELF file inside a segment adds to the image.
+struct EmbeddedElf {
+  std::vector<BinaryImage::Segment> segs;
+  std::map<uint64_t, std::string> imports;
+  std::vector<std::pair<uint64_t, uint64_t>> relro;
+  uint64_t offset = 0; // in the segment
+  uint64_t entry = 0;
+};
+
+/// The AArch64 ELF programs inside `outer`, a read-only segment of firmware
+/// that packs payloads (each is loaded elsewhere at run time). Their code
+/// finds its data by page (adrp), so it reads right only where the pages are
+/// as linked: not in the packed file. Position-independent ones are put at
+/// free addresses after `segs`, the others where they are linked.
+static std::vector<EmbeddedElf>
+mapEmbeddedElfs(const BinaryImage::Segment &outer,
+                const std::vector<BinaryImage::Segment> &segs) {
+  constexpr uint64_t kAlign = uint64_t(1) << 20;   // between programs
+  constexpr uint64_t kMostMemory = uint64_t(64) << 20; // of all of them
+  constexpr size_t kMost = 16;
+  std::vector<EmbeddedElf> found;
+  std::vector<std::pair<uint64_t, uint64_t>> taken;
+  uint64_t end = 0, memory = 0;
+  auto take = [&](const BinaryImage::Segment &s) {
+    taken.push_back({s.addr, s.addr + s.bytes.size()});
+    end = std::max(end, s.addr + s.bytes.size());
+  };
+  for (const BinaryImage::Segment &s : segs)
+    take(s);
+  const StringRef all(reinterpret_cast<const char *>(outer.bytes.data()),
+                      outer.bytes.size());
+  const StringRef magic("\x7f" "ELF\x02\x01\x01", 7); // 64-bit, little-endian
+  for (size_t at = all.find(magic); at != StringRef::npos && found.size() < kMost;) {
+    const size_t here = at;
+    at = all.find(magic, here + 1);
+    auto elf = ELFFile<ELF64LE>::create(all.drop_front(here));
+    if (!elf) {
+      consumeError(elf.takeError());
+      continue;
+    }
+    const auto &header = elf->getHeader();
+    const bool movable = header.e_type == ELF::ET_DYN;
+    if (header.e_machine != ELF::EM_AARCH64 ||
+        !(movable || header.e_type == ELF::ET_EXEC))
+      continue;
+    auto headers = elf->program_headers();
+    if (!headers) {
+      consumeError(headers.takeError());
+      continue;
+    }
+    // Complete, with code, and of a size to allocate.
+    const uint64_t inFile = elf->getBufSize();
+    uint64_t fileEnd = 0, need = 0;
+    bool code = false, sound = true;
+    for (const auto &ph : *headers) {
+      if (ph.p_type != ELF::PT_LOAD)
+        continue;
+      sound &= ph.p_offset <= inFile && ph.p_filesz <= inFile - ph.p_offset &&
+               ph.p_filesz <= ph.p_memsz && ph.p_memsz <= kMostMemory &&
+               ph.p_vaddr <= (uint64_t(1) << 48);
+      if (!sound)
+        break;
+      fileEnd = std::max<uint64_t>(fileEnd, ph.p_offset + ph.p_filesz);
+      need += ph.p_memsz;
+      code |= (ph.p_flags & ELF::PF_X) && ph.p_filesz;
+      sound &= need <= kMostMemory;
+    }
+    if (!sound || !code || memory + need > kMostMemory)
+      continue;
+    EmbeddedElf e;
+    e.offset = here;
+    const uint64_t bias = movable ? alignTo(end, kAlign) : 0;
+    std::vector<std::string> unused;
+    mapProgramHeaders(*elf, BinaryImage::Arch::AArch64, e.segs, e.imports,
+                      unused, bias);
+    const bool isFree = llvm::none_of(e.segs, [&](const auto &s) {
+      return llvm::any_of(taken, [&](auto range) {
+        return s.addr < range.second && range.first < s.addr + s.bytes.size();
+      });
+    });
+    if (e.segs.empty() || !isFree)
+      continue;
+    const std::string prefix = outer.name + ".elf" + std::to_string(found.size());
+    for (BinaryImage::Segment &s : e.segs) {
+      s.name = prefix + s.name;
+      if (s.fileSize)
+        s.fileOffset += outer.fileOffset + here;
+      take(s);
+    }
+    for (const auto &ph : *headers)
+      if (ph.p_type == ELF::PT_GNU_RELRO)
+        e.relro.push_back({ph.p_vaddr + bias, ph.p_vaddr + ph.p_memsz + bias});
+    if (header.e_entry)
+      e.entry = header.e_entry + bias;
+    memory += need;
+    found.push_back(std::move(e));
+    at = all.find(magic, here + std::max<uint64_t>(fileEnd, 1));
+  }
+  return found;
 }
 
 /// A copy of the PE file `in` with every data directory whose range does
@@ -1813,16 +1914,18 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
   }
   if (auto *mo = dyn_cast<MachOObjectFile>(obj))
     addMachO(img, *mo);
-  img.addImportThunks();
   // Firmware (e.g. a multi-blob MBN) can map a payload read-only that it
   // will run once remapped: an r-- PT_LOAD densely full of AArch64
   // prologues and returns is code, so discovery and lifting should treat
   // it as such. Gated so read-only data (no prologues) is never disturbed,
-  // and only where the image already has real AArch64 code.
+  // and only where the image already has real AArch64 code. If it packs whole
+  // ELF files, those are mapped as programs of their own and it stays data.
+  std::vector<uint64_t> embeddedEntries;
   if (img.archKind == Arch::AArch64) {
     bool haveCode = false;
     for (const Segment &s : img.segs)
       haveCode |= s.executable;
+    std::vector<EmbeddedElf> embedded;
     for (Segment &s : img.segs) {
       if (!haveCode || s.executable || s.writable || s.bytes.size() < 0x1000)
         continue;
@@ -1837,6 +1940,19 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
       // At least three of each per 4 KiB (code runs ~8-20; data has none).
       if (pro >= 8 && rets >= 8 && pro * 4096 >= s.bytes.size() * 3 &&
           rets * 4096 >= s.bytes.size() * 3) {
+        std::vector<Segment> sofar = img.segs;
+        for (const EmbeddedElf &e : embedded)
+          sofar.insert(sofar.end(), e.segs.begin(), e.segs.end());
+        std::vector<EmbeddedElf> inside = mapEmbeddedElfs(s, sofar);
+        for (EmbeddedElf &e : inside) {
+          img.notes.push_back(("ELF file at 0x" + Twine::utohexstr(s.addr + e.offset) +
+                               " in a read-only segment: mapped at 0x" +
+                               Twine::utohexstr(e.segs.front().addr))
+                                  .str());
+          embedded.push_back(std::move(e));
+        }
+        if (!inside.empty())
+          continue;
         s.executable = true;
         img.notes.push_back(
             ("read-only segment at 0x" + Twine::utohexstr(s.addr) +
@@ -1845,7 +1961,19 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
                 .str());
       }
     }
+    for (EmbeddedElf &e : embedded) {
+      std::move(e.segs.begin(), e.segs.end(), std::back_inserter(img.segs));
+      img.imports.insert(e.imports.begin(), e.imports.end());
+      img.relro.insert(img.relro.end(), e.relro.begin(), e.relro.end());
+      if (e.entry)
+        embeddedEntries.push_back(e.entry);
+    }
+    std::sort(img.segs.begin(), img.segs.end(),
+              [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
   }
+  for (uint64_t e : embeddedEntries)
+    img.addFunctionStart(e, "");
+  img.addImportThunks();
   if (isa<ELFObjectFileBase>(obj))
     img.addEntryStubFunctions();
   return img;

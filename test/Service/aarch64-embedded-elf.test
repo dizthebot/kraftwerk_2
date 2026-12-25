@@ -1,0 +1,34 @@
+# Firmware with a read-only segment that packs an ELF file: the file is mapped
+# by its own program headers (its adrp find data by page, so not where it lies
+# in the container), relocated; the container stays data.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -pie -fPIE -fuse-ld=lld -Wl,-z,max-page-size=4096 -Wl,--no-dynamic-linker -Wl,-Ttext=0x2000 -Wl,-s %S/../Inputs/aarch64/embedded-inner.s -o %t/inner.elf
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -fuse-ld=lld -Wa,-I%t -T %S/../Inputs/aarch64/ro-code.ld %S/../Inputs/aarch64/embedded-outer.s -o %t/linked.elf
+# RUN: llvm-objcopy --strip-sections %t/linked.elf %t/fw.elf
+#
+# RUN: kraftwerk-lift %t/fw.elf --list-functions 2>&1 | FileCheck %s --check-prefix=NOTE
+# NOTE-NOT: lifted as code
+# NOTE: note: ELF file at 0x300020 in a read-only segment: mapped at 0x500000
+# NOTE-NOT: lifted as code
+#
+# Its entry point is a function; its string (by adrp) and the function its
+# relocated table points to are found.
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=list_functions --tool-args='{}' | FileCheck %s --check-prefix=FUNCS
+# FUNCS: 0x502000 {{.*}}sub_502000
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=search_strings --tool-args='{"pattern":"hello"}' | FileCheck %s --check-prefix=STR
+# STR-DAG: 0x30{{[0-9a-f]+}} "hello from inside"
+# STR-DAG: 0x50{{[0-9a-f]+}} "hello from inside"
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x502000","view":"c"}' | FileCheck %s --check-prefix=C
+# C: sub_502028("hello from inside")
+# C: sub_502038(
+#
+# The container's bytes are still there to read.
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x300020","size":4}' | FileCheck %s --check-prefix=BYTES
+# BYTES: 0x300020 7f 45 4c 46
+#
+# A header cut short, or sizes beyond the file: no program, and no crash.
+# RUN: %python -c "import sys; d=open(sys.argv[1],'rb').read(); i=d.rfind(b'\x7fELF'); b=bytearray(d); b[i+0x20:i+0x28]=b'\xff'*8; open(sys.argv[2],'wb').write(b)" %t/fw.elf %t/bad.elf
+# RUN: kraftwerk-lift %t/bad.elf --list-functions 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD-NOT: mapped at
+# BAD: read-only segment at 0x300000 holds code
