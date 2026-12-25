@@ -28,3 +28,11 @@
 # RUN: kraftwerk-server %t.exe --tool=read_bytes --tool-args='{"addr":"helper","len":5000}' | FileCheck %s --check-prefix=CAP
 # RUN: kraftwerk-server %t.exe --tool=read_bytes --tool-args='{"addr":"helper","count":5000}' | FileCheck %s --check-prefix=CAP
 # CAP: ; capped at 4096 bytes (asked for 5000); continue at read_bytes addr=0x
+
+# lift view c with decls=false drops the temporary-declaration block (a huge
+# function has thousands of lines of them) for a one-line count, so the output
+# starts at the logic. Default keeps the declarations.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"sum_to","view":"c","decls":false}' | FileCheck %s --check-prefix=NODECLS
+# NODECLS: temporaries declared here, elided
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"sum_to","view":"c"}' | FileCheck %s --check-prefix=DECLS
+# DECLS-NOT: temporaries declared here

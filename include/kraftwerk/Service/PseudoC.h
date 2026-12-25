@@ -61,7 +61,8 @@ PseudoC printPseudoC(llvm::Function &f, uint64_t base,
                      const PrototypeDB *types = nullptr,
                      const StringReader &readString = nullptr,
                      uint64_t entry = 0,
-                     const NameReader &nameOf = nullptr);
+                     const NameReader &nameOf = nullptr,
+                     bool elideTempDecls = false);
 
 /// Pseudo C without the library's headers: its non-standard #include lines
 /// replaced by what the text uses from `lib`: forward declarations of

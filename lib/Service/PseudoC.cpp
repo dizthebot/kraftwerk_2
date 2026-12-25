@@ -189,6 +189,7 @@ class Printer {
   std::string Print();
   int unsupported = 0;
   uint64_t base = 0; // Kraftwerk: image base (debug line = address - base + 1)
+  bool elide_temp_decls = false; // replace the SSA-temp decl block with a count
   std::string display_name; // Kraftwerk: the function's readable name
   std::vector<std::string> param_types; // Kraftwerk: prototype spellings
   // Kraftwerk: `this` of a C++ class (RTTI; kraftwerk.this_arg): accesses
@@ -6338,8 +6339,21 @@ std::string Printer::Print() {
           out << "    // " << *n << ": at " << Compute(&i).s << slot << "\n";
       }
   if (multi) {
-    for (auto &[t, ns] : decls) {
-      out << DeclList(t, ns);
+    // The SSA temporaries. A huge function has thousands; with
+    // elide_temp_decls the reader asked to drop the declaration block (the
+    // output no longer compiles, but is far smaller and starts at the logic).
+    if (elide_temp_decls) {
+      size_t n = 0;
+      for (auto &[t, ns] : decls)
+        n += ns.size();
+      if (n)
+        out << "    // " << n
+            << " temporaries declared here, elided (lift with decls=true to "
+               "show)\n";
+    } else {
+      for (auto &[t, ns] : decls) {
+        out << DeclList(t, ns);
+      }
     }
   }
   // a label only reached by falling through is dropped (-Wunused-label)
@@ -6369,7 +6383,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     llvm::Function &f, uint64_t base, const std::vector<std::string> &paramTypes,
     const std::string &retType, const std::vector<std::string> &paramFirstFields,
     const PrototypeDB *types, const StringReader &readString, uint64_t entry,
-    const NameReader &nameOf) {
+    const NameReader &nameOf, bool elideTempDecls) {
   std::set<const llvm::BasicBlock *> disabled;
   std::string text;
   unsigned unsupported = 0;
@@ -6385,6 +6399,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     p.entry_addr = entry;
     p.read_string = readString;
     p.name_of = nameOf;
+    p.elide_temp_decls = elideTempDecls;
     p.disabled_ivs = disabled;
     if (auto a = f.getFnAttribute("kraftwerk.this_arg"); a.isValid()) {
       unsigned k = 0;

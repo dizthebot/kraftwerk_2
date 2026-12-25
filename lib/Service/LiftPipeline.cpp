@@ -6770,7 +6770,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                                 if (n.empty() || std::isdigit((unsigned char)n[0]))
                                   return "";
                                 return n;
-                              });
+                              },
+                              req.elideTempDecls);
         };
         PseudoC pc = printC();
         // Types the user applied to temporaries (var:FUNC:KEY): found by

@@ -51,6 +51,10 @@ struct LiftRequest {
   /// code really reads) and returning rax if some return path sets it.
   /// Needs `abi`.
   bool returnRax = false;
+  /// Pseudo C (view c): drop the block of SSA-temporary declarations (a huge
+  /// function has thousands), replacing it with a count. The output no longer
+  /// compiles but is far smaller and starts at the logic.
+  bool elideTempDecls = false;
   /// With returnRax: summaries of callees (lifted or imports) that give
   /// calls their real argument count; unknown callees keep all argument
   /// registers.
