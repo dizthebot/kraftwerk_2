@@ -367,7 +367,8 @@ std::string Session::xrefPlace(const Xref &x) const {
   auto img = image();
   for (const BinaryImage::Segment &sg : img->segments())
     if (x.from >= sg.addr && x.from < sg.addr + sg.bytes.size())
-      return "data in " + (sg.name.empty() ? std::string("data") : sg.name);
+      return (sg.executable ? "no known function, " : "data in ") +
+             (sg.name.empty() ? std::string("data") : sg.name);
   return "data";
 }
 
@@ -1455,8 +1456,10 @@ void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
     for (uint64_t a : ext.instructions) {
       Insn in = disasm.decode(*img, a);
       if (in.target) {
-        XrefKind k = in.kind == Insn::Kind::Call ? XrefKind::Call
-                                                 : XrefKind::Jump;
+        // An AArch64 adr has a target too: an address taken, not a jump.
+        XrefKind k = a64 && llvm::StringRef(in.text).starts_with("adr") ? XrefKind::Data
+                     : in.kind == Insn::Kind::Call                      ? XrefKind::Call
+                                                                        : XrefKind::Jump;
         add(*in.target, {a, f.addr, k});
       }
       if (a64) {
@@ -1506,7 +1509,11 @@ void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
 }
 
 void Session::sortXrefs(std::vector<Xref> &v) {
-  llvm::sort(v, [](auto &x, auto &y) { return x.from < y.from; });
+  // Of two from one instruction, the one that knows its function.
+  llvm::sort(v, [](auto &x, auto &y) {
+    return std::make_tuple(x.from, !x.function, x.kind) <
+           std::make_tuple(y.from, !y.function, y.kind);
+  });
   v.erase(std::unique(v.begin(), v.end(),
                       [](auto &x, auto &y) { return x.from == y.from; }),
           v.end());
@@ -1517,16 +1524,63 @@ void Session::buildXrefs() {
     return;
   buildFunctions();
   buildStrings();
-  std::vector<uint64_t> sa;
+  std::vector<std::pair<uint64_t, uint64_t>> sa;
   sa.reserve(strs.size());
   for (const StringRefInfo &s : strs)
-    sa.push_back(s.addr);
+    sa.push_back({s.addr, s.addr + s.size()});
   xrefs = computeXrefs(funcs, sa);
   xrefsBuilt = true;
 }
 
+/// References of the AArch64 instructions in [from, to) of `sg`, whether a
+/// function is known there or not (`function` 0; sortXrefs prefers the ones
+/// that know theirs): adr, adrp + add, b and bl to one of `targets`
+/// (sorted). Words inside `strings` (sorted ranges) are text: "...0" and
+/// "...p" read as adr.
+static void addWordXrefs(const BinaryImage::Segment &sg, size_t from, size_t to,
+                         const std::vector<uint64_t> &targets,
+                         const std::vector<std::pair<uint64_t, uint64_t>> &strings,
+                         std::map<uint64_t, std::vector<Xref>> &out) {
+  struct Page {
+    uint64_t value = 0, at = 0;
+    bool known = false;
+  } pages[32];
+  size_t o = from + (4 - (sg.addr + from) % 4) % 4;
+  auto str = llvm::partition_point(
+      strings, [&](const auto &s) { return s.second <= sg.addr + o; });
+  for (; o + 4 <= to; o += 4) {
+    const uint64_t a = sg.addr + o;
+    while (str != strings.end() && str->second <= a)
+      ++str;
+    if (str != strings.end() && str->first < a + 4)
+      continue;
+    const uint32_t w = llvm::support::endian::read32le(sg.bytes.data() + o);
+    const unsigned rd = w & 31, rn = w >> 5 & 31;
+    uint64_t target = 0;
+    XrefKind kind = XrefKind::Data;
+    Page page; // what rd holds after this instruction
+    if ((w & 0x1f000000) == 0x10000000) { // adr, adrp
+      const int64_t imm =
+          llvm::SignExtend64<21>((w >> 5 & 0x7ffff) << 2 | (w >> 29 & 3));
+      if (w >> 31)
+        page = {(a & ~uint64_t(0xfff)) + uint64_t(imm) * 4096, a, true};
+      else
+        target = a + uint64_t(imm);
+    } else if ((w & 0xffc00000) == 0x91000000) { // add xd, xn, #imm
+      if (pages[rn].known && a - pages[rn].at <= 64)
+        target = pages[rn].value + (w >> 10 & 0xfff);
+    } else if ((w & 0x7c000000) == 0x14000000) { // b, bl
+      target = a + uint64_t(llvm::SignExtend64<26>(w & 0x3ffffff) * 4);
+      kind = w >> 31 ? XrefKind::Call : XrefKind::Jump;
+    }
+    pages[rd] = page; // (a store does not write it: a reference less)
+    if (target && llvm::binary_search(targets, target))
+      out[target].push_back({a, 0, kind});
+  }
+}
+
 std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs,
-                                                            const std::vector<uint64_t> &strings) {
+                                                            const std::vector<std::pair<uint64_t, uint64_t>> &strings) {
   unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
   std::vector<std::map<uint64_t, std::vector<Xref>>> parts(n);
   std::atomic<size_t> next{0};
@@ -1545,14 +1599,20 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
     auto img = image();
     const unsigned pb =
         img->pointerBytes();
-    std::vector<uint64_t> targets = strings;
+    // AArch64 firmware mixes data with the code, and has code no function is
+    // known for (exception vectors): executable segments are read too.
+    const bool a64 = img->arch() == BinaryImage::Arch::AArch64;
+    std::vector<uint64_t> targets;
+    targets.reserve(strings.size() + fs.size());
+    for (const auto &s : strings)
+      targets.push_back(s.first);
     for (const FunctionInfo &f : fs)
       targets.push_back(f.addr);
     llvm::sort(targets);
     struct Chunk { const BinaryImage::Segment *sg; size_t from, to; };
     std::vector<Chunk> chunks;
     for (const BinaryImage::Segment &sg : img->segments())
-      if (!sg.executable)
+      if (!sg.executable || a64)
         for (size_t o = 0; o < sg.bytes.size(); o += 1 << 20)
           chunks.push_back({&sg, o, std::min(sg.bytes.size(), o + (1 << 20))});
     std::atomic<size_t> nc{0};
@@ -1572,6 +1632,8 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
               continue;
             parts[t][v].push_back({a0 + o, 0, XrefKind::Data});
           }
+          if (a64 && k.sg->executable)
+            addWordXrefs(*k.sg, k.from, k.to, targets, strings, parts[t]);
         }
       });
     for (auto &t : ds)
@@ -1591,7 +1653,7 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
 void Session::prepareXrefs() {
   prepareStrings();
   std::vector<FunctionInfo> fs;
-  std::vector<uint64_t> sa;
+  std::vector<std::pair<uint64_t, uint64_t>> sa;
   {
     std::lock_guard<std::mutex> g(indexMu);
     if (xrefsBuilt)
@@ -1601,7 +1663,7 @@ void Session::prepareXrefs() {
     fs = funcs;
     sa.reserve(strs.size());
     for (const StringRefInfo &s : strs)
-      sa.push_back(s.addr);
+      sa.push_back({s.addr, s.addr + s.size()});
   }
   auto found = computeXrefs(fs, sa);
   std::lock_guard<std::mutex> g(indexMu);

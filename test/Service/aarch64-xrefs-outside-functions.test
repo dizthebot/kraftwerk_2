@@ -1,0 +1,24 @@
+# AArch64: references from code outside of known functions (exception vectors
+# of firmware) and from pointers in an executable segment are found; an adr is
+# a reference to data, not a jump.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,--section-start=.fw=0x200000 %S/../Inputs/aarch64/xrefs-outside.s -o %t/named.elf
+# RUN: llvm-objcopy --discard-all %t/named.elf %t/fw.elf
+#
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x200038"}' | FileCheck %s --check-prefix=NEAR
+# NEAR: 0x20000c data in no known function, .fw
+# NEAR-NEXT: ; 1 references
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x201000"}' | FileCheck %s --check-prefix=FAR
+# FAR: 0x20001c data in no known function, .fw
+# FAR-NEXT: ; 1 references
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x20002c"}' | FileCheck %s --check-prefix=REPORT
+# REPORT: 0x200010 call in no known function, .fw
+# REPORT-NEXT: 0x200020 jump in no known function, .fw
+# REPORT-NEXT: 0x200030 data in
+# REPORT-NEXT: ; 3 references
+#
+# In a function: once, with its name, and as data.
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x200024"}' | FileCheck %s --check-prefix=CALLBACK
+# CALLBACK: 0x200000 data in _start
+# CALLBACK-NEXT: ; 1 references

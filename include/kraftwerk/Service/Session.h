@@ -506,11 +506,11 @@ private:
   void addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
                   std::map<uint64_t, std::vector<Xref>> *into = nullptr);
   /// The cross references of `fs`, computed in parallel without locks.
-  /// Also pointers in data to `strings` (sorted string starts) and to the
+  /// Also pointers in data to `strings` (sorted: start, end) and to the
   /// functions' starts: kind Data, `function` 0 (string tables, vtables,
-  /// callback tables).
+  /// callback tables). On AArch64 also from code outside of known functions.
   std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs,
-                                                     const std::vector<uint64_t> &strings);
+                                                     const std::vector<std::pair<uint64_t, uint64_t>> &strings);
 
 public:
   /// Builds the cross-reference index; the function walks run without the
