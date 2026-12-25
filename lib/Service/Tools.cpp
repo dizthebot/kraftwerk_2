@@ -591,6 +591,69 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"callgraph",
+               "The transitive call graph around a function, as an indented "
+               "tree up to a depth: `up` follows callers (to trace a handler "
+               "back to an entry point), `down` follows callees. A function "
+               "already shown is marked `(seen)` and not expanded again.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"direction",
+                        json::Object{{"type", "string"},
+                                     {"enum", json::Array{"up", "down"}},
+                                     {"description", "up = callers (default), down = callees"}}},
+                       {"depth", prop("integer", "levels to expand, default 3, at most 8")},
+                       {"limit", prop("integer", "most nodes to print, default 200")}},
+                      {"addr"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 uint64_t start = ctx.session.functionContaining(addr).value_or(addr);
+                 bool up = argStr(a, "direction", "up") != "down";
+                 unsigned depth = unsigned(std::clamp<int64_t>(argInt(a, "depth", 3), 1, 8));
+                 unsigned limit = unsigned(std::clamp<int64_t>(argInt(a, "limit", 200), 1, 5000));
+                 auto img = ctx.session.image();
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 unsigned printed = 0;
+                 bool capped = false;
+                 std::set<uint64_t> expanded;
+                 auto neighbors = [&](uint64_t fn) {
+                   std::set<uint64_t> u;
+                   if (up) {
+                     for (const Xref &x : ctx.session.xrefsTo(fn))
+                       if (x.kind == XrefKind::Call && x.function)
+                         u.insert(x.function);
+                   } else {
+                     FunctionExtent ext = ctx.session.disassembler().walk(*img, fn);
+                     for (uint64_t c : ext.calls)
+                       u.insert(c);
+                   }
+                   return u;
+                 };
+                 std::function<void(uint64_t, unsigned)> walk = [&](uint64_t fn, unsigned d) {
+                   if (printed >= limit) {
+                     capped = true;
+                     return;
+                   }
+                   for (unsigned i = 0; i < d; ++i)
+                     os << "  ";
+                   os << ctx.session.displayName(fn) << " (" << hex(fn) << ")";
+                   ++printed;
+                   if (!expanded.insert(fn).second) {
+                     os << " (seen)\n";
+                     return;
+                   }
+                   os << "\n";
+                   if (d < depth)
+                     for (uint64_t n : neighbors(fn))
+                       walk(n, d + 1);
+                 };
+                 walk(start, 0);
+                 if (capped)
+                   os << "; stopped at " << limit
+                      << " nodes (raise limit or lower depth)\n";
+                 return out;
+               }});
+
   t.push_back({"xrefs_to",
                "Instructions that call, jump to or reference (RIP-relative) "
                "an address, and pointers to it in data (for strings and function "
@@ -1401,6 +1464,102 @@ std::vector<Tool> makeTools() {
                    else if (img->isExecutable(v))
                      os << "  (code)";
                    os << "\n";
+                 }
+                 return out;
+               }});
+
+  t.push_back({"read_struct",
+               "Decode an array of fixed-layout records in one call (a dispatch "
+               "table, a vtable, a config array) instead of paging raw bytes. "
+               "Each field has a name, a type and an offset (offset defaults to "
+               "the end of the previous field). Types: u8/u16/u32/u64 and "
+               "i8/i16/i32/i64 (little-endian integers), ptr (an 8-byte pointer, "
+               "with the name of what it points to), cstr (an 8-byte pointer to "
+               "a C string, shown). stride defaults to the packed end of the "
+               "last field.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"fields",
+                        json::Object{{"type", "array"},
+                                     {"description",
+                                      "[{name, type, off}]; off is optional"},
+                                     {"items", json::Object{{"type", "object"}}}}},
+                       {"count", prop("integer", "records, default 1, at most 1024")},
+                       {"stride", prop("integer", "bytes per record (default: packed field end)")}},
+                      {"addr", "fields"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 const json::Array *fs = a.getArray("fields");
+                 if (!fs || fs->empty())
+                   throw ToolError{"fields is required: a list of {name, type, off}"};
+                 struct Field {
+                   std::string name, type;
+                   unsigned off, size;
+                 };
+                 auto sizeOf = [](llvm::StringRef t) -> unsigned {
+                   if (t == "u8" || t == "i8")
+                     return 1;
+                   if (t == "u16" || t == "i16")
+                     return 2;
+                   if (t == "u32" || t == "i32")
+                     return 4;
+                   if (t == "u64" || t == "i64" || t == "ptr" || t == "cstr")
+                     return 8;
+                   return 0;
+                 };
+                 std::vector<Field> fields;
+                 unsigned cursor = 0;
+                 for (const json::Value &v : *fs) {
+                   const json::Object *o = v.getAsObject();
+                   if (!o)
+                     throw ToolError{"each field is an object {name, type, off}"};
+                   std::string ty = o->getString("type").value_or("u64").str();
+                   unsigned sz = sizeOf(ty);
+                   if (!sz)
+                     throw ToolError{"unknown field type '" + ty +
+                                     "' (u8/u16/u32/u64, i8/i16/i32/i64, ptr, cstr)"};
+                   unsigned off = unsigned(o->getInteger("off").value_or(int64_t(cursor)));
+                   std::string nm =
+                       o->getString("name").value_or("f" + std::to_string(fields.size())).str();
+                   fields.push_back({nm, ty, off, sz});
+                   cursor = off + sz;
+                 }
+                 unsigned packed = 0;
+                 for (const Field &f : fields)
+                   packed = std::max(packed, f.off + f.size);
+                 unsigned stride = unsigned(std::max<int64_t>(argInt(a, "stride", packed), 1));
+                 unsigned count = unsigned(std::clamp<int64_t>(argInt(a, "count", 1), 1, 1024));
+                 auto img = ctx.session.image();
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 for (unsigned i = 0; i < count; ++i) {
+                   uint64_t base = addr + uint64_t(stride) * i;
+                   os << hex(base) << "  [" << i << "]\n";
+                   for (const Field &f : fields) {
+                     auto b = img->bytesAt(base + f.off);
+                     if (b.size() < f.size) {
+                       os << "  " << f.name << " = <out of range>\n";
+                       continue;
+                     }
+                     uint64_t val = 0;
+                     for (unsigned j = 0; j < f.size; ++j)
+                       val |= uint64_t(b[j]) << (8 * j);
+                     os << "  " << f.name << " = " << hex(val);
+                     if (f.type[0] == 'i') {
+                       int64_t s = int64_t(val << (64 - 8 * f.size)) >> (64 - 8 * f.size);
+                       if (s < 0)
+                         os << " (" << s << ")";
+                     } else if (f.type == "ptr") {
+                       std::string n = ctx.session.nameAt(val);
+                       if (!n.empty())
+                         os << "  " << n;
+                       else if (img->isExecutable(val))
+                         os << "  (code)";
+                     } else if (f.type == "cstr") {
+                       if (auto s = argnotes::cString(*img, val, 1))
+                         os << "  \"" << *s << '"';
+                     }
+                     os << "\n";
+                   }
                  }
                  return out;
                }});

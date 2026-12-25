@@ -25,6 +25,28 @@
 # RUN: kraftwerk-server %t.exe --tool=search_strings --tool-args='{"pattern":"(stage"}' | FileCheck %s --check-prefix=BADRE
 # BADRE: no (?i) inline flags, look-around, or non-greedy
 
+# callgraph traces the transitive call graph: `down` the callees, `up` the
+# callers, as an indented tree. caller() calls store_global() and helper();
+# five_args() is called by calls_five().
+# RUN: kraftwerk-server %t.exe --tool=callgraph --tool-args='{"name":"caller","direction":"down","depth":2}' | FileCheck %s --check-prefix=CGDOWN
+# CGDOWN: caller (0x
+# CGDOWN-DAG: store_global (0x
+# CGDOWN-DAG: helper (0x
+# RUN: kraftwerk-server %t.exe --tool=callgraph --tool-args='{"name":"five_args","direction":"up","depth":2}' | FileCheck %s --check-prefix=CGUP
+# CGUP: five_args (0x
+# CGUP-NEXT: calls_five (0x
+
+# read_struct decodes an array of fixed-layout records in one call: a named
+# field per line, by type and offset; stride defaults to the packed field end.
+# RUN: kraftwerk-server %t.exe --tool=read_struct --tool-args='{"addr":"five_args","count":2,"fields":[{"name":"lo","type":"u32"},{"name":"hi","type":"u32"}]}' | FileCheck %s --check-prefix=RS
+# RS: [0]
+# RS: lo = 0x
+# RS: hi = 0x
+# RS: [1]
+# An unknown field type is reported.
+# RUN: kraftwerk-server %t.exe --tool=read_struct --tool-args='{"addr":"five_args","fields":[{"name":"x","type":"q128"}]}' | FileCheck %s --check-prefix=RSBAD
+# RSBAD: unknown field type 'q128'
+
 # helper(2) + 3 * helper(3) = 14 + 63
 # RUN: kraftwerk-server %t.exe --tool=emulate --tool-args='{"addr":"caller","args":["2","3"]}' | FileCheck %s --check-prefix=EMU
 # EMU: stop: the entry point returned

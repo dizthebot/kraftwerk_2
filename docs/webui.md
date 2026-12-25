@@ -276,8 +276,8 @@ large results stay on the server.
 
 | Group | Tools |
 |---|---|
-| Navigate | `list_functions(filter, offset, limit)`, `function_info(addr)`, `xrefs_to(addr)` (direct calls and jumps found by scanning executable sections), `search_strings(pattern)`, `search_bytes(hex)`, `list_imports(filter)` (with prototypes), `list_segments()`, `lookup_prototype(name)` (header or mangling prototype; `prefix*` lists names; points out struct pointer parameters), `lookup_type(name)` (struct/union layout with this target's offsets, typedefs, enum constants) |
-| Read | `disassemble(addr, count)`, `read_bytes(addr, len)`, `read_qwords(addr, count)` |
+| Navigate | `list_functions(filter, offset, limit)`, `function_info(addr)`, `callgraph(addr, direction, depth, limit)` (transitive call tree; `up` = callers, for handler-to-entry tracing, `down` = callees), `xrefs_to(addr)` (direct calls and jumps found by scanning executable sections), `search_strings(pattern, case_sensitive)` (LLVM/POSIX-extended regex, case-insensitive by default), `search_bytes(hex)`, `list_imports(filter)` (with prototypes), `list_segments()`, `lookup_prototype(name)` (header or mangling prototype; `prefix*` lists names; points out struct pointer parameters), `lookup_type(name)` (struct/union layout with this target's offsets, typedefs, enum constants) |
+| Read | `disassemble(addr, count)`, `read_bytes(addr, len)`, `read_qwords(addr, count)`, `read_struct(addr, fields, count, stride)` (an array of fixed-layout records in one call; field types `u8`..`u64`, `i8`..`i64`, `ptr`, `cstr`) |
 | Lift | `lift(addr, view, abi, resolve, mba)` with `view` one of `mach`, `llvm`, `llvm_o2`, `asm`; `lift_diagnostics(addr, abi)` (unsupported instructions, unresolved jumps with the shape of their target, resolve statistics) |
 | Transform | `simplify_mba(expr, bits)` (SiMBA, if built with it), `compile_llvm(ir, opt)` → assembly |
 | Emulate | `emulate(addr, args, regs, stop_at, max_insns, trace)` → final registers, return value, API calls, memory writes, stop reason, optionally the executed addresses; `run_loader(args, stop_at, calls, max_insns, anyway)` → API log, resolved slots |
