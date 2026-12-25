@@ -93,6 +93,21 @@ def : Sem<["popf"],
            (set (flag CF), (testbit $v, 0)), (set (flag PF), (testbit $v, 2)),
            (set (flag AF), (testbit $v, 4)), (set (flag ZF), (testbit $v, 6)),
            (set (flag SF), (testbit $v, 7)), (set (flag OF), (testbit $v, 11))]>;
+// 32-bit pushfd/popfd (9C / 9D in i386 mode).
+def : Sem<["pushfd"],
+          [(push (or (cst 0x202, 32),
+                 (or (zext 32, (flag CF)),
+                 (or (shl (zext 32, (flag PF)), 2),
+                 (or (shl (zext 32, (flag AF)), 4),
+                 (or (shl (zext 32, (flag ZF)), 6),
+                 (or (shl (zext 32, (flag SF)), 7),
+                     (shl (zext 32, (flag OF)), 11))))))))]>;
+def : Sem<["popfd"],
+          [(bind $v, (load 32, (gpr RSP))),
+           (set (gpr RSP), (add (gpr RSP), 4)),
+           (set (flag CF), (testbit $v, 0)), (set (flag PF), (testbit $v, 2)),
+           (set (flag AF), (testbit $v, 4)), (set (flag ZF), (testbit $v, 6)),
+           (set (flag SF), (testbit $v, 7)), (set (flag OF), (testbit $v, 11))]>;
 def : Sem<["lahf"],
           [(bind $ah, (or (cst 0x02, 8),
                       (or (zext 8, (flag CF)),

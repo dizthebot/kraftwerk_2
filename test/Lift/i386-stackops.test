@@ -1,0 +1,7 @@
+# i386 instructions completed by the i386 semantics patch, each checked exact
+# against Unicorn over random trials: 32-bit `rep stosb` (string op, rejected
+# before), `pushfd`/`popfd` (flags saved across a clobbering add), and `leave`
+# (32-bit: `mov esp, ebp; pop ebp`, not the 64-bit 8-byte form).
+# RUN: clang --target=i386-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,0 %S/../Inputs/i386/stackops.s -o %t
+# RUN: kraftwerk-difftest %t --trials=200 --func=probe:any,any | FileCheck %s
+# CHECK: PASS probe

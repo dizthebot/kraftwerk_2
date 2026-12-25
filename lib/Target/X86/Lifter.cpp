@@ -321,8 +321,10 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
   Location loc = ctx.locFor(addr);
   if (in.insn.meta.category == ZYDIS_CATEGORY_STRINGOP) {
     // 32-bit addresses in 64-bit code (a 0x67 prefix) without rep: esi and
-    // edi, below.
-    if (in.insn.address_width != 64 && (mode32 || in.isRepString())) {
+    // edi, below. i386 registers already keep zero-extended 32-bit values in
+    // the 64-bit containers, so string instructions can use the same
+    // semantics there.
+    if (!mode32 && in.insn.address_width != 64 && in.isRepString()) {
       err = "string instruction with 32-bit addresses: '" + in.text + "'";
       return Status::Error;
     }
@@ -399,6 +401,22 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
         return Status::Ok;
       }
     }
+  }
+  // i386 `leave`: mov esp, ebp; pop ebp — a 32-bit load of EBP from [EBP]
+  // and ESP = EBP + 4. The generic semantic is 64-bit (8-byte load and +8).
+  if (mode32 && in.insn.mnemonic == ZYDIS_MNEMONIC_LEAVE) {
+    Value ebp32 = sb.reg(Reg::RBP, 32);
+    Value saved = sb.load(32, sb.gpr(Reg::RBP));
+    sb.setReg(Reg::RBP, 32, saved);
+    sb.setReg(Reg::RSP, 32, sb.add(ebp32, sb.cst(4, 32)));
+    if (failed(sb.finish())) {
+      err = sb.error();
+      return Status::Failed;
+    }
+    term = sb.terminator();
+    auto out = state.flatten();
+    flat.assign(out.begin(), out.end());
+    return Status::Ok;
   }
   // Windows x64 Control Flow Guard & `jmp rax` dispatch thunks:
   //   call qword ptr [__guard_dispatch_icall_fptr]  ->  call rax
