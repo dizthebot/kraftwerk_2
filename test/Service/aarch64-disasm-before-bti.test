@@ -1,0 +1,25 @@
+# disassemble `before` at a br-table case target (a `bti j` landing pad):
+# linear back-decode must cross the preceding case's terminator (and, further
+# back, the dispatch `br`) and fill the requested context. A past build
+# returned nothing here, so the caller had to guess an earlier address.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,disp -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/disasm-before-bti.s -o %t/s.elf
+#
+# case2 (a bti-j landing pad) is at 0x20002c. `before` count=4 backs up past
+# the `b` terminator at 0x200028 that ends case1.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x20002c","count":4,"before":true}' | FileCheck %s --check-prefix=NEAR
+# NEAR:      0x20001c  b 0x200038
+# NEAR:      0x200020  bti j
+# NEAR:      0x200024  mov w0, #1
+# NEAR:      0x200028  b 0x200038
+#
+# A larger `before` at case1 (0x200020) backs up across the indirect dispatch
+# `br x9` at 0x200010.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x200020","count":6,"before":true}' | FileCheck %s --check-prefix=FAR
+# FAR:      0x200008  ldrb w10, [x8, x25]
+# FAR:      0x20000c  add x9, x9, x10, lsl #2
+# FAR:      0x200010  br x9
+# FAR:      0x200014  bti j
+# FAR:      0x200018  mov w0, #0
+# FAR:      0x20001c  b 0x200038

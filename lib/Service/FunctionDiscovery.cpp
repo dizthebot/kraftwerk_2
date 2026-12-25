@@ -1028,8 +1028,27 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
   std::map<uint64_t, Walk> walks;
   std::mutex mu; // known, source, walks
 
+  const bool a64 = img.arch() == BinaryImage::Arch::AArch64;
+  // An AArch64 `bti j` (jump-only) landing pad is, by the BTI contract, the
+  // target of an indirect branch (a `br` jump-table case), never a call or a
+  // function entry -- those are `bti c` or `bti jc`. A guessed start there
+  // (the `adr` base of a code-relative jump table is taken as a pointer, and
+  // its target is the first case) fragments the enclosing function into one
+  // bogus "function" per switch case. Reject such a start unless it comes
+  // from an authoritative source (a real call, a seed, an FDE).
+  auto branchOnlyLandingPad = [&](uint64_t a) {
+    if (!a64 || a % 4 || !img.isExecutable(a))
+      return false;
+    Insn in = dis.decode(img, a);
+    StringRef t = in.text;
+    return in.mnemonic == "bti" && t.contains(" j") && !t.contains(" c") &&
+           !t.contains("jc");
+  };
   auto better = [](FunctionSource a, FunctionSource b) { return int(a) < int(b); };
   auto addStart = [&](uint64_t a, FunctionSource s) { // with mu held; true if new
+    if (s != FunctionSource::Seed && s != FunctionSource::EhFrame &&
+        s != FunctionSource::Call && branchOnlyLandingPad(a))
+      return false;
     auto [it, fresh] = source.try_emplace(a, s);
     if (!fresh && better(s, it->second))
       it->second = s;

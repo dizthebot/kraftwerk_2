@@ -1,0 +1,17 @@
+# A `bti j` (jump-only) landing pad is, by the BTI contract, the target of an
+# indirect branch (a `br` jump-table case), never a call or function entry
+# (those are `bti c` / `bti jc`). Discovery used to take the `adr` base of a
+# code-relative jump table as a function pointer and register its target -- a
+# `bti j` case -- as a function, fragmenting the enclosing function into one
+# bogus "function" per switch case. Such pads must not become function starts.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,disp -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/disasm-before-bti.s -o %t/s.elf
+#
+# Only the entry `disp` is a function; the bti-j pads case0/case1/case2
+# (0x200014, 0x200020, 0x20002c) are not registered.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{"list":true}' | FileCheck %s
+# CHECK: 0x200000-{{[0-9a-fx]+}} seed disp
+# CHECK-NOT: 0x200014
+# CHECK-NOT: 0x200020
+# CHECK-NOT: 0x20002c
