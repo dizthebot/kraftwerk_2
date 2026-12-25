@@ -145,6 +145,232 @@ static void addSection(BinaryImage::Segment &seg, const SectionRef &sec) {
       std::copy(contents->begin(), contents->end(), seg.bytes.begin());
 }
 
+/// Where an ELF file without usable section headers puts what it was linked
+/// at (see mapProgramHeaders).
+struct LoadedRange {
+  uint64_t linked, size, at;
+};
+
+/// Maps the PT_LOAD segments of an ELF file that has no section headers
+/// (firmware, `strip --strip-sections`) and applies the relocations its
+/// dynamic segment lists. Firmware may be linked at 0 with the place it is
+/// loaded to in p_paddr only: when a segment has p_vaddr 0 and a p_paddr, all
+/// are put at their p_paddr. (Not that one alone: code finds its data by the
+/// distance between segments.)
+template <class ELFT>
+static std::vector<LoadedRange>
+mapProgramHeaders(const ELFFile<ELFT> &elf, BinaryImage::Arch arch,
+                  std::vector<BinaryImage::Segment> &segs,
+                  std::map<uint64_t, std::string> &imports,
+                  std::vector<std::string> &notes) {
+  using Arch = BinaryImage::Arch;
+  std::vector<LoadedRange> ranges;
+  auto headers = elf.program_headers();
+  if (!headers) {
+    consumeError(headers.takeError());
+    return ranges;
+  }
+  auto isLoaded = [](const typename ELFT::Phdr &ph) {
+    return ph.p_type == ELF::PT_LOAD && (ph.p_memsz || ph.p_filesz);
+  };
+  const bool physical = llvm::any_of(*headers, [&](const auto &ph) {
+    return isLoaded(ph) && !ph.p_vaddr && ph.p_paddr;
+  });
+  const uint64_t inFile = elf.getBufSize();
+  // The most zero-fill (bss) to add across all segments: a crafted p_memsz is
+  // arbitrary, so this bounds what one file can allocate. Real firmware needs
+  // under a megabyte; a generous cap keeps a damaged header from exhausting
+  // memory (and many such loads at once with it).
+  uint64_t zeros = uint64_t(64) << 20;
+  bool cutOff = false;
+  for (const auto &ph : *headers) {
+    if (!isLoaded(ph))
+      continue;
+    const uint64_t offset = ph.p_offset, want = ph.p_filesz;
+    const uint64_t have =
+        offset < inFile ? std::min(want, inFile - offset) : 0;
+    uint64_t rest = std::max<uint64_t>(ph.p_memsz, want) - have;
+    cutOff |= have != want || rest > zeros;
+    rest = std::min(rest, zeros);
+    zeros -= rest;
+    if (!(have + rest))
+      continue;
+    BinaryImage::Segment seg;
+    seg.addr = physical && ph.p_paddr ? ph.p_paddr : ph.p_vaddr;
+    seg.name = ".seg" + std::to_string(ranges.size());
+    seg.executable = ph.p_flags & ELF::PF_X;
+    seg.writable = ph.p_flags & ELF::PF_W;
+    seg.fileOffset = have ? offset : 0;
+    seg.fileSize = have;
+    seg.bytes.assign(elf.base() + (have ? offset : 0),
+                     elf.base() + (have ? offset + have : 0));
+    seg.bytes.resize(have + rest, 0);
+    ranges.push_back({ph.p_vaddr, have + rest, seg.addr});
+    segs.push_back(std::move(seg));
+  }
+  if (ranges.empty())
+    return ranges;
+  notes.push_back("no section headers: " + std::to_string(ranges.size()) +
+                  " segments mapped from the program headers" +
+                  (physical ? ", at their physical addresses" : "") +
+                  (cutOff ? " (some larger than the file or 1 GiB: cut off)"
+                          : ""));
+
+  auto placed = [&](uint64_t linked) {
+    for (const LoadedRange &r : ranges)
+      if (linked >= r.linked && linked - r.linked < r.size)
+        return r.at + (linked - r.linked);
+    return linked + (ranges.front().at - ranges.front().linked); // an end
+  };
+  // `size` bytes at a linked address, or null.
+  auto bytesAt = [&](uint64_t linked, uint64_t size) -> uint8_t * {
+    const uint64_t at = placed(linked);
+    for (BinaryImage::Segment &seg : segs)
+      if (at >= seg.addr && at - seg.addr < seg.bytes.size() &&
+          size <= seg.bytes.size() - (at - seg.addr))
+        return seg.bytes.data() + (at - seg.addr);
+    return nullptr;
+  };
+  // Read by hand: ELFFile::dynamicEntries refuses a table with anything after
+  // its end mark, which firmware has.
+  std::map<uint64_t, uint64_t> tags;
+  for (const auto &ph : *headers) {
+    if (ph.p_type != ELF::PT_DYNAMIC)
+      continue;
+    using Dyn = typename ELFT::Dyn;
+    const uint64_t offset = ph.p_offset, size = ph.p_filesz;
+    for (uint64_t at = 0; at + sizeof(Dyn) <= size && offset < inFile &&
+                          at + sizeof(Dyn) <= inFile - offset;
+         at += sizeof(Dyn)) {
+      Dyn entry;
+      std::memcpy(&entry, elf.base() + offset + at, sizeof(entry));
+      if (entry.getTag() == ELF::DT_NULL)
+        break;
+      tags.try_emplace(uint64_t(entry.getTag()), uint64_t(entry.getVal()));
+    }
+  }
+  auto tag = [&](uint64_t which) {
+    auto it = tags.find(which);
+    return it == tags.end() ? uint64_t(0) : it->second;
+  };
+  using Word = typename ELFT::uint; // a pointer, in the file's byte order
+  auto read = [](const uint8_t *from) {
+    return support::endian::read<Word, ELFT::Endianness>(from);
+  };
+  auto write = [](uint8_t *to, uint64_t value) {
+    support::endian::write<Word, ELFT::Endianness>(to, Word(value));
+  };
+  unsigned relative = 0, absolute = 0, globDat = 0, jumpSlot = 0;
+  switch (arch) {
+  case Arch::X86_64:
+    relative = ELF::R_X86_64_RELATIVE, absolute = ELF::R_X86_64_64;
+    globDat = ELF::R_X86_64_GLOB_DAT, jumpSlot = ELF::R_X86_64_JUMP_SLOT;
+    break;
+  case Arch::X86_32:
+    relative = ELF::R_386_RELATIVE, absolute = ELF::R_386_32;
+    globDat = ELF::R_386_GLOB_DAT, jumpSlot = ELF::R_386_JUMP_SLOT;
+    break;
+  case Arch::AArch64:
+    relative = ELF::R_AARCH64_RELATIVE, absolute = ELF::R_AARCH64_ABS64;
+    globDat = ELF::R_AARCH64_GLOB_DAT, jumpSlot = ELF::R_AARCH64_JUMP_SLOT;
+    break;
+  case Arch::ARM:
+    relative = ELF::R_ARM_RELATIVE, absolute = ELF::R_ARM_ABS32;
+    globDat = ELF::R_ARM_GLOB_DAT, jumpSlot = ELF::R_ARM_JUMP_SLOT;
+    break;
+  case Arch::RISCV64:
+  case Arch::RISCV32:
+    relative = ELF::R_RISCV_RELATIVE;
+    absolute = ELFT::Is64Bits ? ELF::R_RISCV_64 : ELF::R_RISCV_32;
+    globDat = absolute, jumpSlot = ELF::R_RISCV_JUMP_SLOT;
+    break;
+  default:
+    return ranges;
+  }
+  auto apply = [&](uint64_t offset, unsigned type, unsigned symbol,
+                   std::optional<uint64_t> given) {
+    uint8_t *slot = bytesAt(offset, sizeof(Word));
+    if (!slot)
+      return;
+    // The addend: with the relocation, or in the slot.
+    const uint64_t addend = given ? *given : read(slot);
+    if (type == relative) {
+      write(slot, placed(addend));
+      return;
+    }
+    if (type != absolute && type != globDat && type != jumpSlot)
+      return;
+    using Sym = typename ELFT::Sym;
+    const uint8_t *entry =
+        bytesAt(tag(ELF::DT_SYMTAB) + uint64_t(symbol) * sizeof(Sym),
+                sizeof(Sym));
+    if (!symbol || !tag(ELF::DT_SYMTAB) || !entry)
+      return;
+    Sym sym;
+    std::memcpy(&sym, entry, sizeof(Sym));
+    if (sym.st_shndx != ELF::SHN_UNDEF) {
+      write(slot, placed(sym.st_value) + (type == absolute ? addend : 0));
+      return;
+    }
+    std::string name;
+    if (tag(ELF::DT_STRTAB))
+      for (uint64_t at = tag(ELF::DT_STRTAB) + sym.st_name; name.size() < 4096;
+           ++at) {
+        const uint8_t *c = bytesAt(at, 1);
+        if (!c || !*c)
+          break;
+        name.push_back(char(*c));
+      }
+    if (!name.empty())
+      imports[placed(offset)] = name;
+  };
+  auto applyTable = [&](uint64_t table, uint64_t size, bool addends) {
+    using Rel = typename ELFT::Rel;
+    using Rela = typename ELFT::Rela;
+    const uint64_t each = addends ? sizeof(Rela) : sizeof(Rel);
+    for (uint64_t i = 0; table && i < size / each; ++i) {
+      const uint8_t *from = bytesAt(table + i * each, each);
+      if (!from)
+        return;
+      if (addends) {
+        Rela r;
+        std::memcpy(&r, from, sizeof(r));
+        apply(r.r_offset, r.getType(false), r.getSymbol(false),
+              uint64_t(int64_t(r.r_addend)));
+      } else {
+        Rel r;
+        std::memcpy(&r, from, sizeof(r));
+        apply(r.r_offset, r.getType(false), r.getSymbol(false), std::nullopt);
+      }
+    }
+  };
+  applyTable(tag(ELF::DT_RELA), tag(ELF::DT_RELASZ), true);
+  applyTable(tag(ELF::DT_REL), tag(ELF::DT_RELSZ), false);
+  applyTable(tag(ELF::DT_JMPREL), tag(ELF::DT_PLTRELSZ),
+             tag(ELF::DT_PLTREL) == ELF::DT_RELA);
+  // Packed relative relocations: an address, then bitmaps of the words
+  // after it.
+  uint64_t next = 0;
+  for (uint64_t i = 0;
+       tag(ELF::DT_RELR) && i < tag(ELF::DT_RELRSZ) / sizeof(Word); ++i) {
+    const uint8_t *from =
+        bytesAt(tag(ELF::DT_RELR) + i * sizeof(Word), sizeof(Word));
+    if (!from)
+      break;
+    const uint64_t entry = read(from);
+    if (!(entry & 1)) {
+      apply(entry, relative, 0, std::nullopt);
+      next = entry + sizeof(Word);
+      continue;
+    }
+    for (unsigned bit = 1; bit < 8 * sizeof(Word); ++bit)
+      if (entry >> bit & 1)
+        apply(next + (bit - 1) * sizeof(Word), relative, 0, std::nullopt);
+    next += (8 * sizeof(Word) - 1) * sizeof(Word);
+  }
+  return ranges;
+}
+
 /// A copy of the PE file `in` with every data directory whose range does
 /// not fit in SizeOfImage cleared, or null if nothing needed clearing.
 static std::unique_ptr<MemoryBuffer> sanitizePE(const MemoryBuffer &in) {
@@ -1023,6 +1249,22 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
     }
     img.segs.push_back(std::move(seg));
   }
+  // An ELF file without section headers: by its program headers.
+  std::vector<LoadedRange> ranges;
+  if (img.segs.empty() && !obj->isRelocatableObject()) {
+    auto map = [&](const auto &elf) {
+      ranges = mapProgramHeaders(elf.getELFFile(), img.archKind, img.segs,
+                                 img.imports, img.notes);
+    };
+    if (auto *elf = dyn_cast<ELF64LEObjectFile>(obj))
+      map(*elf);
+    else if (auto *elf = dyn_cast<ELF32LEObjectFile>(obj))
+      map(*elf);
+    else if (auto *elf = dyn_cast<ELF64BEObjectFile>(obj))
+      map(*elf);
+    else if (auto *elf = dyn_cast<ELF32BEObjectFile>(obj))
+      map(*elf);
+  }
   std::sort(img.segs.begin(), img.segs.end(),
             [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
 
@@ -1526,6 +1768,14 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
       img.entry = *start;
     else
       consumeError(start.takeError());
+    // Segments put at their physical addresses: the entry point may be one
+    // already, or where it was linked.
+    if (!img.isExecutable(img.entry))
+      for (const LoadedRange &r : ranges)
+        if (img.entry >= r.linked && img.entry - r.linked < r.size) {
+          img.entry = r.at + (img.entry - r.linked);
+          break;
+        }
     if (img.archKind == Arch::BPF && img.entry == 0 && !img.funcs.empty())
       img.entry = img.funcs.front();
   }

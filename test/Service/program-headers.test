@@ -1,0 +1,49 @@
+# ELF files without section headers (firmware, llvm-objcopy --strip-sections):
+# mapped by their program headers (mapProgramHeaders, BinaryImage.cpp).
+# RUN: rm -rf %t && mkdir -p %t
+#
+# Linked at 0, with where it is loaded in p_paddr only. All segments go there,
+# not just the one at 0: `lea table(%rip)` has to reach the data. The table of
+# functions is filled in by relative relocations, .bss is zeros.
+# RUN: clang --target=x86_64-linux-gnu -nostdlib -pie -fPIE -fuse-ld=lld -Wl,-z,notext -Wl,-T,%S/../Inputs/firmware/image.ld %S/../Inputs/firmware/image.s -o %t/image.elf
+# RUN: llvm-objcopy --strip-sections %t/image.elf %t/image.img
+# RUN: kraftwerk-server %t/image.img --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x80000000","count":3}' | FileCheck %s --check-prefix=CODE
+# CODE: 0x80000000 {{.*}}0x80004000
+# RUN: kraftwerk-lift %t/image.img --list-functions 2>&1 | FileCheck %s --check-prefix=NOTE
+# NOTE: no section headers: 2 segments mapped from the program headers, at their physical addresses{{$}}
+# RUN: kraftwerk-server %t/image.img --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x80004000","size":16}' | FileCheck %s --check-prefix=TABLE
+# TABLE: 0x80004000 20 00 00 80 00 00 00 00 30 00 00 80 00 00 00 00
+# RUN: kraftwerk-server %t/image.img --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x80007000","size":4}' | FileCheck %s --check-prefix=BSS
+# BSS: 0x80007000 00 00 00 00
+# RUN: kraftwerk-server %t/image.img --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x4000","size":4}' 2>&1 | FileCheck %s --check-prefix=NOT-LINKED
+# NOT-LINKED: unmapped address
+# Its functions, the two in the table among them; the entry point (0, where it
+# was linked) is the first.
+# RUN: kraftwerk-server %t/image.img --project-dir=%t --tool=discover_functions --tool-args='{"list":true}' | FileCheck %s --check-prefix=FUNCS
+# FUNCS-DAG: 0x80000000
+# FUNCS-DAG: 0x80000020
+# FUNCS-DAG: 0x80000030
+#
+# The same relocations packed (DT_RELR).
+# RUN: clang --target=x86_64-linux-gnu -nostdlib -pie -fPIE -fuse-ld=lld -Wl,-z,notext -Wl,--pack-dyn-relocs=relr -Wl,-T,%S/../Inputs/firmware/image.ld %S/../Inputs/firmware/image.s -o %t/relr.elf
+# RUN: llvm-objcopy --strip-sections %t/relr.elf %t/relr.img
+# RUN: kraftwerk-server %t/relr.img --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x80004000","size":16}' | FileCheck %s --check-prefix=TABLE
+#
+#
+# With the addend in the slot (i386).
+# RUN: clang --target=i386-linux-gnu -nostdlib -pie -fPIE -fuse-ld=lld -Wl,-z,notext -Wl,-T,%S/../Inputs/firmware/image.ld %S/../Inputs/firmware/image32.s -o %t/image32.elf
+# RUN: llvm-objcopy --strip-sections %t/image32.elf %t/image32.img
+# RUN: kraftwerk-server %t/image32.img --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x80004000","size":8}' | FileCheck %s --check-prefix=TABLE32
+# TABLE32: 0x80004000 10 00 00 80 00 00 00 80
+#
+# An ordinary shared object: imports by name (from the dynamic symbols).
+# RUN: clang --target=x86_64-linux-gnu -nostdlib -shared -fuse-ld=lld -Wl,-Ttext=0x10000 %S/../Inputs/firmware/imports.s -o %t/imports.so
+# RUN: llvm-objcopy --strip-sections %t/imports.so %t/imports.img
+# RUN: kraftwerk-server %t/imports.img --project-dir=%t --tool=list_imports --tool-args='{}' | FileCheck %s --check-prefix=IMPORT
+# IMPORT: 0x{{[0-9a-f]+}} imported
+# IMPORT: 1 imports
+#
+# A file that ends early is mapped as far as it goes.
+# RUN: head -c 4200 %t/image.img > %t/short.img
+# RUN: kraftwerk-lift %t/short.img --list-functions 2>&1 | FileCheck %s --check-prefix=SHORT
+# SHORT: cut off
