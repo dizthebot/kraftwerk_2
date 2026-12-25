@@ -890,6 +890,19 @@ Tried and dropped, all with the same output but no gain in time:
 
 **What is left for the time**: the profile is flat (evaluating symbolic operations 45%, both sides of branches 16%, `enterPoint` 12%, `handleIndirectJump` 5%). Less time needs fewer evaluations: check_license evaluates again above all at 0x720000808CA3 (187 of 498 times). In 42 cases the registers differed only by where their values are defined, and 23 million operations went into those.
 
+## The warm start in Studio and the server (2026-12-25)
+
+What needed `--emulate-call` on the command line works in Studio now: "Emulate loader…" has the functions to call (one per line, `FUNCTION[:ARG,...]`) and the instruction limit, and the project keeps the settings (extra `loader`); `POST /api/loader` takes `calls` and `maxInsns`, the agent's tool `run_loader` takes `calls`. A name may be one the user gave or one from debug info (`Session::loaderOptions`). Measured through the server on the machine entered once per instruction, with 19 calls: the emulation 15 s, then mix 7 s and check_license 252 s, with the same 23,246 virtual instructions as `kraftwerk-lift` (189 lines of pseudo C). The protected programs need a higher limit than the default 50 million (2 billion was used).
+
+Two bugs fixed on the way:
+
+- **Stored lifts and summaries of another loader run were used.** They were kept apart by "as loaded" or "after the loader emulation", whichever run that was: with another stop address the lift of the run before came back. `Session::stateOfImage` is a number for what the run left now (`fingerprint(LoaderRun)`), so the same run finds its lifts again, also in a later session. Memory dumps had the same bug (the path and the file's stamp count now). Studio's own cache of lifts goes by that number, too, also for lifts still running when the state changes.
+- **A devirtualization did not end when its lift was cancelled**, only at the next callee it lifted. The evaluator looks at the flag for each operation.
+
+Also: a stop address that is not known is an error (it was ignored, and the automatic one taken), and a run that does not hand over says that the functions were not called.
+
+Tests: `test/Service/loader-calls.test`, `loader-dialog.test` (in a browser), `minidump.test` (`LATER`). An emulation cannot be cancelled yet, only limited.
+
 ## Learning the plan in fewer operations (2026-12-25)
 
 **check_license takes 268 s in one run, without a plan file and with the default limits** (before: about 870 s, in three pieces with settings of its own). Only `--emulate-call` and `--stop-at` are still needed. parse_serial 101 -> 63 s, crc32 136 -> 60 s, expected_serial 95 -> 80 s; the fast functions are as they were. About 15 s of each is the emulation of the loader.
@@ -925,7 +938,7 @@ Tried and dropped: not opening a header again for a state that is the same but f
 - `KRAFTWERK_VM_TRACE=rounds`: one line for each round. `stops` prints much more, and cost half of the time in measurements.
 - Lift format 44. Tests: `vm-entries.test` (`test/Inputs/vm/entries.S`), `vm_merged` (refused before) and `vm_walk` in `vm-loop.test`; each rule was taken out once and fails one of them.
 
-**Warm start.** The machine makes its handlers when it first needs them and counts the memory they take. In a program that has just been unpacked each way through a function leaves another count, and nothing merges. `--stop-at` after a call of the function, and **`--emulate-call=FUNCTION[:ARG,...]`** (new, `kraftwerk-lift` and `kraftwerk-difftest`; numbers and texts; more than once) for the ways that call did not take: the functions run in the emulated program before its state is taken. check_license had 60 to 110 headers instead of 250 to 400 at the same stage. The handlers made that way are part of the result's assumptions. Studio and the server do not have the option yet. Test: `loader-calls.test`.
+**Warm start.** The machine makes its handlers when it first needs them and counts the memory they take. In a program that has just been unpacked each way through a function leaves another count, and nothing merges. `--stop-at` after a call of the function, and **`--emulate-call=FUNCTION[:ARG,...]`** (new, `kraftwerk-lift` and `kraftwerk-difftest`; numbers and texts; more than once) for the ways that call did not take: the functions run in the emulated program before its state is taken. check_license had 60 to 110 headers instead of 250 to 400 at the same stage. The handlers made that way are part of the result's assumptions. Studio and the server have the option since 2026-12-25, see "The warm start in Studio and the server". Test: `loader-calls.test`.
 
 The difftest has a kind for given texts, `:=ONE|TWO,=THREE|FOUR` (one trial after the other, the same place in each list): random texts never get past a parser. check_license passes with 13 valid serials (all four modes of its checksum) and 10 nearly valid ones.
 

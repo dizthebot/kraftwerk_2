@@ -1,4 +1,4 @@
-// For loader-calls.test: code that is made when it is first needed, a piece
+// For the tests loader-calls.test: code that is made when it is first needed, a piece
 // for each way through, and a check of a text.
 // A PE through make-pe-from-elf.py.
 #define MS __attribute__((ms_abi))
@@ -46,6 +46,14 @@ NOINLINE void hang(void) {
     ;
 }
 
+// Long for the devirtualizer, which goes along every round.
+NOINLINE u64 long_loop(void) {
+  volatile u64 n = 0;
+  for (u64 i = 0; i != 0x40000000; ++i)
+    n = n * 5 + i;
+  return n;
+}
+
 // Returns for one text only.
 NOINLINE int is_key(const char *s) {
   if (s[0] != 'k' || s[1] != 'e' || s[2] != 'y' || s[3])
@@ -55,7 +63,8 @@ NOINLINE int is_key(const char *s) {
 
 __attribute__((section(".ready"), noinline)) MS void ready(void) {
   ((MS void (*)(unsigned))__kraftwerk_iat[ExitProcess])(
-      (unsigned)use(7) + is_key("key") + (unsigned)add("", 0, 0, 0, 0) + (unsigned)last_sum());
+      (unsigned)use(7) + is_key("key") + (unsigned)add("", 0, 0, 0, 0) + (unsigned)last_sum() +
+      (unsigned)long_loop());
   hang();
 }
 

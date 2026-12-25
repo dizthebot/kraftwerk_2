@@ -380,10 +380,15 @@ Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &image,
     }
     e.run.stoppedAt = e.reg(UC_X86_REG_RIP);
   }
-  if (e.run.handedOver)
-    for (const EmulateOptions::Call &c : opts.calls)
+  if (e.run.handedOver) {
+    for (const EmulateOptions::Call &c : opts.calls) {
       if (Error err = e.call(c))
         return std::move(err);
+      ++e.run.callsMade;
+    }
+  } else if (!opts.calls.empty()) {
+    e.run.stopReason += " (the functions to call were not called)";
+  }
   e.collect();
   return std::move(e.run);
 }

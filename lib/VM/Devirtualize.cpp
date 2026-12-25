@@ -7844,6 +7844,8 @@ private:
     if (learntEnough())
       return failAt("nothing more to learn for the loop plan", op.getLoc()),
              false;
+    if (opts.resolve.cancel && opts.resolve.cancel->load(std::memory_order_relaxed))
+      return fail("cancelled"), false;
     if (++stats.evaluated >
         (plan ? opts.maxEvaluated
               : std::min(opts.maxUnrolled, opts.maxEvaluated))) {
@@ -10318,6 +10320,10 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           return succeeded(attempt(result, image, limits, stats, arch, addr,
                                    assume, flat, code, plan, unrolled));
         };
+        // What a round learnt is of no use then either.
+        auto cancelled = [&] {
+          return options.resolve.cancel && options.resolve.cancel->load();
+        };
         auto finish = [&](bool done) {
           if (done) {
             f.getBody().dropAllReferences();
@@ -10372,6 +10378,8 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
                                              : 1);
           bool done = once(source, &plan, unrolled);
           inRounds += stats.evaluated;
+          if (cancelled())
+            return finish(false);
           if (kept)
             savePlan(kept, plan, code);
           // Out of operations: twice as many for the next one, which is worth
@@ -10524,6 +10532,11 @@ LogicalResult vm::devirtualize(func::FuncOp fn, const BinaryImage &image,
           stats.failure += " (assuming initial memory / environment)";
         if (best.failure.empty() || stats.evaluated > best.evaluated)
           best = stats;
+        if (options.resolve.cancel && options.resolve.cancel->load()) {
+          stats = std::move(best);
+          stats.failure = "cancelled";
+          return failure();
+        }
         continue;
       }
       fn.getBody().dropAllReferences();

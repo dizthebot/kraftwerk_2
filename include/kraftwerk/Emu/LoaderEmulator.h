@@ -12,12 +12,14 @@
 #ifndef KRAFTWERK_EMU_LOADEREMULATOR_H
 #define KRAFTWERK_EMU_LOADEREMULATOR_H
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -50,14 +52,21 @@ struct EmulateOptions {
 /// looks like a number or has a comma).
 llvm::Expected<EmulateOptions::Call> parseEmulateCall(const BinaryImage &image,
                                                       llvm::StringRef text);
+/// The same with other names than the image's (`addressOf`: also numbers).
+llvm::Expected<EmulateOptions::Call> parseEmulateCall(
+    llvm::StringRef text,
+    llvm::function_ref<std::optional<uint64_t>(llvm::StringRef)> addressOf);
 
 struct LoaderRun {
-  /// Why emulation stopped, and where.
+  /// Why emulation stopped, and where. (Also that EmulateOptions::calls were
+  /// not made: without a hand-over they are not.)
   std::string stopReason;
   uint64_t stoppedAt = 0;
   /// True if it stopped at the requested or automatic hand-over point
   /// (not at an unknown API, a fault or the instruction limit).
   bool handedOver = false;
+  /// How many of EmulateOptions::calls ran (all, or none).
+  unsigned callsMade = 0;
   /// API calls in order, e.g. "kernel32.dll!LoadLibraryA(user32.dll)".
   std::vector<std::string> apiLog;
   /// Pointer slots in the image that hold an API address afterwards (not
@@ -97,6 +106,10 @@ bool haveEmulator();
 
 llvm::Expected<LoaderRun> emulateLoader(const BinaryImage &image,
                                         const EmulateOptions &options = {});
+
+/// A number for the state a run left (memory, imports, TLS, ...): two runs
+/// with the same one give the same image.
+uint64_t fingerprint(const LoaderRun &run);
 
 /// Applies a run to the image: the memory snapshot, the resolved slots as
 /// imports, the writable ranges.

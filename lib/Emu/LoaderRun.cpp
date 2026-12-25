@@ -9,19 +9,37 @@
 #include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/xxhash.h"
+
 using namespace llvm;
 using namespace kraftwerk;
 
 Expected<EmulateOptions::Call>
 kraftwerk::parseEmulateCall(const BinaryImage &image, StringRef text) {
+  return parseEmulateCall(text, [&](StringRef function) -> std::optional<uint64_t> {
+    uint64_t at = 0;
+    if (!function.getAsInteger(0, at))
+      return at;
+    return image.symbolAddress(function);
+  });
+}
+
+Expected<EmulateOptions::Call> kraftwerk::parseEmulateCall(
+    StringRef text,
+    function_ref<std::optional<uint64_t>(StringRef)> addressOf) {
   EmulateOptions::Call call;
-  auto [function, args] = text.split(':');
-  if (function.getAsInteger(0, call.function)) {
-    auto at = image.symbolAddress(function);
-    if (!at)
-      return createStringError("no function '" + function + "'");
-    call.function = *at;
-  }
+  // The first colon that is not part of a "::".
+  size_t colon = 0;
+  while (colon < text.size() &&
+         (text[colon] != ':' || text.substr(colon).starts_with("::")))
+    colon += text.substr(colon).starts_with("::") ? 2 : 1;
+  const StringRef function = text.take_front(colon).trim();
+  StringRef args = text.drop_front(std::min(colon + 1, text.size()));
+  auto at = addressOf(function);
+  if (!at)
+    return createStringError("no function '" + function + "'");
+  call.function = *at;
   while (!args.empty()) {
     if (args.consume_front("\"")) {
       const size_t end = args.find('"');
@@ -45,6 +63,33 @@ kraftwerk::parseEmulateCall(const BinaryImage &image, StringRef text) {
     args = rest;
   }
   return call;
+}
+
+uint64_t kraftwerk::fingerprint(const LoaderRun &run) {
+  std::string all;
+  raw_string_ostream os(all);
+  auto memory = [&](const auto &list) {
+    for (const auto &[addr, bytes] : list)
+      os << addr << ':' << bytes.size() << ':' << xxh3_64bits(bytes) << ',';
+    os << ';';
+  };
+  auto pairs = [&](const auto &list) {
+    for (const auto &[a, b] : list)
+      os << a << ':' << b << ',';
+    os << ';';
+  };
+  memory(run.memory);
+  memory(run.otherMemory);
+  pairs(run.resolvedSlots);
+  pairs(run.thunks);
+  pairs(run.writable);
+  pairs(run.executable);
+  pairs(run.tls);
+  for (const auto &[leaf, regs] : run.cpuid)
+    for (uint32_t r : regs)
+      os << leaf << ':' << r << ',';
+  os << ';' << run.threadId;
+  return xxh3_64bits(os.str());
 }
 
 void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {

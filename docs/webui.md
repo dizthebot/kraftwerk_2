@@ -77,7 +77,7 @@ tests of the UI, also of the desktop's.
 | Method and path | Purpose |
 |---|---|
 | `POST /api/open` `{path}` or upload | Load a binary; returns the session: format, segments, entry point, function count. |
-| `POST /api/loader` `{args, stopAt}` | Run the loader emulation on the session and use its state. |
+| `POST /api/loader` `{args, stopAt, calls, maxInsns, anyway}` | Run the loader emulation on the session and use its state. `calls`: functions to call where the program was stopped, before its state is taken, each `FUNCTION[:ARG,...]` with numbers or texts; `maxInsns`: the limit of the program and of each call (default 50 million); `anyway`: use the state without a hand-over, too. |
 | `GET /api/activity` | What runs in the background: `{what, percent}` (`""` for nothing, -1 if it is not known how far). |
 | `GET /api/patch/output` | The binary of the last patch build. |
 | `GET /api/functions` | Function starts with names and sizes. |
@@ -199,7 +199,7 @@ The listing scrolls through the whole image: it loads more below and above the w
 
 ## Stored lifts, p, demangled names
 
-- Lifts are stored in the project database (table `lifts`: the address and every lift option as the key, the finished result, and the addresses whose names it contains). Asking again answers from the database (`"cached": true` on the job); F5 lifts again (`fresh`). A rename (the user's or the agent's) rewrites the stored results that contain the old name (whole identifiers); where the old name is not found as such (printed transformed), the entry is dropped and lifted again next time. The Studio reloads the shown lift after renames (from the database). Results before and after the loader emulation are kept apart.
+- Lifts are stored in the project database (table `lifts`: the address and every lift option as the key, the finished result, and the addresses whose names it contains). Asking again answers from the database (`"cached": true` on the job); F5 lifts again (`fresh`). A rename (the user's or the agent's) rewrites the stored results that contain the old name (whole identifiers); where the old name is not found as such (printed transformed), the entry is dropped and lifted again next time. The Studio reloads the shown lift after renames (from the database). Results are kept apart by the image's state: as loaded, after each loader emulation (a number for what it left: the same run finds its lifts again), with each memory dump.
 - Lifts run in the background: switching functions leaves a lift running (no cancel), coming back attaches to it (the server joins a request for a running lift with the same key), and its result lands in the cache when it ends. The Jobs pane (`GET /api/jobs`) lists running and recent lifts (click opens the function; cancel per job).
 - The agent's `lift` tool stores its text output the same way (key `tool:lift:` plus the image state and every option); renames update it like the Studio's.
 - User types (Phase 7 of docs/types-design.md): `y` opens **Set type** for the cursor: the prototype of the function (prefilled from the pseudo C's signature line, or what is applied), a global at the cursor, or a stack variable by offset (`local_30` or `-30`), each with an optional variable name, Remove for an applied one; "User types…" (here and in the Types pane, deep link `?dialog=usertypes`) edits the project's C declarations (errors by line, Ctrl+Enter applies) and lists the applied types (click: go there, ✕ removes). A change bumps `typesVersion` (the Types pane searches again), reloads names and functions and lifts the shown function again.
@@ -257,7 +257,7 @@ The Patch pane (`lib/Service/Patcher.cpp`, `/api/patch`) replaces chosen functio
 
 ## Project database
 
-The project database (SQLite, WAL; in the per-user project directory as `BINARY-HASH.kraftwerk.db`, `Service/ProjectPaths.h`: `~/.local/share/kraftwerk/projects` on Linux, `--project-dir=DIR|beside`, `$KRAFTWERK_PROJECT_DIR`; an existing `BINARY.kraftwerk.db` next to the binary keeps being used) holds names, comments, summaries (per convention and image state: as loaded or after the loader emulation), agent conversations and UI state; it is written as things change and loaded on open. Summaries are dropped when the binary's size or mtime changes. An old `BINARY.kraftwerk.json` is imported on first open.
+The project database (SQLite, WAL; in the per-user project directory as `BINARY-HASH.kraftwerk.db`, `Service/ProjectPaths.h`: `~/.local/share/kraftwerk/projects` on Linux, `--project-dir=DIR|beside`, `$KRAFTWERK_PROJECT_DIR`; an existing `BINARY.kraftwerk.db` next to the binary keeps being used) holds names, comments, summaries (per convention and image state: as loaded, after a loader emulation, with a dump), agent conversations and UI state; it is written as things change and loaded on open. Summaries are dropped when the binary's size or mtime changes. An old `BINARY.kraftwerk.json` is imported on first open.
 
 ## Agent
 
@@ -278,7 +278,7 @@ large results stay on the server.
 | Read | `disassemble(addr, count)`, `read_bytes(addr, len)`, `read_qwords(addr, count)` |
 | Lift | `lift(addr, view, abi, resolve, mba)` with `view` one of `mach`, `llvm`, `llvm_o2`, `asm`; `lift_diagnostics(addr, abi)` (unsupported instructions, unresolved jumps with the shape of their target, resolve statistics) |
 | Transform | `simplify_mba(expr, bits)` (SiMBA, if built with it), `compile_llvm(ir, opt)` → assembly |
-| Emulate | `emulate(addr, args, regs, stop_at, max_insns, trace)` → final registers, return value, API calls, memory writes, stop reason, optionally the executed addresses; `run_loader(args, stop_at)` → API log, resolved slots |
+| Emulate | `emulate(addr, args, regs, stop_at, max_insns, trace)` → final registers, return value, API calls, memory writes, stop reason, optionally the executed addresses; `run_loader(args, stop_at, calls, max_insns, anyway)` → API log, resolved slots |
 | Annotate | `rename(addr, name)`, `comment(addr, text)`, `rename_variables(addr, names)` (parameters and locals in the pseudo C) |
 | Types | `define_types(text)` (the project's C declarations; without text shows them), `apply_type(target, decl, var)` (a prototype on a function by address or name, a type on `global:ADDR|NAME` or `local:FUNC:OFFSET`; empty decl removes; no arguments lists them) |
 | UI | `navigate(addr)` moves the user's view |

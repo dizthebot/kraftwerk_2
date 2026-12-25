@@ -1,0 +1,16 @@
+# Studio's dialog for the loader emulation (web/src/components/Dialogs.tsx):
+# functions to call, the instruction limit, errors, and that the project keeps
+# the settings.
+#
+# REQUIRES: studio-browser
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O1 -fpie -nostdlib -static -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.ready=0x140021000 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/win-lazy-code.c -o %t/lazy.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t/lazy.elf %t/lazy.exe --imports KERNEL32.dll:VirtualAlloc,ExitProcess
+# RUN: node %S/../Inputs/check-loader-ui.mjs %studio-browser kraftwerk-server %studio-web %t | FileCheck %s
+#
+# CHECK: EMPTY OK
+# CHECK: ERROR SHOWN OK
+# CHECK: CALLS MADE OK
+# CHECK: STATE SHOWN OK
+# CHECK: REMEMBERED OK
+# CHECK: NO PAGE ERRORS OK

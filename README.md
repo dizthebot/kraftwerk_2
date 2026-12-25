@@ -407,7 +407,7 @@ with the original by `kraftwerk-difftest` on random inputs:
 (2026-12-25. Most take seconds, the slowest but one about a minute and a half.
 The serial check of the last family takes four and a half minutes. It and the
 three functions it calls are lifted from a state in which the program ran them
-before: `--stop-at`, `--emulate-call`.)
+before: `--stop-at`, `--emulate-call`, in Studio "Emulate loader…".)
 
 None of these functions was devirtualized to a wrong result: where the
 evaluation cannot be exact it stops and the function stays as it was, with the
@@ -415,8 +415,8 @@ reason. What is left are the serial check and what it calls in the second
 family, and one crc32: jumps and stores whose address the evaluation loses
 track of. `docs/HANDOVER.md` has the details.
 
-All lit tests pass: 253 with every front end built (`build-full`; one more
-needs a tool that is not installed), 236 without RISC-V and the other optional
+All lit tests pass: 255 with every front end built (`build-full`; one more
+needs a tool that is not installed), 238 without RISC-V and the other optional
 parts (`build`).
 
 ## Kraftwerk Studio

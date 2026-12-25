@@ -1,0 +1,32 @@
+# The loader emulation in the server (POST /api/loader): functions called in
+# the emulated program before its state is taken, stored lifts kept apart by
+# that state, names the user gave; cancelling a devirtualization
+# (tools/kraftwerk-server, lib/Service/Session.cpp, lib/VM/Devirtualize.cpp).
+# See test/Lift/loader-calls.test for the same in kraftwerk-lift.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O1 -fpie -nostdlib -static -Wl,-e,start,--image-base=0x140000000,--section-start=.entry=0x140020000,--section-start=.ready=0x140021000 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/win-lazy-code.c -o %t/lazy.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t/lazy.elf %t/lazy.exe --imports KERNEL32.dll:VirtualAlloc,ExitProcess
+# RUN: %python %S/../Inputs/check-loader-api.py kraftwerk-server %t | FileCheck %s
+#
+# CHECK: COLD RUN OK
+# CHECK: COLD LIFT OK
+# CHECK: WARM RUN OK
+# CHECK: WARM LIFT OK
+# CHECK: SAME STATE OK
+# CHECK: STORED LIFT OK
+# CHECK: USER NAME OK
+# CHECK: UNKNOWN FUNCTION OK
+# CHECK: UNKNOWN STOP OK
+# CHECK: NO RETURN OK
+# CHECK: STATE KEPT OK
+# CHECK: NOT REACHED OK
+# CHECK: RUNS OK
+# CHECK: CANCELLED OK
+
+# The agent's tool.
+# RUN: kraftwerk-server %t/lazy.exe --tool=run_loader --tool-args='{"stop_at":"0x140021000","calls":["use:7","add:\"a,b\",1,2,3,4"]}' | FileCheck %s --check-prefix=TOOL
+# TOOL: stop: reached 0x140021000 at 0x140021000 (state applied)
+# TOOL-NEXT: calls made: 2
+# RUN: kraftwerk-server %t/lazy.exe --tool=run_loader --tool-args='{"stop_at":"0x140021000","calls":["nothing"]}' | FileCheck %s --check-prefix=NAME
+# NAME: error: no function 'nothing'

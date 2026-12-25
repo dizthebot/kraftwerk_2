@@ -1824,24 +1824,40 @@ std::vector<Tool> makeTools() {
                "PE only: run the image's loader stub from the entry point in "
                "the emulator until it hands over (or until stop_at), then "
                "use that state (decrypted memory, resolved import slots) for "
-               "everything else. Returns the API log and resolved slots.",
+               "everything else. Returns the API log and resolved slots. "
+               "Virtualized code that makes its handlers when it first needs "
+               "them often devirtualizes only from a state in which the "
+               "function has run: stop_at after a call of it, and `calls` for "
+               "the ways through it that call did not take.",
                schema({{"args", prop("string", "command-line arguments")},
                        {"stop_at", prop("string", "stop at this address")},
-                       {"max_insns", prop("integer", "instruction limit")},
+                       {"calls", json::Object{{"type", "array"},
+                                              {"items", json::Object{{"type", "string"}}},
+                                              {"description", "functions to call where the program was stopped, before "
+                                                              "its state is taken: \"FUNCTION\" or \"FUNCTION:ARG,ARG\", "
+                                                              "an argument a number or a text (in double quotes if it "
+                                                              "looks like a number or has a comma)"}}},
+                       {"max_insns", prop("integer", "instruction limit, of the program and of each call")},
                        {"anyway", prop("boolean", "apply state even if the loader did not hand over")}}),
                [](ToolContext &ctx, const json::Object &a) {
                  if (!ctx.session.isPE())
                    throw ToolError{"loader emulation needs a PE image"};
-                 EmulateOptions eo;
+                 std::vector<std::string> calls;
+                 if (const json::Array *list = a.getArray("calls"))
+                   for (const json::Value &v : *list) {
+                     auto text = v.getAsString();
+                     if (!text)
+                       throw ToolError{"`calls` must be texts, \"FUNCTION:ARG,ARG\""};
+                     calls.push_back(text->str());
+                   }
+                 auto eo = ctx.session.loaderOptions(argStr(a, "args"), "", calls,
+                                                     uint64_t(std::max<int64_t>(0, argInt(a, "max_insns", 0))));
+                 if (!eo)
+                   throw ToolError{llvm::toString(eo.takeError())};
                  if (a.get("stop_at"))
-                   eo.stopAt = argAddr(ctx, a, "stop_at");
-                 if (a.get("max_insns"))
-                   eo.maxInstructions = uint64_t(argInt(a, "max_insns", eo.maxInstructions));
-                 bool anyway = argBool(a, "anyway", eo.stopAt != 0);
-                 std::string args = argStr(a, "args");
-                 if (!args.empty())
-                   eo.commandLine += " " + args;
-                 auto run = ctx.session.runLoader(eo, anyway);
+                   eo->stopAt = argAddr(ctx, a, "stop_at");
+                 bool anyway = argBool(a, "anyway", eo->stopAt != 0);
+                 auto run = ctx.session.runLoader(*eo, anyway);
                  if (!run)
                    throw ToolError{llvm::toString(run.takeError())};
                  std::string out;
@@ -1849,6 +1865,8 @@ std::vector<Tool> makeTools() {
                  os << "stop: " << run->stopReason << " at " << hex(run->stoppedAt)
                     << ((run->handedOver || anyway) ? " (state applied)" : " (state not applied)")
                     << "\n";
+                 if (run->callsMade)
+                   os << "calls made: " << run->callsMade << "\n";
                  for (size_t i = 0; i < run->apiLog.size() && i < 200; ++i)
                    os << "  api: " << run->apiLog[i] << "\n";
                  for (auto &[slot, name] : run->resolvedSlots)

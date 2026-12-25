@@ -35,12 +35,23 @@ export interface SessionInfo {
   entry: Hex; base: Hex; functions: number; imports: number;
   snapshot?: boolean;
   segments: Segment[];
-  loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };
+  loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; calls: number; slots: number };
+  /** The image's state (as loaded, after this loader run, with this dump). */
+  state?: string;
   /** A Windows minidump behind the image: attached to the binary, or the
    *  opened .dmp itself (opened). */
   memoryDump?: null | MemoryDumpInfo;
   /** Debug info (docs/debuginfo-design.md): the PDB a PE names, or DWARF. */
   debugInfo?: DebugInfo;
+}
+/** A run of the loader emulation (kept in the project as extra 'loader'). */
+export interface LoaderSettings {
+  args: string; stopAt: string;
+  /** "FUNCTION[:ARG,...]": called where the program was stopped. */
+  calls: string[];
+  /** Instruction limit, of the program and of each call (0: the default). */
+  maxInsns: number;
+  anyway: boolean;
 }
 export interface MemoryDumpInfo {
   path: string; opened: boolean; ranges: number; bytes: number; threads: number;
@@ -425,8 +436,7 @@ export const api = {
   /** CVE matching: {id} fetched (OSV and the fix commit), or local files. */
   cve: (body: { id?: string; advisory_file?: string; patch_file?: string; advisory_text?: string; patch_text?: string }) =>
     req<CveResult>('POST', '/api/cve', body),
-  loader: (args: string, stopAt: string, anyway: boolean) =>
-    req<any>('POST', '/api/loader', { args, stopAt, anyway }),
+  loader: (run: LoaderSettings) => req<any>('POST', '/api/loader', run),
   /** Attach a Windows minidump as the memory state; '' detaches. */
   memoryDump: (path: string) => req<{ session: SessionInfo }>('POST', '/api/memorydump', { path }),
   functions: async () => {

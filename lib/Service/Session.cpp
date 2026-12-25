@@ -20,6 +20,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 
 #include <sqlite3.h>
 
@@ -134,6 +135,11 @@ uint64_t Session::imageBase() const {
                                  : img->segments().front().addr & ~0xFFFFull;
 }
 
+/// A positive number for Session::imageState.
+static int64_t stateNumber(uint64_t hash, unsigned kind) {
+  return int64_t((hash << 3 | kind) & uint64_t(INT64_MAX));
+}
+
 llvm::Error Session::attachMemoryDump(const std::string &path) {
   BinaryImage img = beforeDump ? *beforeDump : original;
   if (!path.empty()) {
@@ -155,13 +161,42 @@ llvm::Error Session::attachMemoryDump(const std::string &path) {
     if (!userLibrary.empty())
       setTypeLibraryFor(current.get(), userLibrary);
     loader.reset();
-    imageState = 0;
+    // (Another dump, or the same file written again: another state.)
+    imageState = path.empty() ? 0 : stateNumber(llvm::xxh3_64bits(path + "|" + fileStamp(path)), 0);
     dumpPath = path;
   }
   setExtra("memoryDump", llvm::formatv("{0}", llvm::json::Value(path)).str());
   std::lock_guard<std::mutex> g(indexMu);
   functionsBuilt = xrefsBuilt = stringsBuilt = stringsScanning = false;
   return llvm::Error::success();
+}
+
+llvm::Expected<EmulateOptions>
+Session::loaderOptions(const std::string &args, const std::string &stopAt,
+                       const std::vector<std::string> &calls,
+                       uint64_t maxInstructions) const {
+  EmulateOptions eo;
+  if (!args.empty())
+    eo.commandLine += " " + args;
+  if (maxInstructions)
+    eo.maxInstructions = maxInstructions;
+  if (!llvm::StringRef(stopAt).trim().empty()) {
+    auto at = addressOf(llvm::StringRef(stopAt).trim().str());
+    if (!at)
+      return llvm::createStringError("unknown address or name '" + stopAt + "'");
+    eo.stopAt = *at;
+  }
+  for (const std::string &text : calls) {
+    if (llvm::StringRef(text).trim().empty())
+      continue;
+    auto call = parseEmulateCall(
+        llvm::StringRef(text).trim(),
+        [&](llvm::StringRef name) { return addressOf(name.str()); });
+    if (!call)
+      return call.takeError();
+    eo.calls.push_back(std::move(*call));
+  }
+  return eo;
 }
 
 llvm::Expected<LoaderRun> Session::runLoader(const EmulateOptions &opts,
@@ -177,7 +212,9 @@ llvm::Expected<LoaderRun> Session::runLoader(const EmulateOptions &opts,
     if (!userLibrary.empty())
       setTypeLibraryFor(current.get(), userLibrary);
     loader = *run;
-    imageState = 1; // summaries of the emulated state are kept apart
+    // Another stop address, other calls: another state, with lifts and
+    // summaries of its own.
+    imageState = stateNumber(fingerprint(*run), 1);
   }
   std::lock_guard<std::mutex> g(indexMu);
   functionsBuilt = xrefsBuilt = stringsBuilt = stringsScanning = false;
@@ -1004,7 +1041,7 @@ void Session::openDatabase() {
     c.winFloatPositions = unsigned(flags >> 8) & 0xf;
     c.alsoReads = unsigned(flags >> 12) & 0xffff;
     c.source = text(st, 8);
-    sums[{sqlite3_column_int(st, 0), sqlite3_column_int(st, 1)}]
+    sums[{sqlite3_column_int(st, 0), int64_t(sqlite3_column_int64(st, 1))}]
         [uint64_t(sqlite3_column_int64(st, 2))] = c;
   }
   sqlite3_finalize(st);
@@ -1072,7 +1109,7 @@ std::map<uint64_t, CallSummary> Session::summaries(x86::Convention conv) const {
 void Session::setSummaries(
     x86::Convention conv,
     const std::vector<std::pair<uint64_t, CallSummary>> &list) {
-  int state;
+  int64_t state;
   {
     std::lock_guard<std::mutex> g(mu);
     state = imageState;
@@ -1090,7 +1127,7 @@ void Session::setSummaries(
                      -1, &st, nullptr);
   for (auto &[a, c] : list) {
     sqlite3_bind_int(st, 1, int(conv));
-    sqlite3_bind_int(st, 2, state);
+    sqlite3_bind_int64(st, 2, state);
     sqlite3_bind_int64(st, 3, int64_t(a));
     sqlite3_bind_int(st, 4, int(c.intArgs));
     sqlite3_bind_int(st, 5, int(c.fpArgs));

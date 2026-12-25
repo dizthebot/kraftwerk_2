@@ -126,6 +126,14 @@ public:
   std::optional<LoaderRun> loaderRun() const;
   /// The image as loaded from the file (before any loader emulation).
   const BinaryImage &originalImage() const { return original; }
+  /// The options of a loader run as a user gives them: the program's
+  /// arguments, an address or name to stop at (empty: automatic), functions
+  /// to call then ("FUNCTION[:ARG,...]", empty ones are skipped), the
+  /// instruction limit (0: the default). Names are those addressOf() knows.
+  llvm::Expected<EmulateOptions>
+  loaderOptions(const std::string &args, const std::string &stopAt,
+                const std::vector<std::string> &calls,
+                uint64_t maxInstructions = 0) const;
   /// Runs the loader emulation on the original image and switches to the
   /// state it hands over (if it did, or `anyway`).
   llvm::Expected<LoaderRun> runLoader(const EmulateOptions &opts, bool anyway);
@@ -227,9 +235,11 @@ public:
   static int mbaFlagsOf(const std::string &liftJson);
   /// Per function, the flags of its stored lifts (or-ed); only nonzero.
   std::map<uint64_t, int> liftMbaFlags() const;
-  /// 0: the image as loaded, 1: after the loader emulation (kept apart in
-  /// summaries and stored lifts); +2 when opened as a memory snapshot.
-  int stateOfImage() const {
+  /// The image's state, which keeps summaries and stored lifts apart: 0 as
+  /// loaded, else a number for what the loader emulation left or for the
+  /// attached dump, the same for the same state; +2 when opened as a memory
+  /// snapshot, +4 with a dump.
+  int64_t stateOfImage() const {
     std::lock_guard<std::mutex> g(mu);
     return imageState + (snapshotOpen ? 2 : 0) + (dumpPath.empty() ? 0 : 4);
   }
@@ -470,10 +480,11 @@ private:
   std::set<uint64_t> userFunctions;
   std::map<uint64_t, DiscoveredFunction> discovered; // function discovery
   std::map<std::string, std::string> extras;
-  /// Summaries by (convention, image state: 0 as loaded, 1 after the loader
-  /// emulation) -> address.
-  std::map<std::pair<int, int>, std::map<uint64_t, CallSummary>> sums;
-  int imageState = 0;
+  /// Summaries by (convention, imageState) -> address.
+  std::map<std::pair<int, int64_t>, std::map<uint64_t, CallSummary>> sums;
+  /// stateOfImage() without what it adds: the lowest three bits are 0 (as
+  /// loaded, or a dump) or 1 (after the loader emulation).
+  int64_t imageState = 0;
   std::string dumpPath;
   /// The image before a dump was attached (to detach it).
   std::optional<BinaryImage> beforeDump;

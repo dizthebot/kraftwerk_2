@@ -743,6 +743,7 @@ json::Value sessionJson(Session &s) {
                  {"functions", int64_t(img->functions().size())},
                  {"imports", int64_t(img->importSlots().size())},
                  {"snapshot", img->isSnapshot()},
+                 {"state", std::to_string(s.stateOfImage())},
                  {"segments", std::move(segs)}};
   {
     json::Array notes;
@@ -771,6 +772,7 @@ json::Value sessionJson(Session &s) {
     o["loader"] = json::Object{{"stopReason", loader->stopReason},
                                {"stoppedAt", hex(loader->stoppedAt)},
                                {"apiCalls", int64_t(loader->apiLog.size())},
+                               {"calls", int64_t(loader->callsMade)},
                                {"slots", int64_t(loader->resolvedSlots.size())}};
   else
     o["loader"] = nullptr;
@@ -4065,14 +4067,22 @@ void addRoutes(httplib::Server &svr) {
       return;
     if (!s->isPE())
       return sendError(res, "loader emulation needs a PE image");
-    EmulateOptions eo;
-    if (auto st = body->getString("stopAt"); st && !st->empty())
-      if (auto a = s->addressOf(st->str()))
-        eo.stopAt = *a;
-    if (auto args = body->getString("args"); args && !args->empty())
-      eo.commandLine += " " + args->str();
+    std::vector<std::string> calls;
+    if (const json::Array *list = body->getArray("calls"))
+      for (const json::Value &v : *list) {
+        auto text = v.getAsString();
+        if (!text)
+          return sendError(res, "calls: not a text");
+        calls.push_back(text->str());
+      }
+    auto eo = s->loaderOptions(
+        body->getString("args").value_or("").str(),
+        body->getString("stopAt").value_or("").str(), calls,
+        uint64_t(std::max<int64_t>(0, body->getInteger("maxInsns").value_or(0))));
+    if (!eo)
+      return sendError(res, llvm::toString(eo.takeError()));
     bool anyway = body->getBoolean("anyway").value_or(false);
-    auto run = s->runLoader(eo, anyway);
+    auto run = s->runLoader(*eo, anyway);
     if (!run)
       return sendError(res, llvm::toString(run.takeError()));
     json::Array api, slots;
@@ -4083,6 +4093,7 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, json::Object{{"stopReason", run->stopReason},
                                {"stoppedAt", hex(run->stoppedAt)},
                                {"handedOver", run->handedOver},
+                               {"calls", int64_t(run->callsMade)},
                                {"applied", run->handedOver || anyway},
                                {"api", std::move(api)},
                                {"slots", std::move(slots)},

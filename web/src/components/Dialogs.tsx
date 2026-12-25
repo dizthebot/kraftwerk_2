@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, big, hex, type RecentFile } from '../api';
+import { api, big, hex, type LoaderSettings, type RecentFile } from '../api';
 import { SetTypeDialog, UserTypesDialog } from './TypeDialogs';
 import { DebugInfoDialog } from './DebugInfoDialog';
 import { DiscoverDialog } from './DiscoverDialog';
@@ -204,18 +204,34 @@ function VarDialog({ func, word }: { func: bigint; word: string }) {
   );
 }
 
+const LOADER_SETTINGS = 'loader';
+
 function LoaderDialog() {
   const [args, setArgs] = useState('');
   const [stopAt, setStopAt] = useState('');
+  const [calls, setCalls] = useState('');
+  const [limit, setLimit] = useState('');
   const [anyway, setAnyway] = useState(false);
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<any>(null);
   const [err, setErr] = useState('');
+  // What was run last on this binary.
+  useEffect(() => {
+    api.getExtra(LOADER_SETTINGS).then((s: Partial<LoaderSettings> | null) => {
+      if (!s) return;
+      setArgs(s.args ?? ''); setStopAt(s.stopAt ?? ''); setCalls((s.calls ?? []).join('\n'));
+      setLimit(s.maxInsns ? String(s.maxInsns) : ''); setAnyway(!!s.anyway);
+    }).catch(() => {});
+  }, []);
   const run = async () => {
     setBusy(true); setErr(''); setRes(null);
     try {
-      const r = await api.loader(args, stopAt, anyway);
+      const maxInsns = limit.trim() ? Number(limit.replace(/[\s_,.']/g, '')) : 0;
+      if (!Number.isSafeInteger(maxInsns) || maxInsns < 0) throw new Error('The instruction limit is not a number.');
+      const settings: LoaderSettings = { args, stopAt, calls: calls.split('\n').map((c) => c.trim()).filter(Boolean), maxInsns, anyway };
+      const r = await api.loader(settings);
       setRes(r);
+      api.setExtra(LOADER_SETTINGS, settings).catch(() => {});
       if (r.applied) { clearLiftCache(); setState({ session: r.session, lift: null }); await refreshFunctions(); }
     } catch (e: any) { setErr(String(e.message ?? e)); }
     finally { setBusy(false); }
@@ -227,13 +243,18 @@ function LoaderDialog() {
         resolved import slots, pages made writable.</div>
       <div className="row"><label>Arguments</label><input type="text" value={args} onChange={(e) => setArgs(e.target.value)} placeholder="command-line arguments" /></div>
       <div className="row"><label>Stop at</label><input type="text" value={stopAt} onChange={(e) => setStopAt(e.target.value)} placeholder="automatic" /></div>
+      <div className="row"><label>Then call</label><textarea rows={3} spellCheck={false} value={calls} onChange={(e) => setCalls(e.target.value)} placeholder={'one per line: FUNCTION:ARG,ARG'} /></div>
+      <div className="hint">Functions to run where the program was stopped, before its state is taken; an argument is a number or a text.
+        For virtualized code that makes its handlers when it first needs them: stop after a call of the function, and call it here for the
+        ways through it that call did not take.</div>
+      <div className="row"><label>Limit</label><input type="text" value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="50000000 instructions, of the program and of each call" /></div>
       <label><input type="checkbox" checked={anyway} onChange={(e) => setAnyway(e.target.checked)} /> use the state even if the loader did not hand over</label>
       {busy && <div className="progress"><div className="spinner" /> Emulating…</div>}
       {err && <div className="error-box">{err}</div>}
       {res && (
         <div>
           <div style={{ color: res.applied ? 'var(--ok)' : 'var(--warn)' }}>
-            {res.stopReason} at {res.stoppedAt} — {res.applied ? 'state applied' : 'state not applied'} · {res.api.length} API calls · {res.slots.length} resolved slots
+            {res.stopReason} at {res.stoppedAt} — {res.applied ? 'state applied' : 'state not applied'} · {res.api.length} API calls · {res.calls ? `${res.calls} function call${res.calls > 1 ? 's' : ''} · ` : ''}{res.slots.length} resolved slots
           </div>
           <pre>{res.api.join('\n')}{'\n'}{res.slots.map((s: any) => `slot ${s.addr}: ${s.name}`).join('\n')}</pre>
         </div>

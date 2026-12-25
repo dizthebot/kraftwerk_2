@@ -574,7 +574,8 @@ export function nameOf(addr: bigint): string | undefined {
 const liftCache = new Map<string, LiftResult>();
 
 function liftKey(addr: bigint, o: LiftOptions) {
-  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${o.evalLoops === false ? 'noL' : ''}|${o.lean ? 'lean' : ''}|${state.session?.loader ? 'L' : ''}`;
+  // (Another loader run or dump: another image, also for lifts still running.)
+  return `${state.session?.state ?? ''}|${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${o.devirtualize ? 'V' : ''}|${o.snapshot ? 'S' : ''}|${o.evalLoops === false ? 'noL' : ''}|${o.lean ? 'lean' : ''}|${state.session?.loader ? 'L' : ''}`;
 }
 
 export function clearLiftCache() { liftCache.clear(); }

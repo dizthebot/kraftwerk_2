@@ -441,7 +441,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .modal h3 { margin: 0; font-size: 14px; }
 .modal .row { display: flex; gap: 8px; align-items: center; }
 .modal .row > label { width: 110px; color: var(--fg-dim); flex: none; }
-.modal .row input[type='text'], .modal .row input[type='number'], .modal .row select { flex: 1; }
+.modal .row input[type='text'], .modal .row input[type='number'], .modal .row select, .modal .row textarea { flex: 1; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; }
 .modal .hint { color: var(--fg-dim); font-size: 12px; }
 .modal .warn { color: var(--warn); font-size: 12px; }
@@ -948,7 +948,7 @@ textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertic
 .phone .modal-back { padding: 0; }
 .phone .modal { width: 100% !important; min-width: 0; max-width: 560px !important; max-height: 100%; overflow: auto; border-radius: 0 0 12px 12px; }
 .phone .modal .row, .phone .settings-row { flex-wrap: wrap; }
-.phone .modal .row input[type='text'], .phone .modal .row input[type='number'], .phone .modal .row select { min-width: 150px; }
+.phone .modal .row input[type='text'], .phone .modal .row input[type='number'], .phone .modal .row select, .phone .modal .row textarea { min-width: 150px; }
 .phone .modal .actions .btn { min-width: 84px; text-align: center; }
 .phone .recent-row, .phone .goto-recent .addr-link { padding: 8px 0; }
 .phone .cve-diff, .phone .type-hover { max-width: 96vw; }
