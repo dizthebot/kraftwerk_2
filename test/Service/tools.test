@@ -25,6 +25,20 @@
 # RUN: kraftwerk-server %t.exe --tool=search_strings --tool-args='{"pattern":"(stage"}' | FileCheck %s --check-prefix=BADRE
 # BADRE: no (?i) inline flags, look-around, or non-greedy
 
+# list_functions: `pattern` (alias of `filter`) is a case-insensitive regex on
+# the name/tags, so an alternation matches several names; min_addr/max_addr
+# scope to an address range.
+# RUN: kraftwerk-server %t.exe --tool=list_functions --tool-args='{"pattern":"caller|five_args"}' | FileCheck %s --check-prefix=LFPAT
+# LFPAT-DAG: caller  size=
+# LFPAT-DAG: five_args  size=
+# LFPAT: 2 shown of 2 matching
+# RUN: kraftwerk-server %t.exe --tool=list_functions --tool-args='{"max_addr":"0x400000"}' | FileCheck %s --check-prefix=LFRANGE
+# LFRANGE: 0 shown of 0 matching
+
+# addr-taking tools accept `address` as an alias too (see also BYNAME for name).
+# RUN: kraftwerk-server %t.exe --tool=function_info --tool-args='{"address":"caller"}' | FileCheck %s --check-prefix=BYADDRKEY
+# BYADDRKEY: function caller at 0x
+
 # callgraph traces the transitive call graph: `down` the callees, `up` the
 # callers, as an indented tree. caller() calls store_global() and helper();
 # five_args() is called by calls_five().

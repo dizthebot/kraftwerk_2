@@ -71,11 +71,14 @@ std::string escapeText(llvm::StringRef s) {
 uint64_t argAddr(ToolContext &ctx, const json::Object &a, llvm::StringRef key,
                  std::optional<uint64_t> def = std::nullopt) {
   const json::Value *v = a.get(key);
-  // Many tools take the target under `addr`, but `lift` also accepts `name`;
-  // callers reach for `name` on the others too. Resolve it rather than fail
-  // with a terse "missing argument 'addr'".
-  if (!v && key == "addr")
+  // Many tools take the target under `addr`, but `lift` also accepts `name`,
+  // and `address` reads more naturally; callers reach for all three. Resolve
+  // whichever is present rather than fail with a terse "missing argument".
+  if (!v && key == "addr") {
     v = a.get("name");
+    if (!v)
+      v = a.get("address");
+  }
   if (!v) {
     if (def)
       return *def;
@@ -420,12 +423,33 @@ std::vector<Tool> makeTools() {
                "List known functions (address, name, size in bytes, "
                "instruction count, and any detected feature tags such as "
                "aes, sha256, rc4, vm, obf, simd, syscall). Optional "
-               "case-insensitive substring filter on the name or tags.",
-               schema({{"filter", prop("string", "substring of the name or tag")},
+               "case-insensitive regex (LLVM/POSIX extended, e.g. a|b) matched "
+               "against the name or tags, under `pattern` (or `filter`); an "
+               "invalid regex is matched as a plain substring. Scope to an "
+               "address range with min_addr/max_addr. Page with offset and "
+               "limit (the trailer reports how many matched in total).",
+               schema({{"pattern", prop("string", "name/tag regex (alias: filter)")},
+                       {"filter", prop("string", "name/tag regex (alias: pattern)")},
+                       {"min_addr", prop("string", "only functions at or above this address")},
+                       {"max_addr", prop("string", "only functions below this address")},
                        {"offset", prop("integer", "skip this many")},
                        {"limit", prop("integer", "at most this many (default 50)")}}),
                [](ToolContext &ctx, const json::Object &a) {
-                 std::string filter = llvm::StringRef(argStr(a, "filter")).lower();
+                 std::string pattern = argStr(a, "pattern");
+                 if (pattern.empty())
+                   pattern = argStr(a, "filter");
+                 std::string filter = llvm::StringRef(pattern).lower();
+                 std::optional<llvm::Regex> re;
+                 if (!pattern.empty()) {
+                   llvm::Regex r(pattern, llvm::Regex::IgnoreCase);
+                   if (r.isValid())
+                     re.emplace(std::move(r));
+                 }
+                 uint64_t minAddr = 0, maxAddr = ~uint64_t(0);
+                 if (const json::Value *v = a.get("min_addr"))
+                   minAddr = argU64(*v);
+                 if (const json::Value *v = a.get("max_addr"))
+                   maxAddr = argU64(*v);
                  int64_t off = argInt(a, "offset", 0), lim = argInt(a, "limit", 50);
                  std::string out;
                  llvm::raw_string_ostream os(out);
@@ -447,14 +471,17 @@ std::vector<Tool> makeTools() {
                  }
                  x86::Convention conv = ctx.session.defaultConvention();
                  auto sums = ctx.session.summaries(conv);
+                 auto hit = [&](llvm::StringRef s) {
+                   return re ? re->match(s)
+                             : s.lower().find(filter) != std::string::npos;
+                 };
                  auto matchesFilter = [&](const FunctionInfo &f) {
-                   if (filter.empty())
+                   if (pattern.empty())
                      return true;
-                   if (llvm::StringRef(f.name).lower().find(filter) !=
-                       std::string::npos)
+                   if (hit(f.name))
                      return true;
                    for (const std::string &tag : f.tags) {
-                     if (tag.find(filter) != std::string::npos)
+                     if (hit(tag))
                        return true;
                      if (filter == "crypto" &&
                          (tag == "aes" || tag == "sha256" || tag == "sha512" ||
@@ -466,6 +493,8 @@ std::vector<Tool> makeTools() {
                    return false;
                  };
                  for (const FunctionInfo &f : fs) {
+                   if (f.addr < minAddr || f.addr >= maxAddr)
+                     continue;
                    if (!matchesFilter(f))
                      continue;
                    if (seen++ < off || shown >= lim)
