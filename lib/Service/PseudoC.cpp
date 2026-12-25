@@ -2682,9 +2682,16 @@ class Printer {
         out += "    " + Decl(t, n) + ";\n";
       return out;
     }
+    // One statement, but wrapped: a function with thousands of temporaries
+    // otherwise emits a single multi-kilobyte line that is slow to transfer
+    // and unreadable. Keep ~12 names per line, continuation lines indented.
+    constexpr size_t kPerLine = 12;
     out = "    " + t + " ";
-    for (size_t k = 0; k < ns.size(); ++k)
-      out += (k ? ", " : "") + ns[k];
+    for (size_t k = 0; k < ns.size(); ++k) {
+      if (k)
+        out += (k % kPerLine == 0) ? ",\n        " : ", ";
+      out += ns[k];
+    }
     return out + ";\n";
   }
   // Kraftwerk: types and names of values from the platform types (see
