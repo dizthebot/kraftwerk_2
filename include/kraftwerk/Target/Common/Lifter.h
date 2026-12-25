@@ -39,6 +39,13 @@ struct LiftOptions {
   /// branch is cut off from its join point. Calls are taken to return,
   /// instead of looking through the callee.
   unsigned maxBlocks = 0;
+  /// Region lift: if non-zero, only instructions in [entry, regionEnd) are
+  /// decoded. Any control-flow target at or past regionEnd (or below entry)
+  /// becomes a stub that continues through a mach.jump_indirect to its
+  /// address (like a cut block), so a chosen slice of a huge function can be
+  /// read on its own. The slice is not a real function; callers that want a
+  /// meaningful signature should not combine this with returnRax.
+  uint64_t regionEnd = 0;
   /// Also emit `<name>.state(ptr)`, which loads the machine state from the
   /// architecture's C state struct, calls the lifted function and stores it
   /// back (x86: kraftwerk_x86_state).

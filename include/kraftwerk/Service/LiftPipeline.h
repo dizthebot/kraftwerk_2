@@ -51,6 +51,11 @@ struct LiftRequest {
   /// code really reads) and returning rax if some return path sets it.
   /// Needs `abi`.
   bool returnRax = false;
+  /// Region lift: if non-zero, lift only the slice [addr, regionEnd) of the
+  /// function, stubbing out-of-range targets (see LiftOptions::regionEnd).
+  /// For reading part of a very large function; not a real function, so it is
+  /// forced to the state ABI (no returnRax C signature).
+  uint64_t regionEnd = 0;
   /// Pseudo C (view c): drop the block of SSA-temporary declarations (a huge
   /// function has thousands), replacing it with a count. The output no longer
   /// compiles but is far smaller and starts at the logic.

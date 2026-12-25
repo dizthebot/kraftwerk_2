@@ -6184,6 +6184,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
                      const std::string &diagText) {
   x86::LiftOptions opts;
   opts.stubUntranslatable = true;
+  opts.regionEnd = req.regionEnd; // region lift: [req.addr, regionEnd)
   if (image.arch() != BinaryImage::Arch::X86_64 &&
       image.arch() != BinaryImage::Arch::X86_32 && !req.resolve) {
     if (failed(x86::liftForImage(module, image, req.addr, name, opts))) {

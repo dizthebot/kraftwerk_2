@@ -323,6 +323,16 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
         beyond[addr] = entry;
         break;
       }
+      // Region lift: a target outside [entry, regionEnd) is not decoded; it
+      // becomes a stub continuing at its address, so a slice of a function
+      // lifts on its own.
+      if (opts.regionEnd && addr != entry &&
+          (addr >= opts.regionEnd || addr < entry)) {
+        leaders.insert(addr);
+        skipped.insert(addr);
+        beyond[addr] = entry;
+        break;
+      }
       if (insns.size() >= opts.maxInstructions)
         return error(addr, "instruction limit reached");
       InsnInfo info;

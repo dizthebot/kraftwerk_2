@@ -1,0 +1,17 @@
+# Region lift: `lift` with `end` lifts only the slice [addr, end) of a large
+# function and stubs control flow that leaves it (a continue-at-address jump
+# marked kraftwerk.cut), so part of a huge function can be read on its own.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,f -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/region.s -o %t/s.elf
+#
+# The whole function is six instructions with no stub.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x200000","view":"mach"}' | FileCheck %s --check-prefix=FULL
+# FULL: 6 instructions lifted,{{.*}} 0 stubs
+#
+# The slice [0x200000, 0x200010) is the first four adds, then a stub that
+# continues at 0x200010 (= 2097168), marked kraftwerk.cut.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x200000","end":"0x200010","view":"mach"}' | FileCheck %s --check-prefix=SLICE
+# SLICE: mach.jump_indirect %c2097168_i64
+# SLICE-SAME: kraftwerk.cut
+# SLICE: 4 instructions lifted,{{.*}} 1 stubs

@@ -302,7 +302,10 @@ std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
                      (argBool(a, "devirtualize", false) ? ":devirt" : "") +
                      (snapOpt.has_value() ? (*snapOpt ? ":snap" : ":nosnap") : "") +
                      (argBool(a, "eval_loops", true) ? "" : ":noloops") +
-                     (argBool(a, "decls", true) ? "" : ":nodecls");
+                     (argBool(a, "decls", true) ? "" : ":nodecls") +
+                     (argAddr(ctx, a, "end", 0) > addr
+                          ? ":end" + hex(argAddr(ctx, a, "end", 0))
+                          : "");
                  if (auto stored = ctx.session.cachedLift(key))
                    return *stored;
                  std::set<uint64_t> deps{addr};
@@ -339,7 +342,12 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   req.mba = argBool(a, "mba", false);
   req.evalLoops = argBool(a, "eval_loops", true);
   req.elideTempDecls = !argBool(a, "decls", true);
-  req.returnRax = argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
+  // Region lift: lift only [addr, end). A slice is not a real function, so
+  // its state is the machine state in and out (no C signature).
+  if (uint64_t end = argAddr(ctx, a, "end", 0); end > addr)
+    req.regionEnd = end;
+  req.returnRax = !req.regionEnd &&
+                  argStr(a, "returns", "rax") == "rax" && !req.abi.empty();
   req.lean = argBool(a, "lean", false);
   req.cancel = ctx.cancel;
   {
@@ -1692,6 +1700,7 @@ std::vector<Tool> makeTools() {
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
                        {"self_contained", prop("boolean", "view c: the platform types the code uses (definitions, constants, function declarations) instead of #include lines")},
                        {"decls", prop("boolean", "view c: declare the function's temporaries (default true); false drops the declaration block (thousands of lines in a huge function) for a count, so the text no longer compiles but starts at the logic")},
+                       {"end", prop("string", "region lift: lift only the slice [addr, end) of a large function, stubbing targets outside it (a continue-at-address jump); not a real function, so the state ABI is used, not a C signature")},
                        {"returns", json::Object{{"type", "string"},
                                                 {"enum", json::Array{"rax", "state"}},
                                                 {"description", "rax (default): C-like function of the argument registers returning rax, or void if rax is never set; state: the full machine state in and out"}}}},
