@@ -20,3 +20,11 @@
 # REN: renamed 0x401000 to times_seven
 # RUN: kraftwerk-server %t.exe --tool=list_functions --tool-args='{"filter":"seven"}' | FileCheck %s --check-prefix=LIST
 # LIST: 0x401000  times_seven
+
+# read_bytes honors a large request up to 4096 (was silently capped at 128/1024)
+# and says so, with where to resume, rather than truncating silently. `count`
+# is accepted as an alias for `len` (a past confusion: read_qwords used count,
+# read_bytes only len/size, so a `count` request fell back to the 128 default).
+# RUN: kraftwerk-server %t.exe --tool=read_bytes --tool-args='{"addr":"helper","len":5000}' | FileCheck %s --check-prefix=CAP
+# RUN: kraftwerk-server %t.exe --tool=read_bytes --tool-args='{"addr":"helper","count":5000}' | FileCheck %s --check-prefix=CAP
+# CAP: ; capped at 4096 bytes (asked for 5000); continue at read_bytes addr=0x

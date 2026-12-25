@@ -27,3 +27,13 @@
 # looked (inside `ret`), proving the four-byte search above was not that.
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"pattern":"5f d6"}' | FileCheck %s --check-prefix=RET
 # RET: ; 3 matches
+#
+# An empty or missing pattern gives a clear message, not a cryptic regex or
+# tokenizer error (e.g. passing the wrong arg key left `pattern` empty).
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"pattern":""}' | FileCheck %s --check-prefix=EMPTYBYTES
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_bytes --tool-args='{"patern":"5f 24 03 d5"}' | FileCheck %s --check-prefix=EMPTYBYTES
+# EMPTYBYTES: error: pattern is required (got empty)
+#
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_strings --tool-args='{"pattern":""}' | FileCheck %s --check-prefix=EMPTYSTR
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_strings --tool-args='{"patern":"foo"}' | FileCheck %s --check-prefix=EMPTYSTR
+# EMPTYSTR: error: pattern is required (got empty)

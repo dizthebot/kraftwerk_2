@@ -605,7 +605,11 @@ std::vector<Tool> makeTools() {
                        {"limit", prop("integer", "default 50")}},
                       {"pattern"}),
                [](ToolContext &ctx, const json::Object &a) {
-                 llvm::Regex re(argStr(a, "pattern"), llvm::Regex::IgnoreCase);
+                 std::string pattern = argStr(a, "pattern");
+                 if (pattern.empty())
+                   throw ToolError{"pattern is required (got empty); the arg "
+                                   "key is 'pattern', a case-insensitive regex"};
+                 llvm::Regex re(pattern, llvm::Regex::IgnoreCase);
                  std::string err;
                  if (!re.isValid(err))
                    throw ToolError{"bad pattern: " + err};
@@ -639,6 +643,10 @@ std::vector<Tool> makeTools() {
                  // Keep the string alive: splitting into StringRefs that point
                  // into a temporary would read freed memory.
                  std::string pattern = argStr(a, "pattern");
+                 if (pattern.empty())
+                   throw ToolError{"pattern is required (got empty); the arg "
+                                   "key is 'pattern', hex bytes with ?? "
+                                   "wildcards, e.g. \"48 8b 05 ?? ?? ?? ??\""};
                  llvm::StringRef(pattern).split(toks, ' ', -1, false);
                  for (llvm::StringRef tk : toks) {
                    if (tk == "??" || tk == "?")
@@ -1288,14 +1296,19 @@ std::vector<Tool> makeTools() {
 
   t.push_back({"read_bytes", "Hex dump of memory in the image.",
                schema({{"addr", prop("string", kAddrDesc)},
-                       {"len", prop("integer", "default 128, at most 1024 (alias: size)")}},
+                       {"len", prop("integer", "default 128, at most 4096 "
+                                               "(aliases: size, count)")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
+                 constexpr int64_t kMax = 4096;
                  uint64_t addr = argAddr(ctx, a, "addr");
-                 size_t len = size_t(std::clamp<int64_t>(argInt(a, "len", argInt(a, "size", 128)), 1, 1024));
+                 int64_t want =
+                     argInt(a, "len", argInt(a, "size", argInt(a, "count", 128)));
+                 size_t len = size_t(std::clamp<int64_t>(want, 1, kMax));
                  auto bytes = ctx.session.image()->bytesAt(addr);
                  if (bytes.empty())
                    throw ToolError{"unmapped address " + hex(addr)};
+                 bool more = bytes.size() > len; // the segment holds more
                  bytes = bytes.take_front(len);
                  std::string out;
                  llvm::raw_string_ostream os(out);
@@ -1312,6 +1325,15 @@ std::vector<Tool> makeTools() {
                    }
                    os << " " << ascii << "\n";
                  }
+                 // Say when the read was cut short, and where to resume, so
+                 // the caller need not guess at a silent cap.
+                 if (want > kMax)
+                   os << "; capped at " << kMax << " bytes (asked for " << want
+                      << "); continue at read_bytes addr=" << hex(addr + len)
+                      << "\n";
+                 else if (more)
+                   os << "; segment has more; continue at read_bytes addr="
+                      << hex(addr + len) << "\n";
                  return out;
                }});
 
