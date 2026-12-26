@@ -5,6 +5,13 @@ set(CMAKE_CXX_STANDARD 17 CACHE STRING "C++ standard to conform to")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(WIN32)
+  # Keep windows.h (pulled in by unicorn.h and the Windows-environment code)
+  # from defining the min()/max() macros, which otherwise clobber std::min /
+  # std::max in those translation units.
+  add_compile_definitions(NOMINMAX)
+endif()
+
 find_package(MLIR REQUIRED CONFIG)
 message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR} (LLVM ${LLVM_PACKAGE_VERSION})")
