@@ -14,8 +14,8 @@
 # Emulation (emulate/fuzz/snapshot/taint, loader emulation) is built in
 # runtime-loaded mode: the release links no Unicorn and ships no GPL code, but
 # loads a user-installed libunicorn at runtime. Only the Unicorn 2 *headers*
-# are needed at build time (from source on Linux, Homebrew on macOS, vcpkg on
-# Windows).
+# are needed at build time; the build scripts fetch them from source (they
+# never build or link Unicorn itself).
 
 name: release
 
@@ -168,11 +168,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build clang-15 lld-15 libsqlite3-dev zlib1g-dev pkg-config
           sudo ln -sf /usr/bin/ld.lld-15 /usr/local/bin/ld.lld
-          # Unicorn 2 headers only (jammy's libunicorn-dev is 1.x). The library
-          # itself is loaded at runtime from the user's machine, never built or
-          # shipped here, so nothing GPL is distributed.
-          git clone --depth 1 --branch 2.1.1 https://github.com/unicorn-engine/unicorn.git /tmp/unicorn-headers
-          sudo cp -r /tmp/unicorn-headers/include/unicorn /usr/local/include/
 
       # Step timeouts stay below the job's so the cache steps below still run.
       - name: Build (Linux)
@@ -200,9 +195,6 @@ jobs:
         run: |
           command -v cmake >/dev/null 2>&1 || brew install cmake
           command -v ninja >/dev/null 2>&1 || brew install ninja
-          # Unicorn 2 headers for the runtime-loaded emulation build. The dylib
-          # is not linked or shipped (the user supplies libunicorn at runtime).
-          brew list unicorn >/dev/null 2>&1 || brew install unicorn
 
       - name: Build (macOS)
         if: runner.os == 'macOS'

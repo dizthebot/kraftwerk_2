@@ -34,6 +34,7 @@ $ErrorActionPreference = "Stop"
 $LlvmTag = "llvmorg-23.1.6"
 $SimbaRepo = "https://github.com/pgarba/SiMBA-.git"
 $SimbaRef = "main"
+$UnicornTag = "2.1.1"
 
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
 if (-not $Llvm) { $Llvm = "$Root\deps\llvm-install" }
@@ -85,7 +86,9 @@ $env:VCPKG_ROOT = $Vcpkg   # vcpkg.exe takes its root from here; drop VS's value
 $WithUnicorn = if ($NoUnicorn) { "OFF" } else { "ON" }
 $RuntimeUnicorn = if ($Unicorn -or $LinkUnicorn) { "OFF" } else { "ON" }
 $Ports = @("z3", "sqlite3", "zlib")
-if ($WithUnicorn -eq "ON") { $Ports += "unicorn" }  # headers (and, link mode, the import lib)
+# Only link mode needs vcpkg to build Unicorn (import lib + DLL). Runtime mode
+# needs headers only, fetched from source below -- never compiling Unicorn.
+if ($WithUnicorn -eq "ON" -and $RuntimeUnicorn -eq "OFF") { $Ports += "unicorn" }
 Run "$Vcpkg\vcpkg.exe" install --triplet x64-windows @Ports
 $Prefix = "$Vcpkg\installed\x64-windows"
 
@@ -113,10 +116,23 @@ if (-not $NoSimba) {
   $SimbaArgs = @("-DKRAFTWERK_SIMBA_DIR=$(Fwd $Simba)", "-DZ3_DIR=$(Fwd "$Prefix\share\z3")")
 }
 
+# Runtime-loaded emulation needs only the Unicorn 2 headers (loaded at runtime,
+# never linked or shipped). Fetch them; never build Unicorn via vcpkg.
+$UnicornArgs = @()
+if ($WithUnicorn -eq "ON" -and $RuntimeUnicorn -eq "ON") {
+  $UH = "$Root\deps\unicorn-headers"
+  if (-not (Test-Path "$UH\include\unicorn\unicorn.h")) {
+    Step "Unicorn $UnicornTag headers -> $UH"
+    if (Test-Path $UH) { Remove-Item -Recurse -Force $UH }
+    Run git clone --depth 1 --branch $UnicornTag https://github.com/unicorn-engine/unicorn.git $UH
+  }
+  $UnicornArgs += "-DUNICORN_INCLUDE=$(Fwd "$UH\include")"
+}
+
 Step "Kraftwerk -> $Build"
 Run cmake -G Ninja -S $Root -B $Build -DCMAKE_BUILD_TYPE=Release @Compilers `
   "-DMLIR_DIR=$(Fwd "$Llvm\lib\cmake\mlir")" "-DCMAKE_PREFIX_PATH=$(Fwd $Prefix)" `
-  "-DKRAFTWERK_WITH_UNICORN=$WithUnicorn" "-DKRAFTWERK_UNICORN_RUNTIME=$RuntimeUnicorn" @SimbaArgs
+  "-DKRAFTWERK_WITH_UNICORN=$WithUnicorn" "-DKRAFTWERK_UNICORN_RUNTIME=$RuntimeUnicorn" @UnicornArgs @SimbaArgs
 Run cmake --build $Build --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-java kraftwerk-js kraftwerk-wasm kraftwerk-clr kraftwerk-model
 # Copy vcpkg runtime DLLs next to the built tools so they run from $Build\bin.
 # In a runtime-loaded build, unicorn.dll is supplied by the user (GPL), not us.

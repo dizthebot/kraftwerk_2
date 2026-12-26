@@ -34,6 +34,7 @@ set -euo pipefail
 
 LLVM_TAG=llvmorg-23.1.6
 Z3_TAG=z3-4.15.4
+UNICORN_TAG=2.1.1
 SIMBA_REPO=https://github.com/pgarba/SiMBA-.git
 SIMBA_REF=main
 
@@ -146,20 +147,28 @@ if [ $use_simba = 1 ]; then
   fi
 fi
 
-step "Kraftwerk -> $build"
-# On macOS, Homebrew's prefix (where `brew install unicorn` puts the headers)
-# is not always on CMake's default search path; add it so find_path sees it.
-prefix_args=()
-if [ "$os" = Darwin ] && command -v brew > /dev/null; then
-  prefix_args=(-DCMAKE_PREFIX_PATH="$(brew --prefix)")
+# The runtime-loaded emulation build needs only the Unicorn 2 headers (the
+# library is loaded at runtime, never linked or shipped). Fetch them so the
+# build does not depend on a system Unicorn (and never compiles Unicorn itself).
+unicorn_args=()
+if [ "$with_unicorn" = ON ] && [ "$unicorn_runtime" = ON ]; then
+  uh="$root/deps/unicorn-headers"
+  if [ ! -f "$uh/include/unicorn/unicorn.h" ]; then
+    step "Unicorn $UNICORN_TAG headers -> $uh"
+    rm -rf "$uh"
+    git clone --depth 1 --branch "$UNICORN_TAG" https://github.com/unicorn-engine/unicorn.git "$uh"
+  fi
+  unicorn_args=(-DUNICORN_INCLUDE="$uh/include")
 fi
+
+step "Kraftwerk -> $build"
 cmake -G Ninja -S "$root" -B "$build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" ${linker[@]+"${linker[@]}"} \
   -DMLIR_DIR="$llvm/lib/cmake/mlir" \
   -DKRAFTWERK_WITH_UNICORN=$with_unicorn \
   -DKRAFTWERK_UNICORN_RUNTIME=$unicorn_runtime \
-  ${prefix_args[@]+"${prefix_args[@]}"} \
+  ${unicorn_args[@]+"${unicorn_args[@]}"} \
   ${simba_args[@]+"${simba_args[@]}"}
 cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-java kraftwerk-js kraftwerk-wasm kraftwerk-clr kraftwerk-model
 "$build/bin/kraftwerk-lift" --version
