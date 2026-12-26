@@ -280,7 +280,7 @@ large results stay on the server.
 | Read | `disassemble(addr, count)`, `read_bytes(addr, len)`, `read_qwords(addr, count)`, `read_struct(addr, fields, count, stride)` (an array of fixed-layout records in one call; field types `u8`..`u64`, `i8`..`i64`, `ptr`, `cstr`) |
 | Lift | `lift(addr, view, abi, resolve, mba)` with `view` one of `mach`, `llvm`, `llvm_o2`, `asm`; `lift_diagnostics(addr, abi)` (unsupported instructions, unresolved jumps with the shape of their target, resolve statistics) |
 | Transform | `simplify_mba(expr, bits)` (SiMBA, if built with it), `compile_llvm(ir, opt)` → assembly |
-| Emulate | `emulate(addr, args, regs, stop_at, max_insns, trace)` → final registers, return value, API calls, memory writes, stop reason, optionally the executed addresses; `run_loader(args, stop_at, calls, max_insns, anyway)` → API log, resolved slots |
+| Emulate | `emulate(addr, args, regs, stop_at, max_insns, trace)` → final registers, return value, API calls, memory writes, stop reason, optionally the executed addresses (x86-64 and AArch64; AArch64 runs at EL2, with EL2/EL3 system-register reads modelled as 0); `run_loader(args, stop_at, calls, max_insns, anyway)` → API log, resolved slots |
 | Annotate | `rename(addr, name)`, `comment(addr, text)`, `rename_variables(addr, names)` (parameters and locals in the pseudo C) |
 | Types | `define_types(text)` (the project's C declarations; without text shows them), `apply_type(target, decl, var)` (a prototype on a function by address or name, a type on `global:ADDR|NAME` or `local:FUNC:OFFSET`; empty decl removes; no arguments lists them) |
 | UI | `navigate(addr)` moves the user's view |

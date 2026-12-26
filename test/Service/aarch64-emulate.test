@@ -1,0 +1,15 @@
+# The `emulate` tool runs AArch64 (not only x86-64) in Unicorn: AAPCS64
+# arguments (x0..x7), a link-register return, pointer authentication
+# (pacia/retaa) and EL2 system registers that would trap at Unicorn's default
+# exception level. `compute(a, b, p)` returns a + b (+ SCTLR_EL2, read as 0)
+# and stores it at p; emulate it with a=10, b=20 and p=0x9000.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,compute -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/emulate-el2.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=emulate --tool-args='{"addr":"0x200000","args":["10","20","0x9000"],"memory":[{"addr":"0x9000","hex":"00 00 00 00 00 00 00 00"}]}' | FileCheck %s
+
+# The authenticated return reaches the return page: the function returned.
+# CHECK: returned
+# The sum (30 = 0x1e) is both in x0 and stored at 0x9000.
+# CHECK: x0=0x1e
+# CHECK: 0x9000 +8: 1e00000000000000

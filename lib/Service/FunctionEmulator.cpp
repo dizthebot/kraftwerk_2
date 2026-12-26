@@ -35,6 +35,25 @@ const std::pair<const char *, int> kRegs[] = {
     {"r15", UC_X86_REG_R15}, {"rip", UC_X86_REG_RIP},
     {"rflags", UC_X86_REG_EFLAGS}};
 
+// The registers reported and settable per architecture: x86-64 above, AArch64
+// x0..x30, sp, pc and the condition flags (nzcv).
+std::vector<std::pair<std::string, int>> regsFor(bool a64) {
+  std::vector<std::pair<std::string, int>> v;
+  if (!a64) {
+    for (const auto &[n, r] : kRegs)
+      v.push_back({n, r});
+    return v;
+  }
+  for (int i = 0; i <= 28; ++i)
+    v.push_back({"x" + std::to_string(i), UC_ARM64_REG_X0 + i});
+  v.push_back({"x29", UC_ARM64_REG_X29});
+  v.push_back({"x30", UC_ARM64_REG_X30});
+  v.push_back({"sp", UC_ARM64_REG_SP});
+  v.push_back({"pc", UC_ARM64_REG_PC});
+  v.push_back({"nzcv", UC_ARM64_REG_NZCV});
+  return v;
+}
+
 struct Runner {
   const BinaryImage &image;
   const EmulateRequest &req;
@@ -45,6 +64,10 @@ struct Runner {
   std::map<uint64_t, uint64_t> writes; // addr -> end, merged later
   std::map<uint64_t, unsigned> blockIndex;
   uint64_t retAddr = 0;
+  bool a64 = false;
+  std::vector<std::pair<std::string, int>> regNames;
+
+  int pcReg() const { return a64 ? UC_ARM64_REG_PC : UC_X86_REG_RIP; }
 
   Runner(const BinaryImage &img, const EmulateRequest &r) : image(img), req(r) {}
   ~Runner() {
@@ -64,7 +87,7 @@ struct Runner {
     if (res.stopReason.empty()) {
       res.stopReason = why;
       res.returned = returned;
-      res.stoppedAt = reg(UC_X86_REG_RIP);
+      res.stoppedAt = reg(pcReg());
     }
     uc_emu_stop(uc);
   }
@@ -75,8 +98,15 @@ struct Runner {
   }
 
   llvm::Error setup() {
-    if (uc_open(UC_ARCH_X86, UC_MODE_64, &uc) != UC_ERR_OK)
+    a64 = image.arch() == BinaryImage::Arch::AArch64;
+    regNames = regsFor(a64);
+    if (uc_open(a64 ? UC_ARCH_ARM64 : UC_ARCH_X86,
+                a64 ? UC_MODE_ARM : UC_MODE_64, &uc) != UC_ERR_OK)
       return llvm::createStringError("unicorn init failed");
+    // The newest CPU Unicorn models (pointer authentication, LSE atomics,
+    // crypto): the firmware signs return addresses (pacia/retaa).
+    if (a64 && uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX) != UC_ERR_OK)
+      return llvm::createStringError("cannot select the unicorn CPU model");
     std::vector<std::pair<uint64_t, uint64_t>> regions;
     for (const auto &seg : image.segments()) {
       uint64_t lo = seg.addr & ~(kPage - 1);
@@ -132,49 +162,82 @@ struct Runner {
       uc_mem_write(uc, addr, bytes.data(), bytes.size());
     }
 
-    // Arguments and the return address, as right after `call`.
+    // Arguments and the return address, as right after a call.
     uint64_t sp = kStackBase + kStackSize - 0x2000;
-    static const int win64[] = {UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8,
-                                UC_X86_REG_R9};
-    static const int sysv[] = {UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-                               UC_X86_REG_RCX, UC_X86_REG_R8,  UC_X86_REG_R9};
-    unsigned nreg = req.windows ? 4 : 6;
-    std::vector<uint64_t> stackArgs;
-    for (unsigned i = 0; i < req.args.size(); ++i) {
-      if (i < nreg)
-        setReg(req.windows ? win64[i] : sysv[i], req.args[i]);
-      else
-        stackArgs.push_back(req.args[i]);
+    if (a64) {
+      // AAPCS64: integer arguments in x0..x7, the rest on the stack; the
+      // return address is in the link register (x30), not on the stack.
+      std::vector<uint64_t> stackArgs;
+      for (unsigned i = 0; i < req.args.size(); ++i) {
+        if (i < 8)
+          setReg(UC_ARM64_REG_X0 + i, req.args[i]);
+        else
+          stackArgs.push_back(req.args[i]);
+      }
+      sp -= 8 * stackArgs.size();
+      sp &= ~15ull;
+      for (unsigned i = 0; i < stackArgs.size(); ++i)
+        uc_mem_write(uc, sp + 8 * i, &stackArgs[i], 8);
+      setReg(UC_ARM64_REG_SP, sp);
+      setReg(UC_ARM64_REG_LR, retAddr);
+      setReg(UC_ARM64_REG_FP, sp + 0x100);
+    } else {
+      static const int win64[] = {UC_X86_REG_RCX, UC_X86_REG_RDX,
+                                  UC_X86_REG_R8, UC_X86_REG_R9};
+      static const int sysv[] = {UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
+                                 UC_X86_REG_RCX, UC_X86_REG_R8,  UC_X86_REG_R9};
+      unsigned nreg = req.windows ? 4 : 6;
+      std::vector<uint64_t> stackArgs;
+      for (unsigned i = 0; i < req.args.size(); ++i) {
+        if (i < nreg)
+          setReg(req.windows ? win64[i] : sysv[i], req.args[i]);
+        else
+          stackArgs.push_back(req.args[i]);
+      }
+      // Stack: [ret][shadow space (win64)][stack args...], with the slot
+      // after the return address 16-byte aligned (rsp = 8 mod 16 at entry).
+      uint64_t shadow = req.windows ? 32 : 0;
+      sp -= shadow + 8 * stackArgs.size();
+      sp &= ~15ull;
+      sp -= 8;
+      uc_mem_write(uc, sp, &retAddr, 8);
+      for (unsigned i = 0; i < stackArgs.size(); ++i)
+        uc_mem_write(uc, sp + 8 + shadow + 8 * i, &stackArgs[i], 8);
+      setReg(UC_X86_REG_RSP, sp);
+      setReg(UC_X86_REG_RBP, sp + 0x100);
+      // Threads start with the default MXCSR (round to nearest, all
+      // exceptions masked); Unicorn starts with 0, which unmasks them and
+      // disagrees with the lifter's FP semantics.
+      uint32_t mxcsr = 0x1f80;
+      uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
     }
-    // Stack: [ret][shadow space (win64)][stack args...], with the slot
-    // after the return address 16-byte aligned (rsp = 8 mod 16 at entry).
-    uint64_t shadow = req.windows ? 32 : 0;
-    sp -= shadow + 8 * stackArgs.size();
-    sp &= ~15ull;
-    sp -= 8;
-    uc_mem_write(uc, sp, &retAddr, 8);
-    for (unsigned i = 0; i < stackArgs.size(); ++i)
-      uc_mem_write(uc, sp + 8 + shadow + 8 * i, &stackArgs[i], 8);
-    setReg(UC_X86_REG_RSP, sp);
-    setReg(UC_X86_REG_RBP, sp + 0x100);
-    // Threads start with the default MXCSR (round to nearest, all
-    // exceptions masked); Unicorn starts with 0, which unmasks them and
-    // disagrees with the lifter's FP semantics.
-    uint32_t mxcsr = 0x1f80;
-    uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
-    for (auto &[name, v] : req.regs) {
+    for (auto &[rawName, v] : req.regs) {
+      std::string name = rawName;
+      if (a64) { // common aliases for the link and frame registers
+        if (name == "lr")
+          name = "x30";
+        else if (name == "fp")
+          name = "x29";
+      }
       bool found = false;
-      for (auto &[n, r] : kRegs)
+      for (auto &[n, r] : regNames)
         if (name == n) {
           setReg(r, v);
           found = true;
         }
       if (!found)
-        return llvm::createStringError("unknown register " + name);
+        return llvm::createStringError("unknown register " + rawName);
     }
 
-    wideReturns.attach(uc);
+    if (!a64) // `ret imm16` correction is x86-only
+      wideReturns.attach(uc);
     uc_hook h;
+    if (a64) { // satisfy EL2/EL3 system-register access (see onMrs)
+      uc_hook_add(uc, &h, UC_HOOK_INSN, (void *)&Runner::onMrs, this, 1, 0,
+                  UC_ARM64_INS_MRS);
+      uc_hook_add(uc, &h, UC_HOOK_INSN, (void *)&Runner::onMsr, this, 1, 0,
+                  UC_ARM64_INS_MSR);
+    }
     uc_hook_add(uc, &h, UC_HOOK_BLOCK, (void *)&Runner::onBlock, this, 1, 0);
     uc_hook_add(uc, &h, UC_HOOK_MEM_WRITE, (void *)&Runner::onWrite, this, 1,
                 0);
@@ -223,6 +286,35 @@ struct Runner {
     end = std::max(end, addr + uint64_t(size));
   }
 
+  // The firmware runs at EL2; Unicorn runs at EL1, where a read or write of an
+  // EL2/EL3 system register (op1 == 4 or 6) raises an unhandled exception.
+  // Model such a read as 0 (nothing better is known) and drop such a write, so
+  // emulation proceeds; EL0/EL1 registers (op1 0, 3, ...) run as normal.
+  static uint32_t onMrs(uc_engine *u, uc_arm64_reg reg,
+                        const uc_arm64_cp_reg *cp, void *) {
+    if (cp->op1 != 4 && cp->op1 != 6)
+      return 0; // accessible at EL1: let Unicorn execute it
+    uint64_t v = 0;
+    uc_reg_write(u, reg, &v);
+    skip(u);
+    return 1; // handled
+  }
+  static uint32_t onMsr(uc_engine *u, uc_arm64_reg, const uc_arm64_cp_reg *cp,
+                        void *) {
+    if (cp->op1 != 4 && cp->op1 != 6)
+      return 0;
+    skip(u);
+    return 1;
+  }
+  // Step the program counter past the suppressed instruction (all AArch64
+  // instructions are 4 bytes); the hook otherwise loops on it.
+  static void skip(uc_engine *u) {
+    uint64_t pc = 0;
+    uc_reg_read(u, UC_ARM64_REG_PC, &pc);
+    pc += 4;
+    uc_reg_write(u, UC_ARM64_REG_PC, &pc);
+  }
+
   static bool onUnmapped(uc_engine *, uc_mem_type type, uint64_t addr, int,
                          int64_t, void *self) {
     auto *r = static_cast<Runner *>(self);
@@ -234,7 +326,7 @@ struct Runner {
   }
 
   void collect() {
-    for (auto &[n, r] : kRegs)
+    for (auto &[n, r] : regNames)
       res.regs.push_back({n, reg(r)});
     if (env)
       res.apiLog = env->apiLog;
@@ -263,22 +355,25 @@ struct Runner {
 
 llvm::Expected<EmulateResult>
 service::emulateFunction(const BinaryImage &image, const EmulateRequest &req) {
-  if (image.arch() != BinaryImage::Arch::X86_64)
-    return llvm::createStringError("the emulator runs x86-64 code only so far");
+  if (image.arch() != BinaryImage::Arch::X86_64 &&
+      image.arch() != BinaryImage::Arch::AArch64)
+    return llvm::createStringError(
+        "the emulator runs x86-64 and AArch64 code only so far");
   Runner r(image, req);
   if (llvm::Error e = r.setup())
     return std::move(e);
   uc_err err = uc_emu_start(r.uc, req.addr, req.stopAt, 0, req.maxInstructions);
-  r.wideReturns.finish();
+  if (!r.a64)
+    r.wideReturns.finish();
   if (r.res.stopReason.empty()) {
-    uint64_t rip = r.reg(UC_X86_REG_RIP);
-    if (req.stopAt && rip == req.stopAt)
+    uint64_t pc = r.reg(r.pcReg());
+    if (req.stopAt && pc == req.stopAt)
       r.res.stopReason = formatv("reached {0:x}", req.stopAt).str();
     else if (err != UC_ERR_OK)
       r.res.stopReason = std::string("unicorn: ") + uc_strerror(err);
     else
       r.res.stopReason = "instruction limit";
-    r.res.stoppedAt = rip;
+    r.res.stoppedAt = pc;
   }
   r.collect();
   return std::move(r.res);

@@ -1997,19 +1997,21 @@ std::vector<Tool> makeTools() {
                }});
 
   t.push_back({"emulate",
-               "Run a function in the emulator (Unicorn; PE images get a "
-               "minimal Windows environment with API calls logged). "
-               "Arguments go to the calling convention's registers. A "
-               "scratch buffer at 0x600000000000 (1 MB, zeroed) can be used "
-               "for pointer arguments; fill it with `memory`. Returns final "
-               "registers (rax = return value), API calls, memory writes "
-               "and, with trace, the executed basic blocks.",
+               "Run a function in the emulator (Unicorn; x86-64 and AArch64; "
+               "PE images get a minimal Windows environment with API calls "
+               "logged). Arguments go to the calling convention's registers "
+               "(x0.. on AArch64). On AArch64 the code runs at EL2 (reads of "
+               "EL2/EL3 system registers return 0). A scratch buffer at "
+               "0x600000000000 (1 MB, zeroed) can be used for pointer "
+               "arguments; fill it with `memory`. Returns final registers "
+               "(rax, or x0 on AArch64, = return value), API calls, memory "
+               "writes and, with trace, the executed basic blocks.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"args", json::Object{{"type", "array"},
                                              {"items", json::Object{{"type", "string"}}},
                                              {"description", "integer arguments, decimal or 0x"}}},
                        {"regs", json::Object{{"type", "object"},
-                                             {"description", "register overrides, e.g. {\"rbx\": \"0x10\"}"}}},
+                                             {"description", "register overrides, e.g. {\"rbx\": \"0x10\"} or {\"x19\": \"0x10\"}"}}},
                        {"memory", json::Object{{"type", "array"},
                                                {"description", "[{\"addr\": \"0x...\", \"hex\": \"41 42 00\"}]"},
                                                {"items", json::Object{{"type", "object"}}}}},
