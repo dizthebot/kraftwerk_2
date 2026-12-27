@@ -1,0 +1,91 @@
+# Classes of objects from RTTI: virtual calls print as `object->method(...)`,
+# or name the function when the object can reach only one; the object is typed
+# with its class and its fields are named.
+
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/objects.cpp -o %t/x.so
+# RUN: %clang --target=aarch64-linux-gnu -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/objects.cpp -o %t/a.so
+
+# Bases in a shared library: the runtime's vtables, which tell the kind of a
+# type info, are imports there (no class had a base).
+# RUN: kraftwerk-server %t/x.so --tool=cpp_classes --tool-args='{"slots":true}' | FileCheck %s --check-prefix=CLASSES
+# CLASSES: class Box (type info {{0x[0-9a-f]+}}) : Shape, Tag@+16
+# CLASSES: class Cube (type info {{0x[0-9a-f]+}}) : Box
+# CLASSES: class File (type info {{0x[0-9a-f]+}}) : Stream
+# CLASSES: class Gz (type info {{0x[0-9a-f]+}}) : File
+# CLASSES-NEXT: 5 slots
+# CLASSES: class Shape
+# A pure virtual function is another module's: the table goes on after it.
+# CLASSES-NEXT: 2 slots
+# CLASSES-NEXT: [0] import __cxa_pure_virtual
+# CLASSES-NEXT: [1] {{0x[0-9a-f]+}} Shape::sides()
+
+# `this`: read is overridden in Gz, close in no class. Fields by name.
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_ZN4File4copyEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=COPY
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"_ZN4File4copyEPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=COPY
+# COPY: File::copy(File *this, char*[[B:[a-z0-9]+]]) {
+# COPY: = /* virtual File[2] */ this->read([[B]], this->field_18);
+# COPY: /* virtual File[3] */ Stream::close(
+
+# A new object has exactly its class: File's own functions, not Gz's.
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"on_heap","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=HEAP
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"on_heap","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=HEAP
+# HEAP: struct File *[[O:[a-z0-9]+]] = operator new(0x20);
+# HEAP: = /* virtual File[2] */ File::read([[O]], {{[a-z0-9]+}}, 9);
+# HEAP: /* virtual File[3] */ Stream::close([[O]]);
+# HEAP: /* virtual File[1], deleting */ File::~File([[O]]);
+
+# Declared parameters: a pure virtual function has the overriding ones; the
+# table of a second base.
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_Z10total_areaP5Shapel","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=AREA
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"_Z10total_areaP5Shapel","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=AREA
+# AREA: = /* virtual Shape[0] */ [[S:[a-z0-9]+]]->area({{[a-z0-9]+}});
+# AREA: = /* virtual Shape[1] */ Shape::sides(
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_Z6tag_ofR3Tagl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TAG
+# TAG: = /* virtual Tag[0] */ rdi.tag(rsi);
+
+# Objects on the stack, one with a second base; no loads of the table left.
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_Z4keepiPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=STACK
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"_Z4keepiPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=STACK
+# STACK: use([[C:buf_[0-9a-f]+]]);
+# STACK-NOT: *(uint64_t *)
+# STACK: = /* virtual Cube[0] */ Cube::area([[C2:buf_[0-9a-f]+]],
+# STACK-NOT: *(uint64_t *)
+# STACK: = /* virtual Cube[1] */ Shape::sides([[C2]]);
+# STACK: = /* virtual Cube[2] */ Box::tag([[C2]],
+# STACK: = /* virtual Cube as Tag[0] */ Box::tag(buf_
+# STACK: = /* virtual Gz[2] */ Gz::read(
+
+# Without a class: a call through the pointer, its result as all functions in
+# that slot return it.
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"via_pos","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=POS
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"via_pos","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=POS
+# POS: double via_pos(uint64_t [[S:[a-z0-9]+]]) {
+# POS: double ret = (*(double (*)(uint64_t))*(uint64_t *)(*(uint64_t *)[[S]] + {{.*}}([[S]]);
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"via_param","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PARAM
+# PARAM-NOT: virtual
+# PARAM: (rdi, rsi, 0x10);
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"c_table","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CTABLE
+# CTABLE-NOT: virtual
+# CTABLE: (rdi, rsi, 2, 3);
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"c_table","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=CTABLEA
+# CTABLEA: (x0, x1, 2, 3);
+
+# A static member function has no `this`; its mangling does not tell, the
+# unused last parameter does.
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_ZN4File5probeEP6Stream","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=STATIC
+# STATIC-NOT: virtual File
+
+# Stripped: type infos by the runtime's kinds, vtables by their type infos,
+# constructors by the vftable they store. Methods have placeholder names.
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -fvisibility=hidden -s -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/objects.cpp -o %t/xs.so
+# RUN: kraftwerk-server %t/xs.so --tool=cpp_classes --tool-args='{"slots":true}' | FileCheck %s --check-prefix=STRIPPED
+# STRIPPED: class Box (type info {{0x[0-9a-f]+}}) : Shape, Tag@+16
+# STRIPPED: vtable {{0x[0-9a-f]+}} at +16 for Tag
+# STRIPPED: class Gz (type info {{0x[0-9a-f]+}}) : File
+# STRIPPED: [2] {{0x[0-9a-f]+}} Gz::M2
+# STRIPPED: [3] {{0x[0-9a-f]+}} Stream::M3
+# RUN: kraftwerk-server %t/xs.so --tool=lift --tool-args='{"addr":"on_heap","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SHEAP
+# SHEAP: struct File *[[O:[a-z0-9]+]] = operator new(0x20);
+# SHEAP: = /* virtual File[2] */ File_M2([[O]], rdi, 9);
+# SHEAP: /* virtual File[3] */ Stream_M3([[O]]);

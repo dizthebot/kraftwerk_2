@@ -30,7 +30,12 @@ struct CallSummary {
   /// The result is in two registers: 64 bits in r0:r1 (eax:edx), 128 in
   /// rax:rdx (x0:x1).
   bool returnsPair = false;
-  unsigned returnsFP = 0; // float (32) or double (64) in xmm0, if not rax
+  /// The width of a floating-point result in xmm0 (v0, fa0): float (32),
+  /// double (64), a vector (128). With returnsRax: a struct of an integer in
+  /// rax and a floating-point value in xmm0.
+  unsigned returnsFP = 0;
+  /// The registers from xmm0 (v0, fa0) on it takes (a struct of doubles).
+  unsigned fpRegs = 1;
   bool complete = false;  // trustworthy: lifted without gaps, convention kept
   /// x86: the general-purpose registers (bit i: state value i) it reads
   /// although they pass no argument, if that is all that keeps it from being

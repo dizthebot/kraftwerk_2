@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -200,6 +201,21 @@ public:
   const std::map<uint64_t, std::string> &importSlots() const {
     return imports;
   }
+  /// ELF: data that holds the address of an imported symbol (relocations
+  /// against symbols of other modules outside the import table): type infos,
+  /// vtable slots of inherited or pure virtual functions. The data itself
+  /// reads as zero.
+  const std::map<uint64_t, std::string> &dataImports() const { return dataImps; }
+  /// Whether `addr` holds an imported function's address (not that of a C++
+  /// vtable, type info or its name): a vtable slot filled at load time.
+  bool importedSlotAt(uint64_t addr) const {
+    auto it = dataImps.find(addr);
+    if (it == dataImps.end())
+      return false;
+    llvm::StringRef n(it->second);
+    return !(n.starts_with("_ZTV") || n.starts_with("_ZTI") || n.starts_with("_ZTS") ||
+             n.starts_with("_ZTT"));
+  }
   /// Import thunks: code that is only `jmp [slot]` for an
   /// import slot (MinGW and non-dllimport calls go through one), at a known
   /// function start or the target of a direct call/jmp, becomes a function
@@ -387,7 +403,38 @@ public:
   };
   CalleeFacts &calleeFacts() const { return *facts; }
 
+  /// What an analysis of the image keeps for its next use (calls by target,
+  /// C++ classes): made by `make` once per type. A copy of the image, which
+  /// may be changed, starts without.
+  template <typename T> std::shared_ptr<T> analysis(const std::function<std::shared_ptr<T>()> &make) const {
+    static char key;
+    std::shared_ptr<AnalysisSlot> slot;
+    {
+      std::lock_guard<std::mutex> g(analyses.mu);
+      auto &s = analyses.slots[&key];
+      if (!s)
+        s = std::make_shared<AnalysisSlot>();
+      slot = s;
+    }
+    std::call_once(slot->once, [&] { slot->value = make(); });
+    return std::static_pointer_cast<T>(slot->value);
+  }
+
 private:
+  struct AnalysisSlot {
+    std::once_flag once;
+    std::shared_ptr<void> value;
+  };
+  struct Analyses {
+    std::mutex mu;
+    std::map<const void *, std::shared_ptr<AnalysisSlot>> slots;
+    Analyses() = default;
+    Analyses(const Analyses &) {}
+    Analyses(Analyses &&) noexcept {}
+    Analyses &operator=(const Analyses &) { slots.clear(); return *this; }
+    Analyses &operator=(Analyses &&) noexcept { slots.clear(); return *this; }
+  };
+  mutable Analyses analyses;
   mutable std::shared_ptr<CalleeFacts> facts = std::make_shared<CalleeFacts>();
   std::map<uint64_t, char> mapping;
   /// Writable sections the dynamic linker fills once and protects (RELRO:
@@ -398,6 +445,7 @@ private:
   std::vector<std::pair<uint64_t, std::string>> byAddr;
   std::vector<uint64_t> funcs;
   std::map<uint64_t, std::string> imports; // pointer slot -> name
+  std::map<uint64_t, std::string> dataImps;
   std::map<uint64_t, std::string> thunks;  // jmp [slot] -> import name
   void addPltAlias(uint64_t entry, uint64_t target, uint64_t slot);
   std::map<uint64_t, uint64_t> pltSlots;  // GOT slot -> the function it holds

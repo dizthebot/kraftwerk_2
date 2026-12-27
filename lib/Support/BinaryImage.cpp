@@ -2011,13 +2011,11 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
                 consumeError(fl.takeError());
               // RISC-V has no GLOB_DAT: GOT slots of imported data and
               // functions are R_RISCV_64 against the undefined symbol.
-              if (rv) {
-                auto name = sym->getName();
-                if (name && !name->empty())
-                  img.imports[r.getOffset()] = name->str();
-                else if (!name)
-                  consumeError(name.takeError());
-              }
+              auto name = sym->getName();
+              if (name && !name->empty())
+                (rv ? img.imports : img.dataImps)[r.getOffset()] = name->str();
+              else if (!name)
+                consumeError(name.takeError());
               continue;
             }
             value += *sv;
@@ -3382,6 +3380,9 @@ const std::vector<std::vector<uint64_t>> &kraftwerk::BinaryImage::vtableSlots() 
         // Another table (or its locator) starts here.
         if (i && starts.count(s + i * pb))
           break;
+        // A slot another module fills: a pure or an inherited function.
+        if (importedSlotAt(s + i * pb))
+          continue;
         auto f = ptrAt(s + i * pb);
         if (!f || !code(*f))
           break;

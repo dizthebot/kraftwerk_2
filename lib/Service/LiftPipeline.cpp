@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/ObjectTypes.h"
 #include "kraftwerk/Service/Rtti.h"
 #include "kraftwerk/Service/LoopEvaluation.h"
 #include "kraftwerk/VM/Devirtualize.h"
@@ -10,6 +11,7 @@
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
+#include "kraftwerk/Service/CallSites.h"
 #include "kraftwerk/Service/ReturnPair.h"
 #include "kraftwerk/Service/StackFrame.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -618,7 +620,9 @@ struct CSignature {
   bool returnsPair = false;
   /// Only the low part of the second register is written (`mov dl, 1`).
   bool secondIsPart = false;
-  unsigned returnsFP = 0; // float/double in xmm0 (when not rax)
+  /// The width of a floating-point result in xmm0 (v0, fa0); with returnsRax
+  /// a struct of both. fpRegs: how many registers from there on it takes.
+  unsigned returnsFP = 0, fpRegs = 1;
   /// Inputs the wrapper provides itself instead of taking them as
   /// parameters: a stack of its own (rsp), the segment bases from external
   /// globals (per-thread values in C terms).
@@ -878,6 +882,29 @@ std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
   auto sym = image.symbolAt(addr);
   if (!sym || sym->empty())
     return std::nullopt;
+  // A thunk that adjusts `this` (`_ZThn16_N3Box3tagEl`, `_ZTv0_n24_N...`)
+  // takes what its method takes, with `this` at another place of the object.
+  llvm::StringRef name = *sym;
+  auto number = [&] {
+    name.consume_front("n");
+    size_t digits = name.find_first_not_of("0123456789");
+    if (!digits || digits == llvm::StringRef::npos)
+      return false;
+    name = name.drop_front(digits);
+    return name.consume_front("_");
+  };
+  if (name.starts_with("_ZTh") || name.starts_with("_ZTv")) {
+    const bool twice = name[3] == 'v';
+    name = name.drop_front(4);
+    if (!number() || (twice && !number()))
+      return std::nullopt;
+    auto p = PrototypeDB::forImage(image).function(("_Z" + name).str());
+    if (!p || !p->hasThis || p->params.empty())
+      return std::nullopt;
+    p->name = *sym;
+    p->params[0].second.spelling = "void *";
+    return p;
+  }
   return PrototypeDB::forImage(image).function(*sym);
 }
 
@@ -988,18 +1015,160 @@ std::optional<std::vector<bool>> formatArgs(llvm::StringRef f, bool scanf) {
 thread_local bool tlVtableUnion = true;
 
 /// `callees` gives the argument counts of called functions.
-/// 64-bit targets: whether the function at `addr` returns its result in two
-/// registers, from its machine code (ReturnPair.h). `blocks`: addresses of
-/// code known to belong to it.
-bool returnsRegisterPair(const BinaryImage &image, uint64_t addr, x86::Convention conv,
-                         const SummaryLookup &callees,
-                         llvm::ArrayRef<uint64_t> blocks = {}) {
-  if (conv != x86::Convention::SysV && conv != x86::Convention::AAPCS64)
-    return false;
+/// The registers a result is in.
+struct ResultShape {
+  bool rax = false, pair = false;
+  unsigned fp = 0, fpRegs = 1; // see CallSummary
+  /// Several values, printed as a struct.
+  bool fields() const { return fp && (rax || fpRegs > 1); }
+};
+
+template <typename T> ResultShape shapeOf(const T &s) {
+  return {s.returnsRax, s.returnsRax && s.returnsPair, s.returnsFP, s.fpRegs};
+}
+template <typename T> void setShape(T &s, const ResultShape &r) {
+  s.returnsRax = r.rax;
+  s.returnsPair = r.pair;
+  s.returnsFP = r.fp;
+  s.fpRegs = r.fpRegs;
+}
+
+/// Summarizes functions not looked at yet (LiftRequest::summarize); null
+/// where that is done elsewhere.
+thread_local const std::function<void(const std::vector<uint64_t> &)> *tlSummarize = nullptr;
+
+/// The argument registers of the function at `addr` that hold objects of a
+/// class of the image, from its mangled name or the vtables it is in.
+std::map<unsigned, size_t> argumentClasses(const BinaryImage &image, uint64_t addr,
+                                           x86::Convention conv) {
+  std::map<unsigned, size_t> out;
+  if (conv == x86::Convention::None)
+    return out;
+  std::shared_ptr<const RttiInfo> rtti = rttiInfo(image);
+  if (rtti->classes.empty())
+    return out;
+  if (auto own = ownPrototype(image, addr, conv)) {
+    for (const ProtoParam &pp : protoParams(*own, conv))
+      if (pp.reg != ~0u)
+        if (auto c = classOfType(*rtti, pp.type.spelling))
+          out[pp.reg] = *c;
+    // (`this` of a mangled name may have no type there.)
+    ConventionInfo ci = conventionInfo(conv);
+    if (!ci.intArgs.empty() && !out.count(ci.intArgs[0]))
+      if (auto c = classOfThis(image, *rtti, addr, true))
+        out[ci.intArgs[0]] = *c;
+    return out;
+  }
   ConventionInfo ci = conventionInfo(conv);
-  const unsigned position = // of the second result register as an argument
-      unsigned(llvm::find(ci.intArgs, ci.intRets[1]) - ci.intArgs.begin());
-  return isPairReturn(secondReturnSources(image, addr, blocks, [&](uint64_t a) {
+  if (!ci.intArgs.empty())
+    if (auto c = rtti->classOfMethod(addr))
+      out[ci.intArgs[0]] = *c;
+  return out;
+}
+
+/// What a virtual call through slot `slot` reads and returns: the union over
+/// the functions it can reach, of class `cls` and those derived from it (the
+/// table of the subobject at `offset`), or without a class of every vtable of
+/// the image. (A vtable of another module would escape this; the image's own
+/// classes are what its code mostly calls.) `agree`: only if all of them
+/// return alike. `declared` tells whether all of them have a prototype of their
+/// own: they take what it says, used or not.
+std::optional<CallSummary> slotSummary(const BinaryImage &image, x86::Convention conv,
+                                       const SummaryLookup &callees, unsigned slot,
+                                       std::optional<size_t> cls, uint32_t offset,
+                                       bool agree = false, bool *declared = nullptr) {
+  std::vector<uint64_t> fns;
+  if (cls)
+    fns = rttiInfo(image)->targets(*cls, offset, slot, false);
+  const bool ofClass = !fns.empty();
+  if (!ofClass) {
+    const auto &slots = virtualSlots(image);
+    if (slot >= slots.size())
+      return std::nullopt;
+    fns = slots[slot];
+  }
+  if (fns.empty() || fns.size() > 2048)
+    return std::nullopt;
+  auto summary = [&](uint64_t f) -> std::optional<CallSummary> {
+    if (auto th = image.importThunks().find(f); th != image.importThunks().end())
+      return importSummary(th->second, conv, &PrototypeDB::forImage(image));
+    return callees ? callees(f) : std::nullopt;
+  };
+  if (declared)
+    *declared = llvm::all_of(fns, [&](uint64_t f) { return ownPrototype(image, f, conv).has_value(); });
+  constexpr size_t kMaxLookedAt = 16; // for one lift
+  if (tlSummarize && fns.size() <= kMaxLookedAt) {
+    std::vector<uint64_t> missing;
+    for (uint64_t f : fns)
+      if (!summary(f))
+        missing.push_back(f);
+    if (!missing.empty())
+      (*tlSummarize)(missing);
+  }
+  CallSummary u;
+  u.complete = true;
+  bool anyRax = false, anyPair = false, fpMixed = false, fpSeen = false;
+  std::optional<ResultShape> first;
+  for (uint64_t f : fns) {
+    std::optional<CallSummary> fs = summary(f);
+    if (!fs || !fs->complete) {
+      if (getenv("KRAFTWERK_SIG_DEBUG"))
+        llvm::errs() << "vslot-fail " << slot << " " << llvm::utohexstr(f) << " "
+                     << (fs ? fs->source : "no summary") << "\n";
+      return std::nullopt;
+    }
+    ResultShape sh = shapeOf(*fs);
+    if (!first)
+      first = sh;
+    else if (agree && (sh.rax != first->rax || sh.pair != first->pair || sh.fp != first->fp ||
+                       sh.fpRegs != first->fpRegs))
+      return std::nullopt;
+    u.intArgs = std::max(u.intArgs, fs->intArgs);
+    u.fpArgs = std::max(u.fpArgs, fs->fpArgs);
+    u.stackArgs = std::max(u.stackArgs, fs->stackArgs);
+    u.alsoReads |= fs->alsoReads;
+    anyRax |= sh.rax;
+    anyPair |= sh.pair;
+    if (sh.fp) {
+      fpMixed |= fpSeen && (u.returnsFP != sh.fp || u.fpRegs != sh.fpRegs);
+      fpSeen = true;
+      u.returnsFP = sh.fp;
+      u.fpRegs = sh.fpRegs;
+    }
+  }
+  u.returnsRax = anyRax || fpMixed;
+  u.returnsPair = anyPair;
+  // (With both, the struct only if every function returns it.)
+  if (u.returnsRax && (fpMixed || !(first->rax && first->fp && !anyPair)))
+    u.returnsFP = 0, u.fpRegs = 1;
+  u.source = llvm::formatv("{0} {1}: {2} functions", ofClass ? "vtable slot" : "any vtable's slot",
+                           slot, fns.size())
+                 .str();
+  return u;
+}
+
+/// A struct of an integer and a floating-point value is returned in a
+/// register of each kind (AAPCS64 uses two general ones).
+bool mixesResults(x86::Convention conv) {
+  return conv == x86::Convention::SysV || common::isRiscVHardFloat(conv);
+}
+
+/// 64-bit targets: the registers the function at `addr` returns its result
+/// in, from its machine code (ReturnPair.h). `blocks`: addresses of code
+/// known to belong to it.
+std::optional<ResultSources> resultSourcesOf(const BinaryImage &image, uint64_t addr,
+                                             x86::Convention conv, const SummaryLookup &callees,
+                                             llvm::ArrayRef<uint64_t> blocks = {}) {
+  if (conv != x86::Convention::SysV && conv != x86::Convention::AAPCS64 &&
+      conv != x86::Convention::LP64D && conv != x86::Convention::LP64 &&
+      conv != x86::Convention::Win64)
+    return std::nullopt;
+  ConventionInfo ci = conventionInfo(conv);
+  const bool win = conv == x86::Convention::Win64; // rax or xmm0, one register
+  auto position = [&](unsigned reg) { // of a result register as an argument
+    return unsigned(llvm::find(ci.intArgs, reg) - ci.intArgs.begin());
+  };
+  ResultSources out = resultSources(image, addr, blocks, [&](uint64_t a) {
     std::optional<CallSummary> s;
     if (auto t = image.importThunks().find(a); t != image.importThunks().end()) {
       s = importSummary(t->second, conv, &PrototypeDB::forImage(image));
@@ -1008,13 +1177,63 @@ bool returnsRegisterPair(const BinaryImage &image, uint64_t addr, x86::Conventio
         a = al->second;
       s = callees(a);
     }
-    PairCallee c;
+    CalleeResults c;
     if (s && s->complete) {
-      c.returnsPair = s->returnsRax && s->returnsPair;
-      c.readsSecond = s->variadic || s->intArgs > position;
+      c.returns[kInt0] = s->returnsRax;
+      c.returns[kInt1] = s->returnsRax && s->returnsPair;
+      for (unsigned k = 0; k < 4; ++k) {
+        c.returns[kFp0 + k] = s->returnsFP && k < s->fpRegs;
+        c.reads[kFp0 + k] = s->variadic || s->fpArgs > k;
+      }
+      c.fpBits = s->returnsFP;
+      for (unsigned k = 0; k < (win ? 1u : 2u); ++k)
+        c.reads[kInt0 + k] = s->variadic || (position(ci.intRets[k]) < ci.intArgs.size() &&
+                                             s->intArgs > position(ci.intRets[k]));
     }
     return c;
-  }));
+  });
+  // `return {n, d}` where n was the loop's index: only the callers tell that
+  // from an index left in rax.
+  if (out.written(kFp0) && !out.written(kInt0) && (out.from[kInt0] & kFromUsed) &&
+      callersReadRax(image, addr, conv))
+    out.from[kInt0] |= kFromResult;
+  if (win)
+    out.from[kInt1] = out.from[kFp1] = 0;
+  if (ci.fpRets.empty()) // soft float
+    std::fill(out.from + kFp0, out.from + kResultRegs, 0);
+  return out;
+}
+
+/// The result those sources show; `guess` is what the lifted code shows
+/// (`fpBits`: the width of what it leaves in the vector register, 0 if it
+/// cannot tell).
+ResultShape resultShape(x86::Convention conv, const ResultSources &src, ResultShape guess,
+                        unsigned fpBits = 0) {
+  const bool i0 = src.written(kInt0), f0 = src.written(kFp0);
+  const bool handedOn = !f0 && !i0 && src.isResult(kFp0) && !(src.from[kInt0] & kFromCallee);
+  ResultShape r = guess;
+  if ((f0 && !i0) || handedOn)
+    r = {false, false, 64, 1};
+  // (Every return sets both: one that leaves xmm0 as it was returns rax.)
+  else if (f0 && i0 && mixesResults(conv) && src.fpBits != 128 &&
+           !(src.from[kFp0] & (kFromEntry | kFromCall | kFromStale | kFromUnknown)))
+    r = {true, false, 64, 1};
+  else if (!r.rax && r.fp)
+    fpBits = r.fp;
+  else {
+    r.pair = r.rax && src.isResult(kInt1);
+    if (!r.rax && src.isResult(kInt1)) // `return {s, strlen(s)}` leaves x0 alone
+      r.rax = r.pair = true;
+    return r;
+  }
+  r.fp = src.fpBits == 32 || src.fpBits == 64 ? src.fpBits
+         : fpBits && !src.fpBits              ? fpBits
+         : src.fpBits                         ? src.fpBits
+                                              : 64;
+  if (!r.rax && r.fp <= 64)
+    while (r.fpRegs < 4 && src.isResult(ResultReg(kFp0 + r.fpRegs)))
+      ++r.fpRegs;
+  return r;
 }
 
 /// `__int128`, returned in two registers on 64-bit targets.
@@ -1127,6 +1346,11 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     return fnAddr;
   };
 
+  // The classes of the parameters that are objects.
+  std::map<unsigned, size_t> argClasses;
+  if (auto at = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"); at && tlVtableUnion)
+    argClasses = argumentClasses(image, at.getValue().getZExtValue(), conv);
+
   // The summary of a call or tail-call target, if known and trustworthy.
   // Records how the target was treated for the diagnostics.
   auto calleeSummary = [&](Value target, StringAttr importAttr,
@@ -1186,6 +1410,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       while (auto e = t.getDefiningOp<arith::ExtUIOp>())
         t = e.getIn();
       std::optional<uint64_t> slot;
+      std::optional<size_t> objClass; // of the object, if it is a parameter
+      uint32_t objOffset = 0;
       if (auto ld = t.getDefiningOp<mach::LoadOp>()) {
         Value a = ld.getAddr();
         while (auto e = a.getDefiningOp<arith::ExtUIOp>())
@@ -1198,52 +1424,26 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
             a = add.getLhs();
           }
         }
-        if (a.getDefiningOp<mach::LoadOp>() && off >= 0 && off % pb == 0)
+        if (auto table = a.getDefiningOp<mach::LoadOp>(); table && off >= 0 && off % pb == 0) {
           slot = uint64_t(off) / pb;
-      }
-      const auto &slots = image.vtableSlots();
-      if (slot && *slot < slots.size() && !slots[*slot].empty() &&
-          slots[*slot].size() <= 2048) {
-        CallSummary u;
-        u.complete = true;
-        bool ok = true, anyRax = false, anyPair = false, fpMixed = false;
-        unsigned fp = 0;
-        for (uint64_t f : slots[*slot]) {
-          std::optional<CallSummary> fs;
-          if (auto th = image.importThunks().find(f);
-              th != image.importThunks().end())
-            fs = importSummary(th->second, conv, &PrototypeDB::forImage(image));
-          else if (callees)
-            fs = callees(f);
-          if (!fs || !fs->complete) {
-            ok = false;
-            if (getenv("KRAFTWERK_SIG_DEBUG"))
-              llvm::errs() << "vslot-fail " << *slot << " " << llvm::utohexstr(f)
-                           << " " << (fs ? fs->source : "no summary") << "\n";
-            break;
+          Value obj = table.getAddr();
+          IntegerAttr k2;
+          if (auto add = obj.getDefiningOp<arith::AddIOp>();
+              add && matchPattern(add.getRhs(), m_Constant(&k2)) && k2.getValue().isSignedIntN(24) &&
+              !k2.getValue().isNegative()) {
+            objOffset = uint32_t(k2.getValue().getZExtValue());
+            obj = add.getLhs();
           }
-          u.intArgs = std::max(u.intArgs, fs->intArgs);
-          u.fpArgs = std::max(u.fpArgs, fs->fpArgs);
-          u.stackArgs = std::max(u.stackArgs, fs->stackArgs);
-          anyRax |= fs->returnsRax;
-          anyPair |= fs->returnsPair;
-          if (!fs->returnsRax && fs->returnsFP) {
-            if (fp && fp != fs->returnsFP)
-              fpMixed = true;
-            fp = fs->returnsFP;
-          }
+          for (auto &[reg, cls] : argClasses)
+            if (obj == entry.getArgument(reg))
+              objClass = cls;
         }
-        if (ok) {
-          u.returnsRax = anyRax || fpMixed;
-          u.returnsPair = anyPair;
-          u.returnsFP = u.returnsRax ? 0 : fp;
-          u.source = llvm::formatv("vtable slot {0}: {1} functions", *slot,
-                                   slots[*slot].size())
-                         .str();
+      }
+      if (slot)
+        if (auto u = slotSummary(image, conv, callees, unsigned(*slot), objClass, objOffset)) {
           label = "vcall slot " + std::to_string(*slot);
           s = u;
         }
-      }
     }
     static const bool debug = getenv("KRAFTWERK_SIG_DEBUG") != nullptr;
     if (debug && (!s || !s->complete)) {
@@ -1305,6 +1505,19 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       }
       return llvm::formatv("stub at {0:x}", t).str();
     }
+    // A PLT entry of a function the image defines, inlined: that function
+    // (RISC-V: `ld t3, slot; jalr t3`, which clears the low bit).
+    Value t = j.getTarget();
+    if (auto a = t.getDefiningOp<arith::AndIOp>(); a && arch->isRiscv())
+      t = a.getLhs();
+    if (auto ld = t.getDefiningOp<mach::LoadOp>(); ld && matchPattern(ld.getAddr(), m_Constant(&k)))
+      if (auto own = image.pltSlotTarget(k.getValue().getZExtValue())) {
+        if (callees)
+          s = callees(*own);
+        if (s && !s->complete && !allowIncomplete)
+          s.reset();
+        return std::string("tail");
+      }
     // A tail call through a function pointer (`return a->fn(x)`): the
     // frame is gone (rsp as on entry) and the target is loaded from an
     // address that is not indexed (a jump table's is base + i * size).
@@ -1520,18 +1733,15 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     sig.returnsPair = any && all;
   }
 
-  // (x0 is an argument as well: `return {s, strlen(s)}` leaves it alone.)
-  if (arch->pointerBytes == 8 && ci.intRets.size() > 1 &&
-      (sig.returnsRax || llvm::is_contained(intArgs, kRet)))
+  std::optional<ResultSources> sources;
+  if (arch->pointerBytes == 8)
     if (auto at = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry")) {
       std::vector<uint64_t> blocks; // behind jump tables
       fn.walk([&](Operation *op) {
         if (auto a = addrOfLoc(op->getLoc()))
           blocks.push_back(*a);
       });
-      sig.returnsPair = returnsRegisterPair(image, at.getValue().getZExtValue(), conv,
-                                            callees, blocks);
-      sig.returnsRax |= sig.returnsPair;
+      sources = resultSourcesOf(image, at.getValue().getZExtValue(), conv, callees, blocks);
     }
 
   // 1a. i386: a function that returns no float leaves the x87 stack as it
@@ -1729,6 +1939,24 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     });
     if (all && any)
       sig.returnsFP = bits;
+  }
+
+  // 64-bit targets: the machine code shows which registers are the result
+  // (what the lifted code leaves in rax may be a scratch value, and a second
+  // register needs telling apart from a leftover).
+  if (sources) {
+    unsigned bits = 0;
+    if (kFpRet != ~0u)
+      fn.walk([&](func::ReturnOp ret) {
+        if (ret.getNumOperands() == kNumStateValues &&
+            ret.getOperand(kFpRet) != entry.getArgument(kFpRet))
+          bits = std::max(bits, fpWidth(ret.getOperand(kFpRet)));
+      });
+    ResultShape guess = shapeOf(sig);
+    // (x0 is an argument as well: `return {s, strlen(s)}` leaves it alone.)
+    if (!guess.rax && !guess.fp && !llvm::is_contained(intArgs, kRet))
+      sources->from[kInt1] = 0;
+    setShape(sig, resultShape(conv, *sources, guess, bits));
   }
 
   // 2. Inputs the kept outputs depend on: a backward slice from rax (if
@@ -2279,7 +2507,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           read = n != j.getState().getBeginOperandIndex() + kFpRet ||
                  (kind == "tail" ? s && (s->fpArgs || s->variadic) : kind != "switch-default");
         } else if (isa<func::ReturnOp>(op)) {
-          read = sig.returnsFP && !sig.returnsRax;
+          read = sig.returnsFP != 0;
         } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
           bool forwarded = false;
           for (unsigned i = 0; i < op->getNumSuccessors(); ++i) {
@@ -2300,9 +2528,37 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
     return fpLeftovers[result] = !read;
   };
+  // What the calls of the same function elsewhere in the image pass.
+  auto otherSites = [&](Value target, Operation *op) -> SiteArguments {
+    if (auto imp = op ? op->getAttrOfType<StringAttr>("kraftwerk.import") : StringAttr())
+      return importSiteArguments(image, imp.getValue().str(), conv);
+    IntegerAttr k;
+    if (matchPattern(target, m_Constant(&k)))
+      return callSiteArguments(image, k.getValue().getZExtValue(), conv);
+    if (auto ld = target.getDefiningOp<mach::LoadOp>(); ld && matchPattern(ld.getAddr(), m_Constant(&k)))
+      if (auto imp = image.importAt(k.getValue().getZExtValue()))
+        return importSiteArguments(image, *imp, conv);
+    return {};
+  };
+  // target = load(load(obj) + N): obj.
+  auto virtualObject = [&](Value target) -> Value {
+    auto ld = target.getDefiningOp<mach::LoadOp>();
+    if (!ld)
+      return Value();
+    Value a = ld.getAddr();
+    if (auto add = a.getDefiningOp<arith::AddIOp>(); add && matchPattern(add.getRhs(), m_Constant()))
+      a = add.getLhs();
+    auto table = a.getDefiningOp<mach::LoadOp>();
+    return table ? table.getAddr() : Value();
+  };
   auto pushCallInputs = [&](Operation *callOp, Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
-    const bool complete = s && s->argumentsKnown();
+    // A virtual call: its class's functions may all leave arguments unused
+    // that the caller passes. Without a class they are only a guess: the call
+    // may as well go through a table of functions in C.
+    const bool slotOfClass = s && llvm::StringRef(s->source).starts_with("vtable slot");
+    const bool slotOfAny = s && llvm::StringRef(s->source).starts_with("any vtable's slot");
+    const bool complete = s && s->argumentsKnown() && !slotOfAny;
     // What it reads against the convention.
     if (s)
       for (unsigned i = 0; i < arch->numGPRs && i < 32; ++i)
@@ -2312,7 +2568,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       // (`push rax` to make room counts as a read there; a summary knows
       // better.)
       if (auto reads = callOp->getAttrOfType<DenseI32ArrayAttr>("kraftwerk.reads");
-          reads && !complete)
+          reads && !complete && !slotOfAny)
         for (int32_t i : reads.asArrayRef())
           if (unsigned(i) < arch->numGPRs)
             push(state[i]);
@@ -2361,16 +2617,21 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
     // (From the call's rsp, which points at the pushed return address.)
     readFrom(state[kSp],
-             complete ? int64_t(arch->callPushBytes) + int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1,
+             complete || slotOfAny ? int64_t(arch->callPushBytes) + int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1,
              true);
     push(target);
     if (complete) {
       // (Win64: each position passes its integer or its float register.)
       bool win = conv == x86::Convention::Win64;
-      for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
+      SiteArguments site;
+      if (slotOfClass && callOp)
+        if (auto at = addrOfLoc(callOp->getLoc()))
+          site = argumentsSetAt(image, *at, conv);
+      const unsigned nInt = std::max(s->intArgs, site.intArgs), nFp = std::max(s->fpArgs, site.fpArgs);
+      for (unsigned j = 0; j < nInt && j < intArgs.size(); ++j)
         if (!(win && (s->winFloatPositions >> j & 1)))
           push(state[intArgs[j]]);
-      for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
+      for (unsigned j = 0; j < nFp && j < fpArgs.size(); ++j)
         if (!win || (s->winFloatPositions >> j & 1) || !s->winFloatPositions)
           push(state[fpArgs[j]]);
       // A variadic callee: the extra arguments this caller sets (not the
@@ -2505,16 +2766,26 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         }
         return false;
       };
-      auto prefix = [&](const std::vector<unsigned> &regs) {
+      // `atLeast`: arguments it takes for another reason, passed on as they
+      // came in.
+      auto prefix = [&](const std::vector<unsigned> &regs, unsigned atLeast) {
         unsigned last = 0;
         for (unsigned j = 0; j < regs.size() && !garbage(regs[j]); ++j)
-          if (set(regs[j]))
+          if (set(regs[j]) || j < atLeast)
             last = j + 1;
         for (unsigned j = 0; j < last; ++j)
           push(state[regs[j]]);
       };
-      prefix(intArgs);
-      prefix(fpArgs);
+      const SiteArguments other = otherSites(target, callOp);
+      unsigned atLeastInt = other.intArgs;
+      // A virtual call passes the object its table comes from.
+      if (!atLeastInt && !intArgs.empty())
+        if (Value obj = virtualObject(target); obj && obj == state[intArgs[0]])
+          atLeastInt = 1;
+      if (slotOfAny)
+        atLeastInt = std::max(atLeastInt, s->intArgs);
+      prefix(intArgs, atLeastInt);
+      prefix(fpArgs, slotOfAny ? std::max(other.fpArgs, s->fpArgs) : other.fpArgs);
       // Win64: an incomplete callee that is already proven to read stack
       // arguments occupies all four positional register slots (rcx..r9 /
       // xmm0..xmm3) before stack slot 0.
@@ -2570,6 +2841,34 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       push(x);
     }
   };
+  // The low bits of a vector register: what `cvtsi2sd xmm0, rax` leaves above
+  // them is no input.
+  auto pushLow = [&](Value v0, unsigned bits) {
+    llvm::SmallVector<Value> chain{v0};
+    llvm::DenseSet<Value> seenLow;
+    while (!chain.empty()) {
+      Value v = chain.pop_back_val();
+      if (!v || !seenLow.insert(v).second)
+        continue;
+      if (auto ins = v.getDefiningOp<mach::InsertOp>()) {
+        if (ins.getOffset() >= bits) {
+          chain.push_back(ins.getDest());
+          continue;
+        }
+        if (ins.getOffset() == 0 && ins.getValue().getType().getIntOrFloatBitWidth() >= bits) {
+          push(ins.getValue());
+          continue;
+        }
+      }
+      if (auto arg = dyn_cast<BlockArgument>(v); arg && arg.getOwner() != &entry) {
+        for (auto it = arg.getOwner()->pred_begin(); it != arg.getOwner()->pred_end(); ++it)
+          if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+            chain.push_back(br.getSuccessorOperands(it.getSuccessorIndex())[arg.getArgNumber()]);
+        continue;
+      }
+      push(v);
+    }
+  };
   // `mov dl, 1` for a bool there: the rest is the caller's own garbage.
   auto pushSecond = [&](Value v) {
     if (auto ins = v.getDefiningOp<mach::InsertOp>();
@@ -2588,8 +2887,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           pushReturnedRax(ret.getOperand(kRet));
         if (sig.returnsRax && sig.returnsPair)
           pushSecond(ret.getOperand(ci.intRets[1])); // r1, edx, rdx, x1
-        if (!sig.returnsRax && sig.returnsFP)
-          push(ret.getOperand(kFpRet));
+        for (unsigned k = 0; sig.returnsFP && k < sig.fpRegs; ++k)
+          pushLow(ret.getOperand(ci.fpRets[k]), sig.returnsFP);
       } else {
         for (Value v : ret.getOperands())
           push(v);
@@ -2951,17 +3250,20 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       sig.fpCount = ps.fpArgs;
       sig.stackArgs = ps.stackArgs;
       // An unknown return type (Itanium mangling): what the code returns.
-      if (!own->retUnknown) {
-        sig.returnsRax = ps.returnsRax;
-        if (arch->pointerBytes == 4 || !codeTellsResult(*own))
+      const bool codeTells = arch->pointerBytes == 8 && codeTellsResult(*own);
+      if (!own->retUnknown && !(codeTells && sig.returnsFP)) {
+        const bool pair = sig.returnsPair;
+        setShape(sig, shapeOf(ps));
+        if (codeTells)
+          sig.returnsPair = pair;
+        else
           sig.returnsPair = ps.returnsPair;
-        sig.returnsFP = ps.returnsFP;
       }
       sig.complete = true;
       sig.reason.clear();
       sig.prototype = own->text() + " (" + own->source + ")";
-      if (sig.returnsPair && arch->pointerBytes == 8)
-        sig.retType = {}; // both registers
+      if ((sig.returnsPair && arch->pointerBytes == 8) || (codeTells && sig.returnsFP))
+        sig.retType = {}; // what the registers hold
       else if (ps.returnsRax && !own->hiddenReturn && own->ret.cls == CType::Int)
         sig.retType = own->ret;
       else if (ps.returnsRax && own->ret.cls == CType::Record)
@@ -3006,10 +3308,92 @@ int64_t ownStackEntrySp(const common::ArchInfo &arch) {
   return int64_t(kOwnStackBytes - 64 - arch.callPushBytes);
 }
 
-/// Ends a C wrapper at `b` with registers r0 and r1 of the state `call`
-/// returns, as one integer. Inlines the call.
-void returnMergedPair(llvm::IRBuilder<> &b, llvm::CallInst *call, unsigned r0, unsigned r1,
-                      llvm::Type *ret) {
+/// "i64", "i128" (two registers), "double", "{i64, double}".
+std::string resultText(const ResultShape &r, bool wide) {
+  std::string gpr = wide && r.pair ? "i128" : wide || r.pair ? "i64" : "i32";
+  std::string fp = r.fp == 80    ? "long double"
+                   : r.fp == 128 ? "i128"
+                   : r.fp == 64  ? "double"
+                   : r.fp == 32  ? "float"
+                                 : "";
+  if (fp.empty() || (r.rax && !wide))
+    return r.rax ? gpr : "void";
+  if (!r.fields())
+    return fp;
+  std::string out = r.rax ? "{" + gpr : "{" + fp;
+  for (unsigned k = r.rax ? 0 : 1; k < r.fpRegs; ++k)
+    out += ", " + fp;
+  return out + "}";
+}
+
+/// The LLVM type of a result: the register's, i128 for a pair, a struct for a
+/// mix or several vector registers.
+llvm::Type *resultType(llvm::LLVMContext &ctx, const common::ArchInfo &arch, const ResultShape &r) {
+  llvm::Type *fp = r.fp == 80    ? llvm::Type::getX86_FP80Ty(ctx)
+                   : r.fp == 128 ? llvm::Type::getInt128Ty(ctx)
+                   : r.fp == 64  ? llvm::Type::getDoubleTy(ctx)
+                   : r.fp == 32  ? llvm::Type::getFloatTy(ctx)
+                                 : nullptr;
+  llvm::Type *gpr = llvm::Type::getIntNTy(ctx, resultBits(arch, r.pair));
+  if (fp && r.rax)
+    return llvm::StructType::get(ctx, {gpr, fp});
+  if (fp && r.fpRegs > 1)
+    return llvm::StructType::get(ctx, llvm::SmallVector<llvm::Type *, 4>(r.fpRegs, fp));
+  return r.rax ? gpr : fp ? fp : llvm::Type::getVoidTy(ctx);
+}
+
+/// A floating-point value as the bits a register of type `t` holds (RISC-V
+/// boxes a float: all ones above it).
+llvm::Value *fpToRegister(llvm::IRBuilder<> &b, llvm::Value *v, llvm::Type *t,
+                          const common::ArchInfo &arch) {
+  if (v->getType()->isFloatingPointTy())
+    v = b.CreateBitCast(v, b.getIntNTy(v->getType()->getPrimitiveSizeInBits()));
+  if (!t->isIntegerTy())
+    return v;
+  const bool box = arch.isRiscv() && v->getType()->isIntegerTy(32) && t->isIntegerTy(64);
+  v = b.CreateZExtOrTrunc(v, t);
+  return box ? b.CreateOr(v, 0xffffffff00000000ull) : v;
+}
+
+/// What a vector register passes, as a float or double where its bits show
+/// one: a constant, or a value converted from one.
+llvm::Value *fpArgument(llvm::IRBuilder<> &b, llvm::Value *v) {
+  using namespace llvm::PatternMatch;
+  llvm::Value *x = nullptr;
+  if (match(v, m_ZExtOrSelf(m_BitCast(m_Value(x)))) && (x->getType()->isDoubleTy() || x->getType()->isFloatTy()))
+    return x;
+  if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(v); k && k->getValue().getActiveBits() <= 64) {
+    const uint64_t bits = k->getZExtValue();
+    const unsigned exp = bits >> 52 & 0x7ff, exp32 = bits >> 23 & 0xff;
+    if (bits == 0 || (exp > 0x3ff - 64 && exp < 0x3ff + 64))
+      return llvm::ConstantFP::get(b.getContext(), llvm::APFloat(llvm::bit_cast<double>(bits)));
+    if (bits >> 32 == 0 && exp32 > 127 - 32 && exp32 < 127 + 32)
+      return llvm::ConstantFP::get(b.getContext(), llvm::APFloat(llvm::bit_cast<float>(uint32_t(bits))));
+  }
+  return v;
+}
+
+/// Register `reg` after a call whose result is a struct (resultType); null if
+/// it is none of its parts.
+llvm::Value *resultField(llvm::IRBuilder<> &b, llvm::Value *call, unsigned reg, llvm::Type *t,
+                         const ConventionInfo &ci) {
+  auto *st = llvm::dyn_cast<llvm::StructType>(call->getType());
+  if (!st)
+    return nullptr;
+  unsigned fps = 0;
+  for (unsigned k = 0; k < st->getNumElements(); ++k) {
+    const bool gpr = st->getElementType(k)->isIntegerTy(64);
+    if (reg == (gpr ? ci.intRets[0] : ci.fpRets[fps++]))
+      return gpr ? b.CreateExtractValue(call, {k})
+                 : fpToRegister(b, b.CreateExtractValue(call, {k}), t, *ci.arch);
+  }
+  return nullptr;
+}
+
+/// Ends a C wrapper at `b` with a result made by `combine` from registers
+/// `regs` of the state `call` returns. Inlines the call.
+void returnMerged(llvm::IRBuilder<> &b, llvm::CallInst *call, llvm::ArrayRef<unsigned> regs,
+                  llvm::function_ref<llvm::Value *(llvm::ArrayRef<llvm::Value *>)> combine) {
   // A place holder keeps track of the returned state across inlining.
   llvm::FreezeInst *state = llvm::cast<llvm::FreezeInst>(b.Insert(new llvm::FreezeInst(call)));
   llvm::Instruction *end = b.CreateUnreachable();
@@ -3032,9 +3416,11 @@ void returnMergedPair(llvm::IRBuilder<> &b, llvm::CallInst *call, unsigned r0, u
     }
     return p;
   };
-  llvm::Value *lo = part(r0), *hi = part(r1);
+  llvm::SmallVector<llvm::Value *, 4> parts;
+  for (unsigned r : regs)
+    parts.push_back(part(r));
   b.SetInsertPoint(end);
-  b.CreateRet(b.CreateOr(b.CreateZExt(lo, ret), b.CreateShl(b.CreateZExt(hi, ret), 64)));
+  b.CreateRet(combine(parts));
   end->eraseFromParent();
   state->eraseFromParent();
   if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v); phi && phi->use_empty())
@@ -3045,7 +3431,7 @@ void returnMergedPair(llvm::IRBuilder<> &b, llvm::CallInst *call, unsigned r0, u
 /// and adds `NAME` with the C signature calling it.
 bool addCWrapper(llvm::Module &m, const std::string &name,
                  const CSignature &sig, uint64_t base, uint64_t entryAddr,
-                 std::string &error) {
+                 const std::map<unsigned, size_t> &classes, std::string &error) {
   const common::ArchInfo &arch =
       sig.arch ? *sig.arch : common::archInfo(common::Arch::X86_64);
   llvm::Function *st = m.getFunction(name);
@@ -3109,20 +3495,17 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
     }
   }
   llvm::Type *declaredRet = sig.returnsRax ? cType(sig.retType) : nullptr;
-  llvm::Type *ret = declaredRet ? declaredRet
-                    : sig.returnsRax
-                        ? llvm::Type::getIntNTy(
-                              ctx, resultBits(arch, sig.returnsPair))
-                    : sig.returnsFP == 80 ? llvm::Type::getX86_FP80Ty(ctx)
-                    : sig.returnsFP == 64 ? llvm::Type::getDoubleTy(ctx)
-                    : sig.returnsFP == 32 ? llvm::Type::getFloatTy(ctx)
-                                          : llvm::Type::getVoidTy(ctx);
+  const ResultShape shape = shapeOf(sig);
+  llvm::Type *ret = declaredRet ? declaredRet : resultType(ctx, arch, shape);
   auto *w = llvm::Function::Create(llvm::FunctionType::get(ret, types, false),
                                    llvm::GlobalValue::ExternalLinkage, name, m);
   for (unsigned j = 0; j < sig.params.size(); ++j) {
     std::string pname = j < sig.paramTypes.size() ? sig.paramTypes[j].first : "";
     w->getArg(j)->setName(pname.empty() ? arch.valueName(sig.params[j]) : pname);
   }
+  for (unsigned j = 0; j < sig.params.size(); ++j)
+    if (auto c = classes.find(sig.params[j]); c != classes.end())
+      w->addParamAttr(j, llvm::Attribute::get(ctx, "kraftwerk.class", std::to_string(c->second)));
   for (unsigned j = 0; j < stackOffsets.size(); ++j)
     w->getArg(unsigned(sig.params.size()) + j)
         ->setName(j < sig.stackParamTypes.size() &&
@@ -3247,8 +3630,29 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   // function returns in several places (LLVM splits it only for a single
   // use): inlined here, the merge is made for the two registers.
   if (sig.returnsRax && sig.returnsPair && arch.pointerBytes == 8 &&
-      call->getType()->isStructTy())
-    return returnMergedPair(b, call, wci.intRets[0], wci.intRets[1], ret), true;
+      call->getType()->isStructTy()) {
+    returnMerged(b, call, {wci.intRets[0], wci.intRets[1]}, [&](llvm::ArrayRef<llvm::Value *> v) {
+      return b.CreateOr(b.CreateZExt(v[0], ret), b.CreateShl(b.CreateZExt(v[1], ret), 64));
+    });
+    return true;
+  }
+  if (shape.fields() && ret->isStructTy() && call->getType()->isStructTy()) {
+    llvm::SmallVector<unsigned, 4> regs;
+    if (shape.rax)
+      regs.push_back(wci.intRets[0]);
+    for (unsigned k = 0; k < shape.fpRegs; ++k)
+      regs.push_back(wci.fpRets[k]);
+    returnMerged(b, call, regs, [&](llvm::ArrayRef<llvm::Value *> v) {
+      llvm::Value *r = llvm::PoisonValue::get(ret);
+      for (unsigned k = 0; k < v.size(); ++k) {
+        llvm::Type *t = llvm::cast<llvm::StructType>(ret)->getElementType(k);
+        llvm::Value *x = b.CreateTrunc(v[k], b.getIntNTy(t->getPrimitiveSizeInBits()));
+        r = b.CreateInsertValue(r, b.CreateBitCast(x, t), {k});
+      }
+      return r;
+    });
+    return true;
+  }
   if (sig.returnsRax) {
     unsigned r0 = wci.intRets[0];
     llvm::Value *rax = call->getType()->isStructTy()
@@ -3432,7 +3836,7 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
                                 x86::Convention conv, llvm::StringRef import,
                                 llvm::Value *indirectTarget = nullptr,
                                 llvm::StringRef overloadName = "",
-                                bool pairResult = false) {
+                                const ResultShape &unknownResult = {true}) {
   using x86::Convention;
   bool win = conv == Convention::Win64;
   bool arm32 = common::isArm32(conv);
@@ -3679,7 +4083,7 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   llvm::Type *retTy = armHidden ? llvm::Type::getVoidTy(ctx)
                      : hidden  ? ptr
                      : proto.retUnknown
-                         ? llvm::Type::getIntNTy(ctx, resultBits(archI, pairResult))
+                         ? resultType(ctx, archI, unknownResult)
                      : isInt128(proto.ret) && ci.intRets.size() > 1 && archI.pointerBytes == 8
                          ? i128
                          : passType(proto.ret);
@@ -3716,6 +4120,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       llvm::json::Object o{{"params", std::move(ps)}};
       if (!proto.retUnknown && !proto.ret.spelling.empty())
         o["ret"] = proto.ret.spelling;
+      if (!overloadName.empty())
+        o["symbol"] = overloadName;
       std::string text;
       llvm::raw_string_ostream os(text);
       os << llvm::json::Value(std::move(o));
@@ -3747,8 +4153,9 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       r1 = b.CreateLShr(v, 32);
   } else if (retTy->isPointerTy())
     rax = b.CreatePtrToInt(nc, i64);
-  else if (retTy->isFloatingPointTy())
-    xmm0 = b.CreateZExt(b.CreateBitCast(nc, b.getIntNTy(retTy->getPrimitiveSizeInBits())), i128);
+  else if (retTy->isFloatingPointTy() ||
+           (retTy->isIntegerTy(128) && proto.retUnknown && unknownResult.fp == 128))
+    xmm0 = nc;
   else if (retTy->isIntegerTy(128)) { // rax:rdx, x0:x1
     rax = b.CreateTrunc(nc, i64);
     r1 = b.CreateTrunc(b.CreateLShr(nc, 64), i64);
@@ -3769,7 +4176,9 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     else if (d0 && i == ci.fpRets[0])
       r = d0;
     else if (i == kFpRet && xmm0)
-      r = xmm0;
+      r = fpToRegister(b, xmm0, ev->getType(), archI);
+    else if (llvm::Value *f = resultField(b, nc, i, ev->getType(), ci))
+      r = f;
     else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx ||
              ((i == kRet || i == kFpRet) && preservesReturnReg(calleeName)))
       r = state(i);
@@ -4207,16 +4616,9 @@ unsigned resolveVirtualCalls(
     const std::function<std::string(uint64_t)> &nameOf) {
   if (!vt || f.arg_empty())
     return 0;
-  // `this`: the first register parameter (ecx on i386: thiscall).
-  llvm::Value *self = f.getArg(0);
-  if (image.arch() == BinaryImage::Arch::X86_32) {
-    self = nullptr;
-    for (llvm::Argument &a : f.args())
-      if (a.getName() == "ecx" || a.getName() == "this")
-        self = &a;
-    if (!self)
-      return 0;
-  }
+  llvm::Value *self = thisArgument(f, image);
+  if (!self)
+    return 0;
   auto peel = [](llvm::Value *v) {
     for (;;) {
       if (auto *c = llvm::dyn_cast<llvm::CastInst>(v);
@@ -4272,9 +4674,12 @@ unsigned resolveVirtualCalls(
     std::string n = nameOf ? nameOf(r->first) : std::string();
     if (n.empty())
       n = image.symbolAt(r->first).value_or("");
-    for (char &ch : n)
-      if (!(std::isalnum((unsigned char)ch) || ch == '_'))
-        ch = '_';
+    if (auto p = prototypeFromMangledName(n); p && !p->name.empty())
+      n = p->name;
+    else
+      for (char &ch : n)
+        if (!(std::isalnum((unsigned char)ch) || ch == '_'))
+          ch = '_';
     if (n.empty() || std::isdigit((unsigned char)n[0]))
       n = "sub_" + llvm::utohexstr(r->first, true);
     c->setMetadata("kraftwerk.vcall",
@@ -4296,17 +4701,39 @@ std::string markThisClass(
         uint64_t, const std::vector<uint64_t> &)> &thisClass) {
   if (!thisClass || f.arg_empty())
     return "";
-  llvm::Argument *self = f.getArg(0);
-  if (image.arch() == BinaryImage::Arch::X86_32) {
-    self = nullptr;
-    for (llvm::Argument &a : f.args())
-      if (a.getName() == "ecx")
-        self = &a;
-  }
-  if (!self || !self->getType()->isIntegerTy())
+  llvm::Argument *self = thisArgument(f, image);
+  if (!self)
     return "";
+  // A mangled name does not tell a method from a static one: the assumed
+  // `this` is one parameter too many then, and the last is unused.
+  if (auto sym = image.symbolAt(entry); sym && llvm::StringRef(*sym).starts_with("_Z") &&
+                                        f.arg_size() > 1 && f.getArg(f.arg_size() - 1)->use_empty())
+    if (auto rtti = rttiInfo(image); !classOfThis(image, *rtti, entry, /*sure=*/true))
+      return "";
+  // x86-64: a method returning a class through a hidden pointer gets that
+  // first, and returns it.
+  if (image.arch() == BinaryImage::Arch::X86_64 && !image.isPE())
+    if (auto sym = image.symbolAt(entry))
+      if (auto p = prototypeFromMangledName(*sym);
+          p && p->retUnknown && llvm::StringRef(p->name).rsplit("::").second.find("operator") != 0) {
+        bool any = false, all = true;
+        for (llvm::BasicBlock &bb : f)
+          if (auto *r = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
+            any = true;
+            llvm::Value *v = r->getReturnValue();
+            if (auto *pi = llvm::dyn_cast_or_null<llvm::PtrToIntInst>(v))
+              v = pi->getOperand(0);
+            all &= v == self;
+          }
+        if (any && all)
+          return "";
+      }
   // vftable addresses stored at offset 0 of the object
   std::vector<uint64_t> stored;
+  for (llvm::User *u : self->users())
+    if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getPointerOperand() == self)
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand()); k && k->getBitWidth() <= 64)
+        stored.push_back(k->getZExtValue());
   for (llvm::User *u : self->users())
     if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(u))
       for (llvm::User *w : ip->users())
@@ -5217,7 +5644,7 @@ bool argumentUnset(llvm::function_ref<llvm::Value *(unsigned)> state, unsigned r
 /// the C function becomes a typed call of the import and a return of its
 /// result (rax; an unspecified value if the import returns nothing in rax).
 unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
-                                const BinaryImage &image) {
+                                const BinaryImage &image, const SummaryLookup &callees) {
   struct AppleVa {
     bool saved = tlAppleVariadic;
     const BinaryImage *savedImage = tlImage;
@@ -5251,7 +5678,12 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
   };
   unsigned n = 0;
   for (llvm::CallInst *c : jumps) {
-    auto *ld = llvm::dyn_cast<llvm::LoadInst>(c->getArgOperand(0));
+    llvm::Value *target = c->getArgOperand(0);
+    if (llvm::Value *t; archI.isRiscv() && // jalr clears the low bit
+        llvm::PatternMatch::match(target, llvm::PatternMatch::m_And(llvm::PatternMatch::m_Value(t),
+                                                                    llvm::PatternMatch::m_SpecificInt(-2))))
+      target = t;
+    auto *ld = llvm::dyn_cast<llvm::LoadInst>(target);
     auto *ce = ld ? llvm::dyn_cast<llvm::ConstantExpr>(ld->getPointerOperand())
                   : nullptr;
     auto *k = ce && ce->getOpcode() == llvm::Instruction::IntToPtr
@@ -5294,8 +5726,18 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
     llvm::Instruction *unreachable = c->getNextNode();
     llvm::Function *f = c->getFunction();
     llvm::CallInst *nc = nullptr;
-    // What the function returns in two registers, its tail callee does.
-    const bool pair = archI.pointerBytes == 8 && f->getReturnType()->isIntegerTy(128);
+    // The function returns what its tail callee does.
+    ResultShape shape{true};
+    if (llvm::Type *t = f->getReturnType(); archI.pointerBytes == 8 && !t->isVoidTy()) {
+      auto *st = llvm::dyn_cast<llvm::StructType>(t);
+      if (st || t->isFloatingPointTy()) {
+        shape.rax = st && st->getElementType(0)->isIntegerTy(64);
+        shape.fp = unsigned((st ? st->getElementType(shape.rax) : t)->getPrimitiveSizeInBits());
+        shape.fpRegs = st ? st->getNumElements() - shape.rax : 1;
+      } else {
+        shape.pair = t->isIntegerTy(128);
+      }
+    }
     auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
     // (All calls are rewritten by now.)
     auto unset = [&](unsigned reg) {
@@ -5305,6 +5747,7 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
       // Arguments as at an unknown call: a prefix without unset registers.
       std::vector<llvm::Value *> args;
       std::vector<llvm::Type *> types;
+      llvm::IRBuilder<> cb(c);
       auto prefix = [&](const std::vector<unsigned> &regs) {
         size_t end = 0;
         while (end < regs.size() && !unset(regs[end]))
@@ -5314,20 +5757,21 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
           --end;
         for (size_t j = 0; j < end; ++j) {
           args.push_back(state(regs[j]));
+          if (&regs == &fpArgs)
+            args.back() = fpArgument(cb, args.back());
           types.push_back(args.back()->getType());
         }
       };
       prefix(intArgs);
       prefix(fpArgs);
-      llvm::IRBuilder<> cb(c);
-      llvm::Type *retTy = cb.getIntNTy(resultBits(archI, pair));
+      llvm::Type *retTy = resultType(m.getContext(), archI, shape);
       auto *fty = llvm::FunctionType::get(retTy, types, false);
       nc = cb.CreateCall(fty, cb.CreateIntToPtr(c->getArgOperand(0), cb.getPtrTy()), args, "ret");
       nc->setDebugLoc(c->getDebugLoc());
       c->eraseFromParent();
     } else if (ownFn) {
       if (auto own = conv != x86::Convention::None ? ownPrototype(image, *ownFn, conv) : std::nullopt)
-        nc = typedImportCall(c, *own, conv, own->name.empty() ? *imp : own->name, nullptr, *imp, pair);
+        nc = typedImportCall(c, *own, conv, own->name.empty() ? *imp : own->name, nullptr, *imp, shape);
     } else if (auto proto = PrototypeDB::forImage(image).function(*imp)) {
       std::string targetImp = *imp;
       std::string shortName = llvm::StringRef(*imp).rsplit('!').second.str();
@@ -5335,7 +5779,7 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
         shortName = *imp;
       if (m.getFunction(shortName) == f)
         targetImp = "__imp_" + shortName;
-      nc = typedImportCall(c, *proto, conv, targetImp, nullptr, "", pair);
+      nc = typedImportCall(c, *proto, conv, targetImp, nullptr, "", shape);
     }
     if (!nc) {
       std::string sym = sanitize(*imp);
@@ -5349,23 +5793,27 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
         args.push_back(v);
         types.push_back(v->getType());
       };
+      // Exactly those a function of the image is known to take.
+      std::optional<CallSummary> s = ownFn && callees ? callees(*ownFn) : std::nullopt;
+      if (s && (!s->complete || s->variadic || s->stackArgs || conv == x86::Convention::Win64))
+        s.reset();
       std::vector<llvm::Value *> liveFp;
-      for (unsigned r : fpArgs)
-        if (!unset(r))
-          liveFp.push_back(state(r));
+      for (size_t j = 0; j < (s ? s->fpArgs : fpArgs.size()); ++j)
+        if (s || !unset(fpArgs[j]))
+          liveFp.push_back(state(fpArgs[j]));
       // No argument after one that is unset (C passes no gaps), except on
       // Win64, where a floating-point argument leaves one.
-      size_t intEnd = intArgs.size();
-      if (liveFp.empty() || conv != x86::Convention::Win64)
+      size_t intEnd = s ? s->intArgs : intArgs.size();
+      if (!s && (liveFp.empty() || conv != x86::Convention::Win64))
         for (size_t j = 0; j < intEnd; ++j)
           if (unset(intArgs[j]))
             intEnd = j;
       for (size_t j = 0; j < intEnd; ++j)
         add(state(intArgs[j]));
-      for (llvm::Value *v : liveFp)
-        add(v);
       llvm::IRBuilder<> cb(c);
-      llvm::Type *retTy = cb.getIntNTy(resultBits(archI, pair));
+      for (llvm::Value *v : liveFp)
+        add(fpArgument(cb, v));
+      llvm::Type *retTy = resultType(m.getContext(), archI, shape);
       auto *fty = llvm::FunctionType::get(retTy, types, false);
       llvm::FunctionCallee callee = m.getOrInsertFunction(sym, fty);
       nc = cb.CreateCall(fty, callee.getCallee(), args, "ret");
@@ -5384,7 +5832,9 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
     } else {
       llvm::Value *v = nullptr;
       llvm::Type *t = nc->getType();
-      if (t->isPointerTy() && rt->isIntegerTy())
+      if (t == rt)
+        v = nc;
+      else if (t->isPointerTy() && rt->isIntegerTy())
         v = b.CreatePtrToInt(nc, rt);
       else if (t->isIntegerTy() && rt->isIntegerTy())
         v = b.CreateZExtOrTrunc(nc, rt);
@@ -5588,6 +6038,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
   // every register, so reaching one says nothing, unless its callee is known
   // to take FP arguments.
   auto fpResultRead = [&](llvm::ExtractValueInst *ev) {
+    const unsigned position = unsigned(llvm::find(fpArgs, ev->getIndices()[0]) - fpArgs.begin());
     llvm::SmallVector<llvm::Value *, 8> work{ev};
     llvm::SmallPtrSet<llvm::Value *, 8> seen;
     while (!work.empty()) {
@@ -5602,42 +6053,84 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         if (!isStateCall(u) && !isStateJump(u))
           return true;
         auto s = knownCallee(llvm::cast<llvm::CallInst>(u));
-        if (s && (s->fpArgs || s->variadic))
+        if (s && (s->fpArgs > position || s->variadic))
           return true;
       }
     }
     return false;
   };
-  // 64-bit targets: whether the code reads the second result register (rdx,
-  // x1) after a call. In its own place in the next call's state it says
-  // nothing, unless that callee is known to take it; moved elsewhere it does.
+  // 64-bit targets: whether the code reads result register `reg` after a
+  // call. In its own place in the next call's state it says nothing, unless
+  // that callee is known to take it (or may take it as its first argument);
+  // moved elsewhere it does.
   const unsigned kRet2 = archI.pointerBytes == 8 && ci.intRets.size() > 1 ? ci.intRets[1] : ~0u;
-  auto secondResultRead = [&](llvm::CallInst *c) {
+  auto resultRead = [&](llvm::CallInst *c, unsigned reg) {
     for (llvm::User *cu : c->users()) {
       auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(cu);
-      if (!ev || ev->getNumIndices() != 1 || ev->getIndices()[0] != kRet2)
+      if (!ev || ev->getNumIndices() != 1 || ev->getIndices()[0] != reg)
         continue;
+      if (llvm::is_contained(ci.fpRets, reg)) {
+        if (fpResultRead(ev))
+          return true;
+        continue;
+      }
       for (llvm::Use &use : ev->uses()) {
         llvm::User *u = use.getUser();
         // Merged with other values: they may be what is read.
-        if (llvm::isa<llvm::PHINode, llvm::SelectInst, llvm::ReturnInst, llvm::InsertValueInst>(u))
+        if (llvm::isa<llvm::PHINode, llvm::SelectInst, llvm::ReturnInst, llvm::InsertValueInst>(u)) {
+          if (reg == kRet)
+            return true;
           continue;
-        if (use.getOperandNo() != 1 + kRet2 || !(isStateCall(u) || isStateJump(u)))
+        }
+        if (use.getOperandNo() != 1 + reg || !(isStateCall(u) || isStateJump(u)))
           return true;
         if (!isStateCall(u))
           continue;
         auto s = knownCallee(llvm::cast<llvm::CallInst>(u));
-        if (s && !s->variadic &&
-            s->intArgs > unsigned(llvm::find(intArgs, kRet2) - intArgs.begin()))
+        const unsigned position = unsigned(llvm::find(intArgs, reg) - intArgs.begin());
+        if (s ? !s->variadic && s->intArgs > position && position < intArgs.size()
+              : reg == kRet && position == 0)
           return true;
       }
     }
     return false;
   };
+  // What of the result the callers use.
+  struct Reads {
+    bool rax = false, second = false;
+    unsigned fpRegs = 0, fpBits = 0;
+  };
+  auto readsOf = [&](llvm::CallInst *c, Reads &r) {
+    r.rax |= resultRead(c, kRet);
+    r.second |= resultRead(c, kRet2);
+    for (unsigned k = 0; k < ci.fpRets.size() && k < 4; ++k)
+      if (resultRead(c, ci.fpRets[k]))
+        r.fpRegs = std::max(r.fpRegs, k + 1);
+    for (llvm::User *u : c->users())
+      if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(u); ev && ev->getIndices()[0] == kFpRet)
+        for (llvm::User *eu : ev->users()) {
+          unsigned bits = 0;
+          if (llvm::isa<llvm::TruncInst, llvm::BitCastInst>(eu))
+            bits = unsigned(eu->getType()->getPrimitiveSizeInBits().getFixedValue());
+          else if (!llvm::isa<llvm::CallInst, llvm::PHINode, llvm::SelectInst, llvm::ReturnInst>(eu))
+            bits = ev->getType()->getIntegerBitWidth();
+          r.fpBits = std::max(r.fpBits, bits);
+        }
+  };
+  auto shapeOfReads = [&](const Reads &r) {
+    ResultShape sh{true, r.second};
+    if (r.fpRegs && (!r.rax || (mixesResults(conv) && !r.second && r.fpRegs == 1))) {
+      sh = {r.rax, false, r.fpBits == 32 || r.fpBits == 128 ? r.fpBits : 64u, r.fpRegs};
+      if (sh.fp == 128 && (sh.rax || sh.fpRegs > 1))
+        sh.fp = 64;
+    }
+    return sh;
+  };
   // Decided for all calls of a callee together, before the first is
   // rewritten: every call site gets the same result type.
-  llvm::DenseMap<uint64_t, bool> pairCallees;
-  llvm::DenseSet<llvm::CallInst *> pairCalls; // through a pointer
+  llvm::DenseMap<uint64_t, ResultShape> calleeShapes;
+  llvm::DenseMap<llvm::CallInst *, ResultShape> callShapes; // through a pointer
+  std::map<llvm::CallInst *, CallSummary> declaredSlots;     // virtual calls
   auto calleeAddress = [&](llvm::CallInst *c) -> std::optional<uint64_t> {
     llvm::Value *t = c->getArgOperand(0);
     if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(t)) {
@@ -5652,31 +6145,133 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           return k->getZExtValue(); // the import's slot
     return std::nullopt;
   };
-  if (kRet2 != ~0u)
+  // load(load(object) + slot)(object, ...)
+  struct VirtualSlot {
+    unsigned slot = 0;
+    uint32_t offset = 0;
+    std::optional<size_t> cls;
+  };
+  auto virtualSlotOf = [&](llvm::CallInst *c) -> std::optional<VirtualSlot> {
+    auto split = [](llvm::Value *v) {
+      int64_t off = 0;
+      for (unsigned k = 0; k < 8; ++k) {
+        if (auto *ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+          v = ci->getOperand(0);
+          continue;
+        }
+        auto *add = llvm::dyn_cast<llvm::BinaryOperator>(v);
+        auto *k2 = add && add->getOpcode() == llvm::Instruction::Add
+                       ? llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))
+                       : nullptr;
+        if (!k2)
+          break;
+        off += k2->getSExtValue();
+        v = add->getOperand(0);
+      }
+      return std::make_pair(v, off);
+    };
+    if (intArgs.empty())
+      return std::nullopt;
+    auto *ld = llvm::dyn_cast<llvm::LoadInst>(split(c->getArgOperand(0)).first);
+    if (!ld || split(c->getArgOperand(0)).second)
+      return std::nullopt;
+    auto [table, off] = split(ld->getPointerOperand());
+    auto *vptr = llvm::dyn_cast<llvm::LoadInst>(table);
+    const int64_t pb = archI.pointerBytes;
+    if (!vptr || off < 0 || off % pb || off / pb > 4096)
+      return std::nullopt;
+    auto [obj, sub] = split(vptr->getPointerOperand());
+    if (sub < 0 || split(c->getArgOperand(1 + intArgs[0])) != std::make_pair(obj, sub))
+      return std::nullopt;
+    VirtualSlot v{unsigned(off / pb), uint32_t(sub), std::nullopt};
+    if (auto *a = llvm::dyn_cast<llvm::Argument>(obj)) {
+      unsigned cls = 0;
+      if (auto at = a->getParent()->getAttributes().getParamAttr(a->getArgNo(), "kraftwerk.class");
+          at.isValid() && !at.getValueAsString().getAsInteger(10, cls))
+        v.cls = cls;
+    }
+    return v;
+  };
+  if (kRet2 != ~0u) {
+    llvm::DenseMap<uint64_t, Reads> importReads;
     for (llvm::CallInst *c : calls) {
       if (!isStateCall(c))
         continue;
       std::optional<uint64_t> a = calleeAddress(c);
       if (!a) {
-        if (secondResultRead(c))
-          pairCalls.insert(c);
+        Reads r;
+        readsOf(c, r);
+        ResultShape sh = shapeOfReads(r);
+        // A virtual call: what the functions in that slot return, unless
+        // the code reads something else.
+        bool declared = false;
+        if (auto v = virtualSlotOf(c))
+          if (auto cs = slotSummary(image, conv, callees, v->slot, v->cls, v->offset, !v->cls, &declared)) {
+            if (ResultShape vs = shapeOf(*cs); !r.rax && !r.second && (vs.fp || !r.fpRegs))
+              sh = vs;
+            if (v->cls && declared && !cs->variadic) {
+              setShape(*cs, sh);
+              // (Their code may seem to read more: what it passes to a call
+              // through a pointer is a guess.)
+              const std::vector<uint64_t> fns = rttiInfo(image)->targets(*v->cls, v->offset, v->slot, false);
+              ConventionInfo ci = conventionInfo(conv);
+              unsigned ints = 0, fps = 0;
+              bool inRegs = !fns.empty();
+              for (uint64_t f : fns)
+                if (auto own = ownPrototype(image, f, conv)) {
+                  inRegs &= !own->variadic;
+                  for (const ProtoParam &pp : protoParams(*own, conv)) {
+                    auto i = llvm::find(ci.intArgs, pp.reg);
+                    auto x = llvm::find(ci.fpArgs, pp.reg);
+                    if (i != ci.intArgs.end())
+                      ints = std::max(ints, unsigned(i - ci.intArgs.begin()) + 1);
+                    else if (x != ci.fpArgs.end())
+                      fps = std::max(fps, unsigned(x - ci.fpArgs.begin()) + 1);
+                    else
+                      inRegs = false;
+                  }
+                }
+              // (Not for a record passed by value: its registers are unknown.)
+              if (inRegs && conv != x86::Convention::Win64) {
+                cs->intArgs = ints;
+                cs->fpArgs = fps;
+                cs->stackArgs = 0;
+                cs->alsoReads = 0;
+                declaredSlots[c] = *cs;
+              }
+            }
+          }
+        callShapes[c] = sh;
         continue;
       }
-      auto [it, isNew] = pairCallees.try_emplace(*a, false);
       // A function of the image: its own code (or summary) tells better than
-      // its callers. An import: one call that reads the register.
-      const bool own = image.isExecutable(*a) && !image.importThunks().count(*a);
-      if (!own)
-        it->second = it->second || secondResultRead(c);
-      else if (isNew) {
+      // its callers.
+      if (image.isExecutable(*a) && !image.importThunks().count(*a)) {
+        auto [it, isNew] = calleeShapes.try_emplace(*a, ResultShape{true});
         std::optional<CallSummary> cs = callees ? callees(*a) : std::nullopt;
-        it->second = cs ? cs->returnsRax && cs->returnsPair
-                        : returnsRegisterPair(image, *a, conv, callees);
+        if (isNew) {
+          if (cs)
+            it->second = shapeOf(*cs);
+          else if (auto src = resultSourcesOf(image, *a, conv, callees))
+            it->second = resultShape(conv, *src, {true});
+        }
+        // (Nor does a function that goes on elsewhere show its result.)
+        if ((cs && cs->complete) || it->second.pair || it->second.fp)
+          continue;
       }
+      readsOf(c, importReads[*a]);
     }
-  auto returnsPairAt = [&](llvm::CallInst *c) {
+    for (auto &[a, r] : importReads)
+      if (ResultShape sh = shapeOfReads(r); sh.fp || !calleeShapes.count(a))
+        calleeShapes[a] = sh;
+  }
+  auto shapeAt = [&](llvm::CallInst *c) -> ResultShape {
     std::optional<uint64_t> a = calleeAddress(c);
-    return a ? pairCallees.lookup(*a) : pairCalls.contains(c);
+    if (auto it = a ? calleeShapes.find(*a) : calleeShapes.end(); it != calleeShapes.end())
+      return it->second;
+    if (auto it = callShapes.find(c); it != callShapes.end())
+      return it->second;
+    return {true};
   };
   // A register an unknown callee left behind, seen before its call is
   // rewritten (a call further down a loop).
@@ -5793,7 +6388,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                                      ? sanitize(user)
                                  : !own->name.empty() ? own->name
                                                       : sym;
-          if (typedImportCall(c, *own, conv, callName, nullptr, sym, returnsPairAt(c))) {
+          if (typedImportCall(c, *own, conv, callName, nullptr, sym, shapeAt(c))) {
             ++rewritten;
             continue;
           }
@@ -5843,7 +6438,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                                           : std::string(*imp),
                                       nullptr,
                                       llvm::StringRef(*imp).rsplit('!').second,
-                                      returnsPairAt(c))) {
+                                      shapeAt(c))) {
                     ++rewritten;
                     continue;
                   }
@@ -5873,6 +6468,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           continue;
         }
       }
+    if (auto it = declaredSlots.find(c); !s && name.empty() && it != declaredSlots.end())
+      s = it->second;
     unsigned partialStackArgs = 0;
     if (s)
       for (unsigned i = 0; i < archI.numGPRs && i < 32; ++i)
@@ -6025,7 +6622,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           nFp = std::max<unsigned>(nFp, unsigned(std::min<uint64_t>(*al, fpArgs.size())));
         for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
           if (fpPos(j))
-            add(state(fpArgs[j]));
+            add(fpArgument(b, state(fpArgs[j])));
         namedArgs = unsigned(args.size());
         for (unsigned j = s->intArgs; j < last; ++j)
           add(state(intArgs[j]));
@@ -6034,7 +6631,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       } else {
         for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
           if (fpPos(j))
-            add(state(fpArgs[j]));
+            add(fpArgument(b, state(fpArgs[j])));
       }
       // Stack arguments: the callee's entry rsp is the call's rsp.
       for (unsigned j = 0; j < s->stackArgs; ++j)
@@ -6068,6 +6665,17 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       }
       auto unset = [&](unsigned reg) {
         return argumentUnset(state, reg, conv, intArgs, leftBehind);
+      };
+      // A register as the function got it, behind the arguments that other
+      // calls of the callee pass.
+      SiteArguments other;
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target))
+        other = callSiteArguments(image, k->getZExtValue(), conv);
+      auto onlyPassing = [&](unsigned reg, unsigned position) {
+        auto *a = llvm::dyn_cast<llvm::Argument>(state(reg));
+        return other.sites >= 2 && position >= other.intArgs && a && !tlOwnArgRegs.count(reg) &&
+               (a->getParent()->arg_size() == kNumStateValues ? a->getArgNo() == reg
+                                                              : a->getName() == stateValueName(reg, archI.arch));
       };
       std::vector<llvm::Value *> liveFp;
       for (unsigned r : fpArgs) {
@@ -6116,7 +6724,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         while (intEnd > 0) {
           llvm::Value *v = state(intArgs[intEnd - 1]);
           // (The target itself: loaded into the next free register, `br x2`.)
-          if (unset(intArgs[intEnd - 1]) || (targetBase && v == targetBase) || v == target)
+          if (unset(intArgs[intEnd - 1]) || (targetBase && v == targetBase) || v == target ||
+              onlyPassing(intArgs[intEnd - 1], unsigned(intEnd - 1)))
             --intEnd;
           else
             break;
@@ -6125,7 +6734,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       for (size_t j = 0; j < intEnd; ++j)
         add(state(intArgs[j]));
       for (llvm::Value *v : liveFp)
-        add(v);
+        add(fpArgument(b, v));
       for (unsigned j = 0; j < partialStackArgs; ++j)
         add(loadStackArg(state(kSp),
                          firstArgSlot + int64_t(archI.pointerBytes) * j, j));
@@ -6162,27 +6771,30 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         inferredFpBits = std::max(inferredFpBits, maxBits);
       }
     }
-    bool returns = !s || s->returnsRax;
-    if (preservesReturnReg(name))
-      returns = false;
-    // An import's prototype is certain; what was inferred from the callee's
-    // code is not, and a caller that reads the second register knows better.
-    bool pair = kRet2 != ~0u ? returns && returnsPairAt(c) && !(s && llvm::StringRef(s->source).starts_with("import"))
-                             : s && s->returnsRax && s->returnsPair && ci.intRets.size() > 1;
-    unsigned fpRet = s && !s->returnsRax ? s->returnsFP : 0;
-    if (!s && !usesIntRet && !pair && usesFpRet && kFpRet != ~0u) {
-      returns = false;
-      fpRet = (inferredFpBits == 32 || inferredFpBits == 64 ||
-               inferredFpBits == 80 || inferredFpBits == 128)
-                  ? inferredFpBits
-                  : 64;
+    ResultShape shape;
+    if (kRet2 != ~0u) {
+      // An import's prototype is certain; what was inferred from the callee's
+      // code is not, and what is known of all its calls agrees with it.
+      shape = s && (llvm::StringRef(s->source).starts_with("import") || !calleeAddress(c))
+                  ? shapeOf(*s)
+                  : shapeAt(c);
+    } else {
+      shape = s ? shapeOf(*s) : ResultShape{true};
+      shape.pair = shape.pair && ci.intRets.size() > 1;
+      if (s && s->returnsRax)
+        shape.fp = 0;
+      if (!s && !usesIntRet && usesFpRet && kFpRet != ~0u)
+        shape = {false, false,
+                 inferredFpBits == 32 || inferredFpBits == 64 || inferredFpBits == 80 ||
+                         inferredFpBits == 128
+                     ? inferredFpBits
+                     : 64};
     }
-    llvm::Type *retTy = returns ? b.getIntNTy(resultBits(archI, pair))
-                        : fpRet == 128 ? llvm::Type::getInt128Ty(ctx)
-                        : fpRet == 80  ? llvm::Type::getX86_FP80Ty(ctx)
-                        : fpRet == 64  ? llvm::Type::getDoubleTy(ctx)
-                        : fpRet == 32  ? llvm::Type::getFloatTy(ctx)
-                                       : llvm::Type::getVoidTy(ctx);
+    if (preservesReturnReg(name))
+      shape.rax = shape.pair = false;
+    const bool returns = shape.rax, pair = shape.pair;
+    const unsigned fpRet = shape.fp;
+    llvm::Type *retTy = resultType(ctx, archI, shape);
     auto *fty = s && s->variadic
                     ? llvm::FunctionType::get(
                           retTy, llvm::ArrayRef<llvm::Type *>(types).take_front(namedArgs), true)
@@ -6198,14 +6810,16 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     }
     nc->setDebugLoc(c->getDebugLoc());
     llvm::Value *xmm0 = nullptr; // the FP result bits (xmm0, d0)
-    if (fpRet)
+    if (fpRet && !shape.fields())
       xmm0 = retTy->isIntegerTy()
                  ? static_cast<llvm::Value *>(nc)
                  : b.CreateBitCast(nc, b.getIntNTy(fpRet));
     for (llvm::ExtractValueInst *ev : uses) {
       unsigned i = ev->getIndices()[0];
       llvm::Value *r;
-      if (i == kRet && pair && kRet2 != ~0u)
+      if (llvm::Value *f = resultField(b, nc, i, ev->getType(), ci))
+        r = f;
+      else if (i == kRet && pair && kRet2 != ~0u)
         r = b.CreateTrunc(nc, ev->getType());
       else if (pair && i == kRet2)
         r = b.CreateTrunc(b.CreateLShr(nc, 64), ev->getType());
@@ -6218,9 +6832,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                 ? static_cast<llvm::Value *>(nc)
                 : b.CreateZExt(nc, ev->getType()); // i386: eax in rax
       else if (i == kFpRet && xmm0)
-        r = ev->getType()->getIntegerBitWidth() > fpRet
-                ? b.CreateZExt(xmm0, ev->getType())
-                : xmm0;
+        r = fpToRegister(b, xmm0, ev->getType(), archI);
       else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx ||
                ((i == kRet || i == kFpRet) && preservesReturnReg(name)))
         r = state(i);
@@ -7006,6 +7618,11 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 }
 
 LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
+  struct Summarize {
+    const std::function<void(const std::vector<uint64_t> &)> *saved = tlSummarize;
+    ~Summarize() { tlSummarize = saved; }
+  } summarize;
+  tlSummarize = req.summarize ? &req.summarize : nullptr;
   BinaryImage::ScopedSnapshot snapScope(req.snapshot);
   initializeLiftPipeline();
   auto t0 = std::chrono::steady_clock::now();
@@ -7156,19 +7773,12 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   prepareModule(*llmod, *tm);
   if (csig) {
     std::string err;
-    if (!addCWrapper(*llmod, name, *csig, base, req.addr, err))
+    if (!addCWrapper(*llmod, name, *csig, base, req.addr,
+                     argumentClasses(image, req.addr, *conv), err))
       res.diagnostics.push_back({0, "note", err});
     else {
       std::string proto =
-          (csig->returnsRax ? csig->arch->pointerBytes == 8 && csig->returnsPair
-                                  ? "i128 "
-                              : (csig->arch->pointerBytes == 4 && !csig->returnsPair
-                                   ? "i32 "
-                                   : "i64 ")
-           : csig->returnsFP == 80 ? "long double "
-           : csig->returnsFP == 64 ? "double "
-           : csig->returnsFP == 32 ? "float "
-                                   : "void ") +
+          resultText(shapeOf(*csig), csig->arch->pointerBytes == 8) + " " +
           name + "(";
       unsigned np = 0;
       for (unsigned j = 0; j < csig->params.size(); ++j)
@@ -7214,7 +7824,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       }
       bool again =
           rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf);
-      again |= rewriteImportTailJumps(*optMod, *conv, image) > 0;
+      again |= rewriteImportTailJumps(*optMod, *conv, image, req.callees) > 0;
       again |= fixStackProvenance(*optMod) > 0;
       if (again)
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
@@ -7347,6 +7957,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       if (llvm::Function *cf = optMod->getFunction(name)) {
         resolveVirtualCalls(*cf, req.addr, image, req.virtualTarget, req.nameOf);
         thisType = markThisClass(*cf, req.addr, image, req.thisClass);
+        std::vector<std::string> declared;
+        for (auto &[pn, pt] : csig->paramTypes)
+          declared.push_back(pt.spelling);
+        markObjects(*cf, req.addr, image, declared, req.nameOf);
         nameDataGlobals(*cf, image, PrototypeDB::forImage(image), req.nameOf);
         nameCodeTargets(*cf, image, req.nameOf);
       }
@@ -7379,6 +7993,13 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
             firsts.resize(ptypes.size());
             if (k < ptypes.size() && ptypes[k].empty())
               ptypes[k] = thisType;
+          }
+        for (llvm::Argument &a : cf->args())
+          if (auto at = cf->getAttributes().getParamAttr(a.getArgNo(), "kraftwerk.object"); at.isValid()) {
+            ptypes.resize(std::max<size_t>(ptypes.size(), cf->arg_size()));
+            firsts.resize(ptypes.size());
+            if (std::string &t = ptypes[a.getArgNo()]; t.empty())
+              t = "struct " + at.getValueAsString().ltrim('*').str() + " *";
           }
         auto printC = [&] {
           return printPseudoC(*cf, base, ptypes,
@@ -7473,7 +8094,8 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   if (auto own = ownPrototype(image, addr, conv)) {
     out = summaryFromPrototype(*own, conv);
     if (codeTellsResult(*own))
-      out.returnsPair = returnsRegisterPair(image, addr, conv, callees);
+      if (auto src = resultSourcesOf(image, addr, conv, callees))
+        setShape(out, resultShape(conv, *src, shapeOf(out)));
     out.source = "prototype: " + own->source;
     return out;
   }
@@ -7508,9 +8130,7 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   out.intArgs = sig->intCount;
   out.fpArgs = sig->fpCount;
   out.stackArgs = sig->stackArgs;
-  out.returnsRax = sig->returnsRax;
-  out.returnsPair = sig->returnsPair;
-  out.returnsFP = sig->returnsFP;
+  setShape(out, shapeOf(*sig));
   out.complete = sig->complete;
   out.alsoReads = sig->complete ? 0 : sig->alsoReads;
   out.variadic = sig->variadic;
@@ -7531,12 +8151,7 @@ std::string CallSummary::prototype(x86::Convention conv) const {
   argRegs(conv, intRegs, fpRegs);
   common::Arch arch = convInfo(conv).arch->arch;
   const bool wide = convInfo(conv).arch->pointerBytes == 8;
-  std::string p = returnsRax         ? (wide && returnsPair    ? "i128 ("
-                                        : wide || returnsPair ? "i64 ("
-                                                              : "i32 (")
-                  : returnsFP == 64  ? "double ("
-                  : returnsFP == 32  ? "float ("
-                                     : "void (";
+  std::string p = resultText(shapeOf(*this), wide) + " (";
   bool first = true;
   auto add = [&](const std::string &a) {
     p += (first ? "" : ", ") + a;

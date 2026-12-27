@@ -196,25 +196,148 @@ class Printer {
   // through it print as fields, this->vftable first when it has one.
   const llvm::Argument *this_arg = nullptr;
   bool this_poly = false;
-  std::optional<int64_t> ThisOffset(const llvm::Value *v) const {
-    if (!this_arg)
-      return std::nullopt;
-    if (auto *c = llvm::dyn_cast<llvm::IntToPtrInst>(v))
-      v = c->getOperand(0);
-    else if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v); ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
-      v = ce->getOperand(0);
-    if (v == this_arg)
-      return 0;
-    if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(v);
-        add && add->getOpcode() == llvm::Instruction::Add && add->getOperand(0) == this_arg)
-      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1)); k && k->getSExtValue() >= 0)
-        return k->getSExtValue();
-    return std::nullopt;
+  // Kraftwerk: other objects whose class is known (kraftwerk.object).
+  struct ObjectInfo {
+    std::string cls; // its C name
+    bool poly = false;
+  };
+  std::map<const llvm::Value *, ObjectInfo> objects;
+  void FindObjects() {
+    for (auto &a : F.args())
+      if (auto at = F.getAttributes().getParamAttr(a.getArgNo(), "kraftwerk.object"); at.isValid() && &a != this_arg) {
+        llvm::StringRef n = at.getValueAsString();
+        const bool poly = n.consume_front("*");
+        if (F.hasFnAttribute("kraftwerk.this_arg") && !this_arg &&
+            F.getFnAttribute("kraftwerk.this_arg").getValueAsString() == std::to_string(a.getArgNo()))
+          continue;
+        // (a record the platform types know has named fields of its own)
+        if (!types || a.getArgNo() >= param_types.size() || !types->recordForType(param_types[a.getArgNo()], true))
+          objects[&a] = {n.str(), poly};
+      }
+    for (auto &bb : F)
+      for (auto &i : bb)
+        if (auto *md = i.getMetadata("kraftwerk.object"); md && md->getNumOperands() == 2)
+          objects[&i] = {llvm::cast<llvm::MDString>(md->getOperand(0))->getString().str(),
+                         !llvm::cast<llvm::MDString>(md->getOperand(1))->getString().empty()};
   }
-  std::string ThisField(int64_t off) const {
-    if (off == 0 && this_poly)
-      return "this->vftable";
-    return "this->field_" + llvm::utohexstr(uint64_t(off), /*LowerCase=*/true);
+  static const llvm::Value *StripPointerCasts(const llvm::Value *v) {
+    while (auto *op = llvm::dyn_cast<llvm::Operator>(v)) {
+      if (op->getOpcode() != llvm::Instruction::IntToPtr && op->getOpcode() != llvm::Instruction::PtrToInt)
+        break;
+      v = op->getOperand(0);
+    }
+    return v;
+  }
+  // The object an address is in, and where. `inside`: of an object that is
+  // itself part of another (a second base, a member), the outer one.
+  std::optional<std::pair<const llvm::Value *, int64_t>> ObjectOffset(const llvm::Value *v,
+                                                                      bool inside = false) const {
+    if (!this_arg && objects.empty())
+      return std::nullopt;
+    auto object = [&](const llvm::Value *x) { return x == this_arg || objects.count(x); };
+    v = StripPointerCasts(v);
+    if (object(v) && !inside)
+      return std::make_pair(v, int64_t(0));
+    const llvm::Value *base = nullptr;
+    const llvm::ConstantInt *k = nullptr;
+    if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(v); add && add->getOpcode() == llvm::Instruction::Add) {
+      base = add->getOperand(0);
+      k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
+    } else if (auto *g = llvm::dyn_cast<llvm::GEPOperator>(v);
+               g && g->getNumIndices() == 1 && g->getSourceElementType()->isIntegerTy(8)) {
+      base = g->getPointerOperand();
+      k = llvm::dyn_cast<llvm::ConstantInt>(*g->idx_begin());
+    }
+    if (!base || !k || k->getSExtValue() < 0)
+      return std::nullopt;
+    base = StripPointerCasts(base);
+    if (!object(base))
+      return std::nullopt;
+    return std::make_pair(base, k->getSExtValue());
+  }
+  // Field addresses used as such only (not in further arithmetic, which goes
+  // by bytes).
+  std::set<const llvm::Value *> field_addresses;
+  void FindFieldAddresses() {
+    if (!this_arg && objects.empty())
+      return;
+    std::function<bool(const llvm::Value *)> address = [&](const llvm::Value *x) {
+      for (const llvm::User *u : x->users()) {
+        if (llvm::isa<llvm::CallBase, llvm::LoadInst, llvm::StoreInst>(u))
+          continue;
+        if (llvm::isa<llvm::IntToPtrInst, llvm::PtrToIntInst>(u) && address(u))
+          continue;
+        if (ObjectOffset(u, /*inside=*/true))
+          continue; // (a field of its own: it does not print this one)
+        return false;
+      }
+      return true;
+    };
+    for (auto &bb : F)
+      for (auto &i : bb)
+        if (llvm::isa<llvm::BinaryOperator, llvm::GetElementPtrInst>(i) && ObjectOffset(&i, true) && address(&i))
+          field_addresses.insert(&i);
+  }
+  bool Poly(const llvm::Value *obj) const {
+    if (obj == this_arg)
+      return this_poly;
+    auto it = objects.find(obj);
+    return it != objects.end() && it->second.poly;
+  }
+  // "p" for an object declared with its class, else "((struct Foo *)p)".
+  std::string ObjectName(const llvm::Value *obj) {
+    if (obj == this_arg)
+      return "this";
+    const std::string n = Paren(Value(obj), kUnary);
+    const std::string want = "struct " + objects.at(obj).cls + " *";
+    if (auto *a = llvm::dyn_cast<llvm::Argument>(obj)) {
+      if (a->getArgNo() < param_types.size() && llvm::StringRef(param_types[a->getArgNo()]).contains('*'))
+        return n;
+    } else if (auto it = var_types.find(obj); it != var_types.end() && it->second == want) {
+      return n;
+    }
+    return "((" + want + ")" + n + ")";
+  }
+  // "p->"; "r." for a C++ reference.
+  std::string ObjectAccess(const llvm::Value *obj) {
+    if (auto *a = llvm::dyn_cast<llvm::Argument>(obj);
+        a && a != this_arg && a->getArgNo() < param_types.size() &&
+        llvm::StringRef(param_types[a->getArgNo()]).rtrim().ends_with("&"))
+      return Value(obj).s + ".";
+    return ObjectName(obj) + "->";
+  }
+  std::string ObjectField(const llvm::Value *obj, int64_t off) {
+    if (off == 0 && Poly(obj))
+      return ObjectAccess(obj) + "vftable";
+    return ObjectAccess(obj) + "field_" + llvm::utohexstr(uint64_t(off), /*LowerCase=*/true);
+  }
+  // Kraftwerk: objects declared with their class, where every use of the
+  // variable goes well with a pointer: fields, calls, tests.
+  void TypeObjects() {
+    for (auto &[v, o] : objects) {
+      auto *i = llvm::dyn_cast<llvm::Instruction>(v);
+      if (!i || var_types.count(i) || folded.count(i))
+        continue;
+      std::function<bool(const llvm::Value *)> fits = [&](const llvm::Value *x) {
+        for (const llvm::User *u : x->users()) {
+          if (llvm::isa<llvm::CallBase, llvm::LoadInst>(u))
+            continue;
+          if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getValueOperand() != x)
+            continue;
+          if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(u);
+              cmp && cmp->isEquality() &&
+              llvm::isa<llvm::Constant>(cmp->getOperand(1)) &&
+              llvm::cast<llvm::Constant>(cmp->getOperand(1))->isNullValue())
+            continue;
+          if (ObjectOffset(u) && fits(u))
+            continue;
+          return false;
+        }
+        return true;
+      };
+      if (fits(i))
+        var_types[i] = "struct " + o.cls + " *";
+    }
   }
   std::vector<std::string> param_first_fields;
   const kraftwerk::service::PrototypeDB *types = nullptr; // Kraftwerk: platform types
@@ -410,6 +533,32 @@ class Printer {
     return "mem";
   }
   bool uses_state = false;
+  // Kraftwerk: a result in several registers, 2 to 4 scalars: its struct's
+  // name ("f64x2", "u64_f64"), empty for other types.
+  static std::string ResultTag(llvm::Type *t) {
+    auto *st = llvm::dyn_cast<llvm::StructType>(t);
+    if (!st || !st->isLiteral() || st->getNumElements() < 2 || st->getNumElements() > 4)
+      return "";
+    std::string tag;
+    bool same = true;
+    for (llvm::Type *e : st->elements()) {
+      if (!e->isDoubleTy() && !e->isFloatTy() && !e->isIntegerTy(64))
+        return "";
+      same &= e == st->getElementType(0);
+      tag += (tag.empty() ? "" : "_") + std::string(e->isDoubleTy() ? "f64" : e->isFloatTy() ? "f32" : "u64");
+    }
+    return same ? tag.substr(0, 3) + "x" + std::to_string(st->getNumElements()) : tag;
+  }
+  void NeedResult(llvm::Type *t) {
+    std::string tag = ResultTag(t);
+    if (tag.empty())
+      return;
+    std::string def = "struct " + tag + " {";
+    unsigned k = 0;
+    for (llvm::Type *e : llvm::cast<llvm::StructType>(t)->elements())
+      def += " " + CType(e) + " f" + std::to_string(k++) + ";";
+    Need(tag, def + " };");
+  }
   static std::string CType(llvm::Type *t) {
     if (IsState(t))
       return "struct state";
@@ -424,6 +573,8 @@ class Printer {
     }
     if (t->isHalfTy())
       return "_Float16";  // Kraftwerk: F16C / AVX-512 FP16 lanes
+    if (std::string tag = ResultTag(t); !tag.empty())
+      return "struct " + tag;
     // Kraftwerk: a literal struct (two-register returns, {value, flag}):
     // its fields f0, f1, ... (extractvalue reads them).
     if (auto *st = llvm::dyn_cast<llvm::StructType>(t); st && st->isLiteral()) {
@@ -1093,25 +1244,33 @@ class Printer {
     }
   }
   Expr Deref(llvm::Type *t, const llvm::Value *ptr, bool lvalue = false) {
-    if (auto off = ThisOffset(ptr))
-      return {ThisField(*off), kPrimary};
-    // Kraftwerk: a slot of this->vftable: this->vftable[i].
-    if (this_poly && this_arg) {
-      const llvm::Value *x = ptr;
-      if (auto *c = llvm::dyn_cast<llvm::IntToPtrInst>(x))
-        x = c->getOperand(0);
+    // (Debug info knows the field's real name.)
+    if (auto f = StructName(ptr); f && IsField(*f))
+      return {*f, kPrimary};
+    if (auto at = ObjectOffset(ptr))
+      return {ObjectField(at->first, at->second), kPrimary};
+    // Kraftwerk: a slot of an object's vftable: this->vftable[i].
+    if (this_arg || !objects.empty()) {
+      const llvm::Value *x = StripPointerCasts(ptr);
       int64_t off = 0;
-      if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x); add && add->getOpcode() == llvm::Instruction::Add)
+      if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x); add && add->getOpcode() == llvm::Instruction::Add) {
         if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
           off = k->getSExtValue();
           x = add->getOperand(0);
         }
+      } else if (auto *g = llvm::dyn_cast<llvm::GEPOperator>(x);
+                 g && g->getNumIndices() == 1 && g->getSourceElementType()->isIntegerTy(8)) {
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(*g->idx_begin())) {
+          off = k->getSExtValue();
+          x = StripPointerCasts(g->getPointerOperand());
+        }
+      }
       const uint64_t width = DL.getTypeStoreSize(t).getFixedValue();
       if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(x);
           ld && width == DL.getTypeStoreSize(ld->getType()).getFixedValue() && off >= 0 &&
           off % int64_t(width) == 0)
-        if (auto o = ThisOffset(ld->getPointerOperand()); o && *o == 0)
-          return {"this->vftable[" + std::to_string(off / int64_t(width)) + "]", kPrimary};
+        if (auto o = ObjectOffset(ld->getPointerOperand()); o && o->second == 0 && Poly(o->first))
+          return {ObjectAccess(o->first) + "vftable[" + std::to_string(off / int64_t(width)) + "]", kPrimary};
     }
     if (auto e = ArrayElement(t, ptr))
       return {*e, kPrimary};
@@ -1575,12 +1734,34 @@ class Printer {
         f && f->getName().starts_with("__kraftwerk_call") && c->arg_size() > 0)
       return {"call_state(" + Value(c->getArgOperand(0)).s + ")", kPrimary};
     std::string callee;
+    bool method_call = false; // the object is in front, no argument
     if (const llvm::Function *f = Callee(c)) {
       callee = f->getName().str();
     } else {
       const llvm::Value *t = c->getCalledOperand();
       // A virtual call RTTI resolved: {label, name of the function}.
       const llvm::MDNode *vc = c->getMetadata("kraftwerk.vcall");
+      // One of several functions: object->method(...).
+      if (vc && vc->getNumOperands() == 3 && c->arg_size()) {
+        auto text = [&](unsigned k) { return llvm::cast<llvm::MDString>(vc->getOperand(k))->getString().str(); };
+        if (text(1).empty()) {
+          std::string obj;
+          const llvm::Value *self = StripPointerCasts(c->getArgOperand(0));
+          if (self == this_arg || objects.count(self))
+            obj = ObjectAccess(self);
+          else
+            // (A parameter with its declared record is a pointer already.)
+            obj = Paren(Value(llvm::isa<llvm::Argument>(self) && self->getType()->isPointerTy()
+                                  ? self
+                                  : c->getArgOperand(0)),
+                        kPrimary) +
+                  "->";
+          callee = "/* virtual " + text(0) + " */ " + obj + text(2);
+          method_call = true;
+        } else {
+          callee = "/* virtual " + text(0) + " */ " + text(1);
+        }
+      } else
       if (vc && vc->getNumOperands() == 2)
         callee = "/* virtual " + llvm::cast<llvm::MDString>(vc->getOperand(0))->getString().str() +
                  " */ " + llvm::cast<llvm::MDString>(vc->getOperand(1))->getString().str();
@@ -1655,7 +1836,7 @@ class Printer {
       }
     }
     std::string s = callee + "(";
-    for (unsigned k = 0; k < c->arg_size(); ++k) {
+    for (unsigned k = method_call ? 1 : 0; k < c->arg_size(); ++k) {
       const llvm::Value *a = c->getArgOperand(k);
       std::string text;
       const llvm::json::Object *param =
@@ -1693,7 +1874,7 @@ class Printer {
               text = sa.lit + " + " + std::to_string(sa.charLen);
               break;
             }
-      s += (k ? ", " : "") + (text.empty() ? Value(a).s : text);
+      s += (k > (method_call ? 1u : 0u) ? ", " : "") + (text.empty() ? Value(a).s : text);
     }
     return {s + ")", kPrimary};
   }
@@ -3872,9 +4053,9 @@ std::string Printer::NewName(const llvm::Value *v) {
 
 Expr Printer::Value(const llvm::Value *v) {
   // Kraftwerk: this + N: a field's address.
-  if (v != this_arg && llvm::isa<llvm::BinaryOperator>(v))
-    if (auto off = ThisOffset(v))
-      return {"&" + ThisField(*off), kUnary};
+  if (field_addresses.count(v) && !names.count(v) && !StructName(v))
+    if (auto at = ObjectOffset(v, /*inside=*/true))
+      return {"&" + ObjectField(at->first, at->second), kUnary};
   if (auto f = StructName(v))
     return {"&" + *f, kUnary};
   if (auto b = StackBufExpr(v, /*recordUse=*/true))
@@ -4735,7 +4916,7 @@ Expr Printer::Compute(const llvm::Instruction *i) {
     // {result, overflow} of an *.with.overflow intrinsic
     auto *c = llvm::dyn_cast<llvm::CallBase>(e->getAggregateOperand());
     auto *f = c ? Callee(c) : nullptr;
-    if (f && e->getNumIndices() == 1) {
+    if (f && f->isIntrinsic() && e->getNumIndices() == 1) {
       const unsigned ow = Width(c->getArgOperand(0)->getType());
       const auto a = Value(c->getArgOperand(0)), b = Value(c->getArgOperand(1));
       struct Ov {
@@ -4764,7 +4945,8 @@ Expr Printer::Compute(const llvm::Instruction *i) {
     // Kraftwerk: a field of a literal struct value (a parameter, a call's
     // two-register result): .fN.
     if (auto *st = llvm::dyn_cast<llvm::StructType>(e->getAggregateOperand()->getType());
-        st && st->isLiteral() && !CType(st).empty() && !c) {
+        st && st->isLiteral() && !CType(st).empty() &&
+        (!c || (!(f && f->isIntrinsic()) && !ResultTag(st).empty()))) {
       std::string r = Paren(Value(e->getAggregateOperand()), kPrimary);
       llvm::Type *t = st;
       for (unsigned idx : e->getIndices()) {
@@ -4777,6 +4959,23 @@ Expr Printer::Compute(const llvm::Instruction *i) {
       return {r, kPrimary};
     }
     return Unsupported(i);
+  }
+  // Kraftwerk: a result in several registers: (struct f64x2){a, b}.
+  if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(i); iv && !ResultTag(iv->getType()).empty()) {
+    std::vector<std::string> parts(llvm::cast<llvm::StructType>(iv->getType())->getNumElements());
+    const llvm::Value *v = iv;
+    while (auto *x = llvm::dyn_cast<llvm::InsertValueInst>(v)) {
+      if (std::string &p = parts[x->getIndices()[0]]; p.empty())
+        p = Value(x->getInsertedValueOperand()).s;
+      v = x->getAggregateOperand();
+    }
+    std::string s;
+    for (unsigned k = 0; k < parts.size(); ++k) {
+      if (parts[k].empty())
+        parts[k] = llvm::isa<llvm::UndefValue>(v) ? "0" : Paren(Value(v), kPrimary) + ".f" + std::to_string(k);
+      s += (k ? ", " : "") + parts[k];
+    }
+    return {"(" + CType(iv->getType()) + "){" + s + "}", kPrimary};
   }
   return Unsupported(i);
 }
@@ -4851,6 +5050,11 @@ void Printer::DecideFolding() {
       folded.insert(&i);
     }
   }
+  // Kraftwerk: a result put together from several registers prints whole.
+  for (auto &bb : F)
+    for (auto &i : bb)
+      if (llvm::isa<llvm::InsertValueInst>(i) && !ResultTag(i.getType()).empty())
+        folded.insert(&i);
   FoldAddresses();
   // keep folded expressions readable: a tree of more than 8 operations
   // (casts are free) is cut -- its root gets a local instead
@@ -4868,7 +5072,7 @@ void Printer::DecideFolding() {
             s += size[oi];
           }
         }
-        if (s > 8 && folded.count(&i)) {
+        if (s > 8 && folded.count(&i) && !llvm::isa<llvm::InsertValueInst>(i)) {
           folded.erase(&i);
         }
         size[&i] = folded.count(&i) ? s : 0;
@@ -5029,6 +5233,12 @@ void Printer::FoldAddresses() {
     if (plain || local)
       folded.insert(i);
   }
+  // Kraftwerk: a field's address prints where it is used.
+  if (this_arg || !objects.empty())
+    for (auto &bb : F)
+      for (auto &i : bb)
+        if (!folded.count(&i) && field_addresses.count(&i) && !StructName(&i))
+          folded.insert(&i);
   // Also fold stack buffer address computations (they print as `buf_XX`).
   if (!stack_bufs.empty())
     for (auto &bb : F)
@@ -5196,6 +5406,13 @@ void Printer::DecideLiveness() {
       }
       continue;
     }
+    // Kraftwerk: a resolved virtual call names its method, not the pointer it
+    // goes through.
+    if (auto *c = llvm::dyn_cast<llvm::CallBase>(i); c && c->getMetadata("kraftwerk.vcall")) {
+      for (const llvm::Use &a : c->args())
+        need(a.get());
+      continue;
+    }
     // Kraftwerk: an unresolved jump or a whole-state call prints only its
     // target, so only that is needed.
     if (auto *c = llvm::dyn_cast<llvm::CallBase>(i))
@@ -5239,6 +5456,7 @@ std::string Printer::Print() {
     }
   }
   InferTypes();
+  TypeObjects();
   InferPointerArgs();
   ApplyDeclaredLocals();
   Coalesce();
@@ -5259,9 +5477,11 @@ std::string Printer::Print() {
         decls["bool"].push_back(base + "_ok");
         continue;
       }
-      if (i.getType()->isStructTy() && !IsState(i.getType())) {
+      if (i.getType()->isStructTy() && !IsState(i.getType()) &&
+          !(llvm::isa<llvm::CallBase>(i) && !ResultTag(i.getType()).empty())) {
         continue;  // read through extractvalue (folded)
       }
+      NeedResult(i.getType());
       if (IsState(i.getType()))
         uses_state = true;
       if (auto *al = llvm::dyn_cast<llvm::AllocaInst>(&i)) {  // Kraftwerk: the own stack
@@ -5672,7 +5892,8 @@ std::string Printer::Print() {
         stmt(Unsupported(&i).s + ";");
         continue;
       }
-      if (!live.count(&i) || (i.getType()->isStructTy() && !IsState(i.getType()))) {
+      if (!live.count(&i) || (i.getType()->isStructTy() && !IsState(i.getType()) &&
+                              !(llvm::isa<llvm::CallBase>(i) && !ResultTag(i.getType()).empty()))) {
         continue;  // dead, or feeding only remill's bookkeeping; aggregates via extractvalue
       }
       if (i.use_empty()) {  // kept for its effect (an atomic)
@@ -6234,6 +6455,7 @@ std::string Printer::Print() {
     out << "#include <" << h << ">\n";
   }
   out << "\n";
+  NeedResult(F.getReturnType());
   if (!state_decl.empty())
     out << state_decl << "\n";
   for (const auto &h : helper_defs) {
@@ -6418,6 +6640,12 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
         p.this_arg = f.getArg(k);
       p.this_poly = f.hasFnAttribute("kraftwerk.this_poly");
     }
+    // (A record debug info or the headers know has its own field names.)
+    if (p.this_arg && types && p.this_arg->getArgNo() < paramTypes.size() &&
+        types->recordForType(paramTypes[p.this_arg->getArgNo()], true))
+      p.this_arg = nullptr;
+    p.FindObjects();
+    p.FindFieldAddresses();
     if (auto proto = prototypeFromMangledName(f.getName()))
       p.display_name = proto->name;
     text = p.Print();

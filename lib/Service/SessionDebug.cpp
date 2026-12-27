@@ -284,7 +284,7 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
   }
   // The converted import from the project's cache while the debug file,
   // the binary and the converter stay the same.
-  constexpr int kDebugImportFormat = 8;
+  constexpr int kDebugImportFormat = 9; // 9: thunks have no prototype
   std::string key = file + "|" + fileStamp(file) + "|" + fileStamp(filePath) + "|" +
                     kraftwerk::kVersion + "|debug-format " + std::to_string(kDebugImportFormat) +
                     (loc.found ? "" : "|force");

@@ -4,6 +4,7 @@
 #include "kraftwerk/Target/Common/Convention.h"
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/ObjectTypes.h"
 
 #include "llvm/ADT/DenseMap.h"
 
@@ -167,7 +168,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       g.add(f.addr);
     // Functions only reached through vtables (virtual calls are typed by
     // their slot's functions in step 3).
-    for (const auto &slot : img->vtableSlots())
+    for (const auto &slot : virtualSlots(*img))
       for (uint64_t f : slot)
         if (img->isExecutable(f))
           g.add(f);
@@ -327,7 +328,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
   // have there), then the callers of what changed. Each round reads only
   // the previous round's results, so the outcome does not depend on
   // scheduling.
-  if (!progress.cancel && img->vtableCount()) {
+  if (!progress.cancel && !virtualSlots(*img).empty()) {
     setPhase("virtual calls");
     common::ConventionInfo ci = common::conventionInfo(opts.convention);
     auto allRegs = [&](const CallSummary &cs) {
@@ -346,6 +347,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       return a.intArgs == b.intArgs && a.fpArgs == b.fpArgs &&
              a.stackArgs == b.stackArgs && a.returnsRax == b.returnsRax &&
              a.returnsPair == b.returnsPair && a.returnsFP == b.returnsFP &&
+             a.fpRegs == b.fpRegs &&
              a.complete == b.complete && a.alsoReads == b.alsoReads;
     };
     for (unsigned round = 0; round < 4 && !todo.empty() && !progress.cancel;

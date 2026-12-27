@@ -1,0 +1,104 @@
+# Floating-point results from the machine code: a function returning a double
+# was `void`, or returned what it had left in rax, and a struct of doubles lost
+# all but the first.
+
+# RUN: %clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-exceptions -fno-rtti -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_fp.cpp -o %t.x86.so
+# RUN: %clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-exceptions -fno-rtti -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_fp.cpp -o %t.a64.so
+
+# Two doubles.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"polar","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=POLAR
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"polar","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=POLAR
+# POLAR: C signature: {double, double} polar(
+# POLAR: struct f64x2 { double f0; double f1; };
+# POLAR: struct f64x2 polar(double
+# POLAR: return (struct f64x2){
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"load2","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LOAD2
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"load2","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=LOAD2
+# LOAD2: return (struct f64x2){*(double *)({{[a-z0-9]+}} + 0x10), *(double *)({{[a-z0-9]+}} + 0x18)};
+
+# Callers, of a function in the image and of an unknown one.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"use_dd","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=USE
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"use_dd","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=USE
+# USE: struct f64x2 ret = polar({{[a-z0-9]+}}, 3.0);
+# USE-NOT: _after
+# USE: ret.f0 + ret.f1
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"use_ext","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=EXT
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"use_ext","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=EXT
+# EXT: double use_ext(
+# EXT: struct f64x2 ret = ext_dd(
+# EXT: ret.f0 * ret.f1
+
+# Handed on by a tail call.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"forward","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FWD
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"forward","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FWD
+# FWD: struct f64x2 forward({{[a-z0-9_ ]+}}) {
+# FWD: struct f64x2 ret = polar({{[a-z0-9]+}}, 2.0);
+# FWD: return ret;
+
+# A double next to a scratch value or a leftover in the integer register.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"scratch","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SCRATCH
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"scratch","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=SCRATCH
+# SCRATCH: double scratch(uint64_t {{[a-z0-9]+}}) {
+# SCRATCH: * 0.5
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"loaded","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LOADED
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"loaded","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=LOADED
+# LOADED: double loaded(uint64_t [[P:[a-z0-9]+]]) {
+# LOADED-NEXT: return *(double *)([[P]] + 8);
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"leftover","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LEFT
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"leftover","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=LEFT
+# LEFT: double leftover(
+# LEFT: return 2.5;
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"viaint","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=VIAINT
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"viaint","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=VIAINT
+# VIAINT: double viaint(
+# VIAINT: return f64_bits({{[a-z0-9]+}} & 0x7fffffffffffffff);
+
+# An integer result with vector registers as scratch, and no result.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"only_int","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONLYINT
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"only_int","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=ONLYINT
+# ONLYINT: uint64_t only_int(
+
+
+# An integer and a double: a register of each kind.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"dl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=DL
+# DL: C signature: {i64, double} dl(
+# DL: struct u64_f64 { uint64_t f0; double f1; };
+# DL: return (struct u64_f64){{[{(]}}
+
+# The integer is the index of the loop as well.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"parse","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PARSE
+# PARSE: struct u64_f64 parse(
+# PARSE: return (struct u64_f64){t
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"use_ld","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=USELD
+# USELD: struct u64_f64 ret = parse(
+# USELD: = ret.f0;
+# USELD: return ret.f1;
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"use_ext_ld","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=EXTLD
+# EXTLD: struct u64_f64 ret = ext_ld(
+# EXTLD: ret.f1
+# EXTLD: ret.f0
+
+# AArch64: two floats have a register each.
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"fpair","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FPAIR
+# FPAIR: struct f32x2 fpair(float v0, float v1) {
+
+# A float converted from the double a call returned; an integer with vector
+# code on one of the ways.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"narrowed","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NARROW
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"narrowed","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=NARROW
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"one_way","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONEWAY
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"one_way","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=ONEWAY
+# NARROW: C signature: float narrowed(
+# ONEWAY: C signature: i64 one_way(
+
+# The result copied from another register: its width is that of the value there.
+# RUN: %clang --target=x86_64-linux-gnu -shared -nostdlib -fuse-ld=lld %S/../Inputs/return_fp_copy.s -o %t.copy.so
+# RUN: kraftwerk-server %t.copy.so --tool=lift --tool-args='{"addr":"copied","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=COPIED
+# COPIED: C signature: float copied(

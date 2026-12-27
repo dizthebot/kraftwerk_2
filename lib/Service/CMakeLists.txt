@@ -65,6 +65,7 @@ add_mlir_library(KraftwerkService
   JNI.cpp
   Prototypes.cpp
   ReturnPair.cpp
+  CallSites.cpp
   PseudoC.cpp
   SelfContainedC.cpp
   CDecl.cpp
@@ -79,6 +80,7 @@ add_mlir_library(KraftwerkService
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   ProjectPaths.cpp
   Session.cpp
+  ObjectTypes.cpp
   Rtti.cpp
   LoopEvaluation.cpp
   StackFrame.cpp

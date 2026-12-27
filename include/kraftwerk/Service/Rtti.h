@@ -16,7 +16,9 @@
 //
 // Itanium (ELF, Mach-O): _ZTV / _ZTI symbols name the vtables and type info
 // objects; bases come from __si_class_type_info / __vmi_class_type_info
-// when the type info's vptr names its kind.
+// when the type info's vptr names its kind. Without symbols: a type info is
+// known by the kind its vptr names (an import, or the runtime's own class
+// names), a vtable by the type info in front of its functions.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,6 +31,9 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,7 +52,7 @@ struct RttiVtable {
   uint64_t locator = 0;         // MSVC complete object locator (0: none)
   uint32_t offset = 0;          // subobject offset (0: primary)
   std::string forBase;          // the base this table is for (secondary tables)
-  std::vector<uint64_t> slots;  // virtual functions
+  std::vector<uint64_t> slots;  // virtual functions (0: in another module)
 };
 
 struct RttiClass {
@@ -72,9 +77,34 @@ struct RttiInfo {
   /// introduces the method and its slot there), for functions every class
   /// holding them derives from one class (not shared stubs).
   std::map<uint64_t, std::string> methodNames;
+
+  /// A direct or indirect base of a class, and where its subobject is
+  /// (nullopt: a virtual base is on the way).
+  struct Ancestor { size_t cls; std::optional<uint32_t> offset; };
+  std::vector<std::vector<Ancestor>> ancestors; // per class
+  std::vector<std::vector<size_t>> derived;     // per class: all below it
+  std::map<std::string, size_t> byName;         // names of one class only
+  std::map<uint64_t, std::pair<size_t, unsigned>> tableAt; // vtable -> class
+
+  std::optional<size_t> find(llvm::StringRef name) const;
+  bool isA(size_t cls, size_t base) const;
+  /// Objects of the class start with a vftable pointer.
+  bool polymorphic(size_t cls) const;
+  /// The class of `this` in the virtual function at `fn`: the most basic one
+  /// holding it.
+  std::optional<size_t> classOfMethod(uint64_t fn) const;
+  /// The functions a virtual call through slot `slot` of the vtable at
+  /// `offset` in a `cls` object can reach: of the class and, unless `exact`,
+  /// of every class derived from it. Pure virtual ones apart; empty when a
+  /// table is not known.
+  std::vector<uint64_t> targets(size_t cls, uint32_t offset, unsigned slot, bool exact) const;
+  std::set<uint64_t> pureStubs; // __cxa_pure_virtual, _purecall
 };
 
 RttiInfo buildRttiInfo(const BinaryImage &image);
+
+/// The same, made once per image.
+std::shared_ptr<const RttiInfo> rttiInfo(const BinaryImage &image);
 
 /// Every class the image's RTTI describes, sorted by name.
 std::vector<RttiClass> parseRtti(const BinaryImage &image);

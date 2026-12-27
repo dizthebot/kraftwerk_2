@@ -1,0 +1,9 @@
+# Win64: a result is in rax or in xmm0, never in two registers.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %clang --target=x86_64-pc-windows-msvc -c %S/../Inputs/return_fp_win.s -o %t/x.obj
+# RUN: lld-link /nologo /dll /noentry /export:by_kind /export:count /nodefaultlib %t/x.obj /out:%t/x.dll
+# RUN: kraftwerk-server %t/x.dll --tool=lift --tool-args='{"addr":"by_kind","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=KIND
+# KIND: C signature: double by_kind(rcx, rdx)
+# KIND: = (double)*(float *)rcx;
+# RUN: kraftwerk-server %t/x.dll --tool=lift --tool-args='{"addr":"count","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=COUNT
+# COUNT: C signature: i64 count(rcx)

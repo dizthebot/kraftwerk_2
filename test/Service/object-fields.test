@@ -1,0 +1,30 @@
+# Virtual calls take what the functions' declarations say; an object inside
+# another; field names from debug info win over field_N.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_fields.cpp -o %t/x.so
+# RUN: %clang --target=aarch64-linux-gnu -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_fields.cpp -o %t/a.so
+# RUN: %clang --target=x86_64-linux-gnu -g -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_fields.cpp -o %t/g.so
+
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_ZN4Sink3runEi","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CALL
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"_ZN4Sink3runEi","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=CALL
+# CALL: = /* virtual Sink[0] */ this->put({{[^,]*}});
+
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_ZN4Both3sumEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SUM
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"_ZN4Both3sumEl","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=SUM
+# SUM: use(&this->field_18
+# SUM: Both::name(&this->field_18, {{[a-z0-9]+}});
+# SUM: this->field_20
+
+# RUN: kraftwerk-server %t/g.so --tool=lift --tool-args='{"addr":"_ZN4Sink3runEi","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=DEBUG
+# DEBUG-NOT: field_
+# DEBUG: this->count
+# DEBUG: /* virtual Sink[0] */ this->put(
+# RUN: kraftwerk-server %t/g.so --tool=lift --tool-args='{"addr":"_ZN4Both3sumEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=DSUM
+# DSUM-NOT: field_
+# DSUM: = {{.*}}Both::name({{.*}}, n);
+# DSUM: return this->Name.len +
+
+# A thunk (this - 24) takes its method's parameters.
+# RUN: kraftwerk-server %t/g.so --tool=lift --tool-args='{"addr":"_ZThn24_N4Both4nameEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=THUNK
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"_ZThn24_N4Both4nameEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=THUNK
+# THUNK: C signature: i64 _ZThn24_N4Both4nameEl(rdi, rsi)

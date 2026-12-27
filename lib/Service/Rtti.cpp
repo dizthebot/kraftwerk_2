@@ -252,12 +252,64 @@ void itanium(const BinaryImage &img, std::vector<RttiClass> &out) {
       tiName[addr] = n;
     }
   }
+  // The kind of a type info ("...__si_class_type_infoE"), from the vtable its
+  // vptr points into: an import, a symbol, or the type info of that table.
+  std::map<uint64_t, std::string> kinds;
+  auto kindOf = [&](uint64_t ti) -> std::string {
+    if (auto imp = img.dataImports().find(ti); imp != img.dataImports().end())
+      return imp->second;
+    if (auto imp = img.importAt(ti))
+      return *imp;
+    auto vp = rd.ptr(ti);
+    if (!vp || *vp < 2 * pb || *vp % pb || img.isExecutable(*vp))
+      return "";
+    auto [it, isNew] = kinds.try_emplace(*vp);
+    if (!isNew)
+      return it->second;
+    if (img.bytesAt(*vp - pb).empty() && !img.symbolAt(*vp - 2 * pb))
+      return "";
+    std::string k = img.symbolAt(*vp - 2 * pb).value_or("");
+    if (k.empty())
+      if (auto self = rd.ptr(*vp - pb))
+        if (auto name = rd.ptr(*self + pb))
+          k = rd.cstr(*name).value_or("");
+    return it->second = k;
+  };
+  auto isClassKind = [](llvm::StringRef k) {
+    return k.contains("__class_type_info") || k.contains("__si_class_type_info") ||
+           k.contains("__vmi_class_type_info");
+  };
+  // Type infos without a symbol.
+  auto addTypeInfo = [&](uint64_t a) {
+    if (tiName.count(a) || !isClassKind(kindOf(a)))
+      return;
+    auto np = rd.ptr(a + pb);
+    auto mangled = np ? rd.cstr(*np) : std::nullopt;
+    if (!mangled || mangled->empty())
+      return;
+    llvm::StringRef m(*mangled);
+    m.consume_front("*"); // GCC: names to compare by address
+    std::string n = itaniumName(("_ZTI" + m).str(), "typeinfo for ");
+    if (n.empty())
+      return;
+    RttiClass &c = byName[n];
+    if (!c.typeInfo) {
+      c.name = n;
+      c.decorated = m.str();
+      c.typeInfo = a;
+    }
+    tiName[a] = n;
+  };
+  for (const BinaryImage::Segment &sg : img.segments()) {
+    if (sg.executable)
+      continue;
+    for (uint64_t a = (sg.addr + pb - 1) & ~uint64_t(pb - 1);
+         a + 2 * pb <= sg.addr + sg.bytes.size(); a += pb)
+      addTypeInfo(a);
+  }
   // Bases: the type info's vptr points into the vtable of its kind.
   for (auto &[n, c] : byName) {
-    auto vp = rd.ptr(c.typeInfo);
-    if (!vp)
-      continue;
-    std::string kind = img.symbolAt(*vp - 2 * pb).value_or("");
+    std::string kind = kindOf(c.typeInfo);
     if (kind.find("__si_class_type_info") != std::string::npos) {
       if (auto b = rd.ptr(c.typeInfo + 2 * pb); b && tiName.count(*b))
         c.bases.push_back({tiName[*b], 0, -1, 0});
@@ -280,6 +332,18 @@ void itanium(const BinaryImage &img, std::vector<RttiClass> &out) {
       }
     }
   }
+  // The functions from `v.addr` on.
+  auto readSlots = [&](RttiVtable &v) {
+    for (unsigned i = 0; i < 4096; ++i) {
+      const uint64_t at = v.addr + uint64_t(i) * pb;
+      auto f = rd.ptr(at);
+      if (f && img.importedSlotAt(at))
+        f = 0;
+      else if (!f || !rd.code(*f))
+        break;
+      v.slots.push_back(*f);
+    }
+  };
   // Vtables: groups of { offset to top, typeinfo, functions... }.
   for (auto &[addr, sym] : img.symbolList()) {
     llvm::StringRef s(sym);
@@ -311,12 +375,7 @@ void itanium(const BinaryImage &img, std::vector<RttiClass> &out) {
       v.addr = p + 2 * pb;
       int64_t off = pb == 8 ? int64_t(*top) : int64_t(int32_t(*top));
       v.offset = uint32_t(-off);
-      for (unsigned i = 0; i < 4096; ++i) {
-        auto f = rd.ptr(v.addr + uint64_t(i) * pb);
-        if (!f || !rd.code(*f))
-          break;
-        v.slots.push_back(*f);
-      }
+      readSlots(v);
       if (v.offset)
         for (const RttiBase &b : c.bases)
           if (!b.isVirtual() && uint32_t(b.mdisp) == v.offset)
@@ -327,6 +386,38 @@ void itanium(const BinaryImage &img, std::vector<RttiClass> &out) {
       c.vtables.push_back(std::move(v));
     }
   }
+  // Without symbols: { offset to top (0 or less), type info, functions }.
+  std::map<uint64_t, RttiClass *> bare;
+  for (auto &[a, n] : tiName)
+    if (RttiClass &c = byName[n]; c.vtables.empty())
+      bare[a] = &c;
+  if (!bare.empty())
+    for (const BinaryImage::Segment &sg : img.segments()) {
+      if (sg.executable)
+        continue;
+      for (uint64_t a = (sg.addr + pb - 1) & ~uint64_t(pb - 1);
+           a + 3 * pb <= sg.addr + sg.bytes.size(); a += pb) {
+        auto t = rd.ptr(a + pb);
+        auto it = t ? bare.find(*t) : bare.end();
+        if (it == bare.end())
+          continue;
+        const uint64_t raw = rd.ptr(a).value_or(1);
+        const int64_t top = pb == 8 ? int64_t(raw) : int64_t(int32_t(raw));
+        if (top > 0 || top < -(int64_t(1) << 24) || top % int(pb) || img.dataImports().count(a))
+          continue;
+        RttiVtable v;
+        v.addr = a + 2 * pb;
+        v.offset = uint32_t(-top);
+        readSlots(v);
+        if (v.slots.empty() || llvm::all_of(v.slots, [](uint64_t f) { return !f; }))
+          continue;
+        if (v.offset)
+          for (const RttiBase &b : it->second->bases)
+            if (!b.isVirtual() && uint32_t(b.mdisp) == v.offset)
+              v.forBase = b.name;
+        it->second->vtables.push_back(std::move(v));
+      }
+    }
   for (auto &[n, c] : byName)
     if (c.typeInfo || !c.vtables.empty())
       out.push_back(std::move(c));
@@ -379,9 +470,57 @@ RttiInfo service::buildRttiInfo(const BinaryImage &image) {
       if (v.locator)
         r.labels.emplace(v.locator, c.name + "::RTTI_Complete_Object_Locator" +
                                         (v.offset ? "_" + std::to_string(v.offset) : ""));
+      r.tableAt.emplace(v.addr, std::make_pair(ci, vi));
       for (unsigned i = 0; i < v.slots.size(); ++i)
-        r.slotsOf[v.slots[i]].push_back({ci, vi, i});
+        if (v.slots[i])
+          r.slotsOf[v.slots[i]].push_back({ci, vi, i});
     }
+  }
+  // Bases of bases (Itanium type infos give the direct ones only).
+  {
+    std::set<std::string> several;
+    for (size_t ci = 0; ci < r.classes.size(); ++ci)
+      if (!r.byName.emplace(r.classes[ci].name, ci).second)
+        several.insert(r.classes[ci].name);
+    for (const std::string &n : several)
+      r.byName.erase(n);
+  }
+  r.ancestors.resize(r.classes.size());
+  r.derived.resize(r.classes.size());
+  for (size_t ci = 0; ci < r.classes.size(); ++ci) {
+    std::vector<RttiInfo::Ancestor> work{{ci, 0u}};
+    std::set<std::pair<size_t, std::optional<uint32_t>>> seen;
+    while (!work.empty() && seen.size() < 4096) {
+      RttiInfo::Ancestor at = work.back();
+      work.pop_back();
+      // (MSVC lists all of them with their offsets in the whole object.)
+      if (image.isPE() && at.cls != ci)
+        continue;
+      for (const RttiBase &b : r.classes[at.cls].bases) {
+        auto bi = r.byName.find(b.name);
+        if (bi == r.byName.end() || bi->second == ci)
+          continue;
+        std::optional<uint32_t> off;
+        if (at.offset && !b.isVirtual())
+          off = *at.offset + uint32_t(b.mdisp);
+        if (!seen.insert({bi->second, off}).second)
+          continue;
+        r.ancestors[ci].push_back({bi->second, off});
+        work.push_back({bi->second, off});
+      }
+    }
+    std::set<size_t> bases;
+    for (const RttiInfo::Ancestor &a : r.ancestors[ci])
+      bases.insert(a.cls);
+    for (size_t b : bases)
+      r.derived[b].push_back(ci);
+  }
+  for (auto &[fn, slots] : r.slotsOf) {
+    std::string n = image.symbolAt(fn).value_or("");
+    if (auto t = image.importThunks().find(fn); t != image.importThunks().end())
+      n = t->second;
+    if (n.find("_purecall") != std::string::npos || n.find("__cxa_pure_virtual") != std::string::npos)
+      r.pureStubs.insert(fn);
   }
   // Placeholder names: the most basic class holding the method, when every
   // other holder derives from it; its slot there (the primary table first).
@@ -393,20 +532,16 @@ RttiInfo service::buildRttiInfo(const BinaryImage &image) {
         continue;
       }
       const RttiClass &c = r.classes[s.cls], &b = r.classes[best->cls];
-      if (c.bases.size() < b.bases.size() ||
+      if (r.ancestors[s.cls].size() < r.ancestors[best->cls].size() ||
           (s.cls == best->cls && c.vtables[s.vtable].offset < b.vtables[best->vtable].offset))
         best = &s;
     }
     const RttiClass &intro = r.classes[best->cls];
     bool family = true;
     for (const RttiInfo::Slot &s : slots) {
-      const RttiClass &c = r.classes[s.cls];
       if (s.cls == best->cls)
         continue;
-      bool derives = false;
-      for (const RttiBase &b : c.bases)
-        derives |= b.name == intro.name;
-      if (!derives) {
+      if (!r.isA(s.cls, best->cls)) {
         family = false;
         break;
       }
@@ -420,4 +555,77 @@ RttiInfo service::buildRttiInfo(const BinaryImage &image) {
     }
   }
   return r;
+}
+
+std::shared_ptr<const RttiInfo> service::rttiInfo(const BinaryImage &image) {
+  return image.analysis<RttiInfo>(
+      [&] { return std::make_shared<RttiInfo>(buildRttiInfo(image)); });
+}
+
+std::optional<size_t> RttiInfo::find(llvm::StringRef name) const {
+  auto it = byName.find(name.str());
+  return it == byName.end() ? std::nullopt : std::optional<size_t>(it->second);
+}
+
+bool RttiInfo::isA(size_t cls, size_t base) const {
+  return cls == base ||
+         llvm::any_of(ancestors[cls], [&](const Ancestor &a) { return a.cls == base; });
+}
+
+bool RttiInfo::polymorphic(size_t cls) const {
+  return llvm::any_of(classes[cls].vtables, [](const RttiVtable &v) { return v.offset == 0; });
+}
+
+std::optional<size_t> RttiInfo::classOfMethod(uint64_t fn) const {
+  auto it = slotsOf.find(fn);
+  if (it == slotsOf.end() || pureStubs.count(fn))
+    return std::nullopt;
+  std::optional<size_t> best;
+  for (const Slot &s : it->second) {
+    const RttiVtable &t = classes[s.cls].vtables[s.vtable];
+    size_t c = s.cls;
+    if (t.offset) {
+      auto b = find(t.forBase);
+      if (!b)
+        return std::nullopt; // a subobject of an unknown base
+      c = *b;
+    }
+    if (!best || ancestors[c].size() < ancestors[*best].size())
+      best = c;
+  }
+  // One function in unrelated classes (identical code folded) has no class.
+  for (const Slot &s : it->second)
+    if (!isA(s.cls, *best))
+      return std::nullopt;
+  return best;
+}
+
+std::vector<uint64_t> RttiInfo::targets(size_t cls, uint32_t offset, unsigned slot,
+                                        bool exact) const {
+  std::vector<uint64_t> out;
+  auto add = [&](size_t c, uint32_t off) {
+    bool any = false;
+    for (const RttiVtable &v : classes[c].vtables) {
+      if (v.offset != off)
+        continue;
+      if (slot >= v.slots.size())
+        return false;
+      any = true;
+      if (uint64_t f = v.slots[slot]; f && !pureStubs.count(f) && !llvm::is_contained(out, f))
+        out.push_back(f);
+    }
+    return any;
+  };
+  // An abstract class's own table is not always there.
+  if (!add(cls, offset) && (exact || !classes[cls].vtables.empty()))
+    return {};
+  if (!exact)
+    for (size_t d : derived[cls])
+      for (const Ancestor &a : ancestors[d])
+        if (a.cls == cls && (!a.offset || !add(d, *a.offset + offset))) {
+          // (a derived class without a table is abstract as well)
+          if (!a.offset || !classes[d].vtables.empty())
+            return {};
+        }
+  return out;
 }

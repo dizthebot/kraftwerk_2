@@ -32,3 +32,13 @@
 # RUN: kraftwerk-server %t.rax.so --tool=lift --tool-args='{"addr":"scratch_rax","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=RAX
 # RAX: scratch_rax(uint64_t rdi, uint64_t rsi) {
 # RAX: = sink(rdi, 5);
+
+# Parameters passed on unchanged leave no trace in the caller: the other calls
+# of the callee show that it takes two (it was printed as `pair_sink()`).
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"passed_on","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PASSED
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"passed_on","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=PASSED
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"passed_lonely","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LONELY
+# PASSED: passed_on(uint64_t [[P:[a-z0-9]+]], uint64_t [[N:[a-z0-9]+]]) {
+# PASSED: = pair_sink([[P]], [[N]]);
+# LONELY: passed_lonely() {
+# LONELY: = lonely();

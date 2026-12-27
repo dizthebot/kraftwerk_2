@@ -38,4 +38,4 @@
 # Callers pass each position's own register.
 # RUN: kraftwerk-server %t/w.exe --tool=lift --tool-args='{"addr":"0x140001090","view":"c"}' | FileCheck %s --check-prefix=WMAIN
 # WMAIN: uint64_t sub_140001090() {
-# WMAIN-NEXT: sub_140001000(1, (unsigned __int128)0x4004000000000000);
+# WMAIN-NEXT: sub_140001000(1, 2.5);

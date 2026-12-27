@@ -1,0 +1,85 @@
+# RISC-V (LP64D): results in fa0:fa1, a0 and fa0, a0:a1; see return-fp.test.
+# REQUIRES: riscv, riscv-cross
+
+# RUN: %clang --target=riscv64-linux-gnu -march=rv64gc -mabi=lp64d -O2 -fPIC -shared -nostdlib -fno-exceptions -fno-rtti -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_fp.cpp -o %t.rv.so
+
+# Two doubles.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"polar","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=POLAR
+# POLAR: C signature: {double, double} polar(
+# POLAR: struct f64x2 { double f0; double f1; };
+# POLAR: struct f64x2 polar(double
+# POLAR: return (struct f64x2){
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"load2","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=LOAD2
+# LOAD2: return (struct f64x2){*(double *)({{[a-z0-9]+}} + 0x10), *(double *)({{[a-z0-9]+}} + 0x18)};
+
+# Callers, of a function in the image and of an unknown one.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"use_dd","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=USE
+# USE: struct f64x2 ret = polar({{[a-z0-9]+}}, 3.0);
+# USE-NOT: _after
+# USE: ret.f0 + ret.f1
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"use_ext","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=EXT
+# EXT: double use_ext(
+# EXT: struct f64x2 ret = ext_dd(
+# EXT: ret.f0 * ret.f1
+
+# Handed on by a tail call.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"forward","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=FWD
+# FWD: struct f64x2 forward({{[a-z0-9_ ]+}}) {
+# FWD: struct f64x2 ret = polar({{[a-z0-9]+}}, 2.0);
+# FWD: return ret;
+
+# A double next to a scratch value or a leftover in the integer register.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"scratch","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=SCRATCH
+# SCRATCH: double scratch(uint64_t {{[a-z0-9]+}}) {
+# SCRATCH: * 0.5
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"loaded","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=LOADED
+# LOADED: double loaded(uint64_t [[P:[a-z0-9]+]]) {
+# LOADED-NEXT: return *(double *)([[P]] + 8);
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"leftover","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=LEFT
+# LEFT: double leftover(
+# LEFT: return 2.5;
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"viaint","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=VIAINT
+# VIAINT: double viaint(
+# VIAINT: return f64_bits({{[a-z0-9]+}} & 0x7fffffffffffffff);
+
+# An integer result with vector registers as scratch, and no result.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"only_int","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=ONLYINT
+# ONLYINT: uint64_t only_int(
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"nothing","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=NOTHING
+# NOTHING: void nothing(
+
+# An integer and a double: a register of each kind.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"dl","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=DL
+# DL: C signature: {i64, double} dl(
+# DL: struct u64_f64 { uint64_t f0; double f1; };
+# DL: return (struct u64_f64){{[{(]}}
+
+# The integer is the index of the loop as well.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"parse","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=PARSE
+# PARSE: struct u64_f64 parse(
+# PARSE: return (struct u64_f64){t
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"use_ld","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=USELD
+# USELD: struct u64_f64 ret = parse(
+# USELD: = ret.f0;
+# USELD: return ret.f1;
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"use_ext_ld","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=EXTLD
+# EXTLD: struct u64_f64 ret = ext_ld(
+# EXTLD: ret.f1
+# EXTLD: ret.f0
+
+# Two integers.
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"ll","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=LL
+# LL: unsigned __int128 ll(
+
+# RUN: kraftwerk-server %t.rv.so --tool=lift --tool-args='{"addr":"use_ll","abi":"lp64d","view":"c"}' | FileCheck %s --check-prefix=USELL
+# USELL: unsigned __int128 ret = ll(
+# USELL-NOT: _after
+# USELL: ret >> 64

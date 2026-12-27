@@ -69,6 +69,9 @@ struct LiftRequest {
   /// calls their real argument count; unknown callees keep all argument
   /// registers.
   SummaryLookup callees;
+  /// Makes `callees` know the functions given (a virtual call's targets,
+  /// found only while lifting). Empty: what it knows is all there is.
+  std::function<void(const std::vector<uint64_t> &)> summarize;
   /// Names for call targets in the C view (user names); empty: symbols.
   std::function<std::string(uint64_t)> nameOf;
   /// C++ (RTTI): in the method at `method`, the function a virtual call on

@@ -504,6 +504,17 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
     Session *sp = &ctx.session;
     x86::Convention c = *conv;
     req.callees = [sp, c](uint64_t t) { return sp->summary(c, t); };
+    req.summarize = [sp, c, snap = req.snapshot, cancel = ctx.cancel](const std::vector<uint64_t> &fns) {
+      if (cancel && cancel->load())
+        return;
+      AnalysisOptions ao;
+      ao.convention = c;
+      ao.roots = fns;
+      ao.depth = 1;
+      ao.snapshot = snap;
+      AnalysisProgress prog;
+      runAnalysis(*sp, ao, prog);
+    };
   }
   LiftResult r = runLift(*ctx.session.image(), req);
   if (r.ok && !r.resolvedGlobals.empty())
@@ -2067,6 +2078,12 @@ std::vector<Tool> makeTools() {
                             std::to_string(v.slots.size()) + " slots\n";
                      if (slots)
                        for (size_t i = 0; i < v.slots.size(); ++i)
+                         if (!v.slots[i]) { // pure virtual, or inherited from there
+                           const auto &imps = ctx.session.image()->dataImports();
+                           auto imp = imps.find(v.addr + i * ctx.session.image()->pointerBytes());
+                           out += "    [" + std::to_string(i) + "] import " +
+                                  (imp != imps.end() ? llvm::demangle(imp->second) : "?") + "\n";
+                         } else
                          out += "    [" + std::to_string(i) + "] " + hex(v.slots[i]) + " " +
                                 llvm::demangle(ctx.session.displayName(v.slots[i])) + "\n";
                    }

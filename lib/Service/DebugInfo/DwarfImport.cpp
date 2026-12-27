@@ -876,7 +876,13 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
         if (!n)
           continue;
         imp.symbols.push_back({lo, hi - lo, n, true});
-        if (image.isExecutable(lo)) {
+        // (A thunk that adjusts `this` has no parameters there: its mangled
+        // name tells.)
+        const StringRef linkage = n;
+        const bool thunk = d.find(dwarf::DW_AT_artificial) &&
+                           (linkage.starts_with("_ZTh") || linkage.starts_with("_ZTv") ||
+                            linkage.starts_with("_ZTc"));
+        if (image.isExecutable(lo) && !thunk) {
           const char *shortName = d.getShortName();
           sink.addApplied("func:" + utohexstr(lo, /*LowerCase=*/true),
                           json::Object{{"func", types.prototype(d, shortName ? shortName : n)}});

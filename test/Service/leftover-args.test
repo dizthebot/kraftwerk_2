@@ -17,7 +17,8 @@
 
 # A floating-point result that is one: the callee is known to take it.
 # RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_passed","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FP
-# FP: [[R:[a-z0-9_]+]] = unknown();
+# (Nothing sets unknown's arguments here: the other calls show it takes two.)
+# FP: [[R:[a-z0-9_]+]] = unknown(x0, x1);
 # FP-NEXT: takes_double(buf_10, [[R]]);
 
 # Or the code computes with it.
