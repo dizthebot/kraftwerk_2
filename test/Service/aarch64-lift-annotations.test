@@ -1,0 +1,38 @@
+# Lift-quality ergonomics on AArch64:
+#  - the IR view's source triple reflects the real architecture (not x86_64);
+#  - with_asm interleaves the source disassembly above each IR block;
+#  - a struct-field load is annotated with its byte offset (; +0x28);
+#  - a load from a resolved global shows the real symbol (; @gtable+0x10)
+#    instead of only the address-derived g_<addr> name;
+#  - lift emits a machine-readable "; kraftwerk-stats: {json}" footer;
+#  - the info tool reports the image format/arch/entry and function count;
+#  - the default IR view (no with_asm) carries none of these annotations.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/aarch64/lift_annotations.c -o %t
+
+# with_asm annotated view of the struct-field load.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"pick","abi":"aapcs64","view":"llvm_o2","with_asm":true}' | FileCheck %s --check-prefix=PICK
+# PICK: target triple = "aarch64-unknown-linux-gnu"
+# PICK: ; {{[0-9A-Fa-f]+}}: ldr x0, [x0, #40]
+# PICK: load i64, ptr {{.*}} ; +0x28
+# PICK: ; kraftwerk-stats: {{.*}}"unresolved":0
+
+# A resolved global reference names the symbol and its offset.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"gread","abi":"aapcs64","view":"llvm_o2","with_asm":true}' | FileCheck %s --check-prefix=GREAD
+# GREAD: load i64, ptr {{.*}} ; @gtable+0x10
+
+# The default view (no with_asm) stays clean: no asm interleave, no hints.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"pick","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=PLAIN
+# PLAIN: target triple = "aarch64-unknown-linux-gnu"
+# PLAIN-NOT: ; +0x
+# PLAIN-NOT: {{: ldr }}
+
+# The info tool.
+# RUN: kraftwerk-server %t --tool=info --tool-args='{}' | FileCheck %s --check-prefix=INFO
+# INFO: format:{{ *}}ELF/other
+# INFO: arch:{{ *}}aarch64
+# INFO: functions:{{ *}}2
+
+# search_strings accepts the 'query' alias for 'pattern'.
+# RUN: kraftwerk-server %t --tool=search_strings --tool-args='{}' 2>&1 | FileCheck %s --check-prefix=STR
+# STR: alias 'query'

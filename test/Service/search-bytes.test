@@ -36,4 +36,4 @@
 #
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_strings --tool-args='{"pattern":""}' | FileCheck %s --check-prefix=EMPTYSTR
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=search_strings --tool-args='{"patern":"foo"}' | FileCheck %s --check-prefix=EMPTYSTR
-# EMPTYSTR: error: pattern is required (got empty)
+# EMPTYSTR: error: a regular expression is required (got empty)

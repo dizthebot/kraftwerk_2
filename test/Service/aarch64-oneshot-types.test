@@ -1,0 +1,12 @@
+# One-shot typed lift: the lift tool's `types` argument applies types
+# (apply_type) and lifts in a single call. Applying a prototype that types the
+# pointer parameter names the struct field in the pseudo C, with no separate
+# apply_type round-trip.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/aarch64/typed_oneshot.c -o %t
+
+# Baseline: without types, the field reads as a raw dereference, not t->f.
+# RUN: kraftwerk-server %t --project-dir=%t.proj --tool=define_types --tool-args='{"text":"struct thing { unsigned long a,b,c,d,e,f; };"}'
+# RUN: kraftwerk-server %t --project-dir=%t.proj --tool=lift --tool-args='{"addr":"pick","abi":"aapcs64","view":"c","types":{"pick":"unsigned long pick(struct thing *t)"}}' | FileCheck %s --check-prefix=TY
+# TY: unsigned long pick(struct thing *t)
+# TY: return t->f;

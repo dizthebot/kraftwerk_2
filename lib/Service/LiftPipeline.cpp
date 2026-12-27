@@ -331,25 +331,112 @@ void optimizeModule(llvm::Module &m, llvm::TargetMachine &tm, unsigned level,
 /// can be split into lines and addresses afterwards.
 class LineMarker : public llvm::AssemblyAnnotationWriter {
 public:
-  LineMarker(const llvm::DenseMap<const llvm::Instruction *, uint64_t> &m)
-      : map(m) {}
+  LineMarker(const llvm::DenseMap<const llvm::Instruction *, uint64_t> &m,
+             const BinaryImage *image, bool withAsm)
+      : map(m), image(image), withAsm(withAsm && image) {}
+
+  // `with_asm`: before the first IR op of each source address, print the
+  // disassembled source instruction as a comment.
+  void emitInstructionAnnot(const llvm::Instruction *i,
+                            llvm::formatted_raw_ostream &os) override {
+    if (!withAsm)
+      return;
+    auto it = map.find(i);
+    if (it == map.end())
+      return;
+    if (it->second == lastAsm)
+      return;
+    lastAsm = it->second;
+    Insn in = dis.decode(*image, it->second);
+    os << "; " << llvm::utohexstr(it->second) << ": " << in.text << "\n";
+  }
+
   void printInfoComment(const llvm::Value &v,
                         llvm::formatted_raw_ostream &os) override {
     auto *i = llvm::dyn_cast<llvm::Instruction>(&v);
     if (!i)
       return;
+    // `with_asm`: a struct-offset / resolved-global hint on memory ops, so an
+    // offset reads as `+0x28` and a global load as `@sym+0x48`.
+    if (withAsm)
+      if (std::string hint = memHint(i); !hint.empty())
+        os << "  ; " << hint;
+    // Address marker (always on); printLLVM strips it into lineAddrs.
     auto it = map.find(i);
     if (it != map.end())
       os << '\x01' << llvm::utohexstr(it->second);
   }
 
 private:
+  // For a load/store whose address is base+constant, describe it: `@sym+0xNN`
+  // when it resolves to a symbol, else `+0xNN` (a struct-field offset).
+  std::string memHint(const llvm::Instruction *i) const {
+    const llvm::Value *ptr = nullptr;
+    if (auto *l = llvm::dyn_cast<llvm::LoadInst>(i))
+      ptr = l->getPointerOperand();
+    else if (auto *s = llvm::dyn_cast<llvm::StoreInst>(i))
+      ptr = s->getPointerOperand();
+    else
+      return {};
+    // A resolved global the pipeline could only name after its address
+    // (g_<addr>): recover the real symbol (@sym+0xNN) from the symbol table.
+    if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(ptr))
+      if (gv->getName().starts_with("g_"))
+        if (std::optional<uint64_t> a = globalAddr(gv))
+          return symHint(*a);
+    if (auto *i2p = llvm::dyn_cast<llvm::IntToPtrInst>(ptr))
+      return addrHint(i2p->getOperand(0));
+    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr))
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr)
+        return addrHint(ce->getOperand(0));
+    return {};
+  }
+
+  // The source address recorded on a resolved-global variable, if any.
+  static std::optional<uint64_t> globalAddr(const llvm::GlobalVariable *gv) {
+    if (auto *md = gv->getMetadata("kraftwerk.data_addr");
+        md && md->getNumOperands() == 1)
+      if (auto *cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0)))
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue()))
+          return k->getZExtValue();
+    return std::nullopt;
+  }
+
+  std::string addrHint(const llvm::Value *addr) const {
+    if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(addr))
+      return symHint(c->getZExtValue());
+    if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(addr))
+      if (add->getOpcode() == llvm::Instruction::Add)
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+          uint64_t off = c->getZExtValue();
+          if (auto *b = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(0)))
+            if (std::string s = symHint(b->getZExtValue() + off); !s.empty())
+              return s;
+          return "+0x" + llvm::utohexstr(off);
+        }
+    return {};
+  }
+
+  std::string symHint(uint64_t a) const {
+    if (!image)
+      return {};
+    if (auto s = image->symbolContaining(a))
+      return s->second ? "@" + s->first + "+0x" + llvm::utohexstr(s->second)
+                       : "@" + s->first;
+    return {};
+  }
+
   const llvm::DenseMap<const llvm::Instruction *, uint64_t> &map;
+  const BinaryImage *image;
+  bool withAsm;
+  Disassembler dis;
+  uint64_t lastAsm = ~0ull;
 };
 
 /// Prints `m` without debug info; lines carry the address the debug line
 /// encoded (line = addr - base + 1). Strips the debug info from `m`.
-TextView printLLVM(llvm::Module &m, uint64_t base) {
+TextView printLLVM(llvm::Module &m, uint64_t base,
+                   const BinaryImage *image = nullptr, bool withAsm = false) {
   llvm::DenseMap<const llvm::Instruction *, uint64_t> map;
   for (llvm::Function &f : m)
     for (llvm::Instruction &i : llvm::instructions(f))
@@ -362,8 +449,41 @@ TextView printLLVM(llvm::Module &m, uint64_t base) {
     flags->eraseFromParent();
   std::string text;
   llvm::raw_string_ostream os(text);
-  LineMarker marker(map);
+  LineMarker marker(map, image, withAsm);
   m.print(os, &marker);
+  // The module is always built for x86-64 (so the `asm` recompile view works),
+  // but reading the IR for an AArch64/RISC-V/etc. binary, an x86_64 triple is
+  // misleading. Rewrite the header triple/datalayout lines in this text view to
+  // the source architecture (cosmetic; the module itself is untouched).
+  llvm::StringRef srcTriple, srcDL;
+  if (image)
+    switch (image->arch()) {
+    case BinaryImage::Arch::AArch64:
+      srcTriple = "aarch64-unknown-linux-gnu";
+      srcDL = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128";
+      break;
+    case BinaryImage::Arch::ARM:
+      srcTriple = "arm-unknown-linux-gnueabi";
+      srcDL = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
+      break;
+    case BinaryImage::Arch::RISCV64:
+      srcTriple = "riscv64-unknown-linux-gnu";
+      srcDL = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128";
+      break;
+    case BinaryImage::Arch::RISCV32:
+      srcTriple = "riscv32-unknown-linux-gnu";
+      srcDL = "e-m:e-p:32:32-i64:64-n32-S128";
+      break;
+    case BinaryImage::Arch::X86_32:
+      srcTriple = "i386-unknown-linux-gnu";
+      break;
+    case BinaryImage::Arch::BPF:
+      srcTriple = "bpf";
+      srcDL = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128";
+      break;
+    default:
+      break;
+    }
   TextView view;
   view.text = std::string("; ") + kraftwerk::kCopyright + "\n";
   view.lineAddrs.push_back(0);
@@ -379,6 +499,11 @@ TextView printLLVM(llvm::Module &m, uint64_t base) {
     } else {
       s = l.str();
     }
+    if (!srcTriple.empty() && llvm::StringRef(s).starts_with("target triple = "))
+      s = ("target triple = \"" + srcTriple + "\"").str();
+    else if (!srcDL.empty() &&
+             llvm::StringRef(s).starts_with("target datalayout = "))
+      s = ("target datalayout = \"" + srcDL + "\"").str();
     view.text += s;
     view.text += '\n';
     view.lineAddrs.push_back(a);
@@ -6708,7 +6833,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     }
   }
   if (req.wantLLVM)
-    res.llvm = printLLVM(*llmod, base);
+    res.llvm = printLLVM(*llmod, base, &image, req.withAsm);
   if (req.wantAsm && optMod) {
     auto asmMod = llvm::CloneModule(*optMod);
     std::string err;
@@ -6850,7 +6975,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
         res.resolvedGlobals = std::move(pc.resolvedGlobals);
       }
-    res.llvmOpt = printLLVM(*optMod, base);
+    res.llvmOpt = printLLVM(*optMod, base, &image, req.withAsm);
   }
   res.ok = true;
   return finish();

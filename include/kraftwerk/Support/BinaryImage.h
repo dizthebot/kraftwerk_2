@@ -308,6 +308,11 @@ public:
 
   std::optional<uint64_t> symbolAddress(llvm::StringRef name) const;
   std::optional<std::string> symbolAt(uint64_t addr) const;
+  /// The nearest symbol at or below `addr` that lies in the same segment,
+  /// with the offset from it, for rendering a data reference as `sym+0xNN`.
+  /// nullopt if there is no such symbol (e.g. a different segment).
+  std::optional<std::pair<std::string, uint64_t>>
+  symbolContaining(uint64_t addr) const;
   /// Every symbol (address, name), sorted by address.
   const std::vector<std::pair<uint64_t, std::string>> &symbolList() const { return byAddr; }
   uint64_t entryPoint() const { return entry; }

@@ -310,14 +310,35 @@ std::string liftSummary(const LiftResult &r) {
     stubs += d.kind == "stub";
     imports += d.kind == "import";
   }
-  return formatv("; {0} instructions lifted, {1} ops, {2} unresolved jumps, "
-                 "{3} stubs, {4} jumps to imports; resolution: {5} "
-                 "iterations, {6} tables, {7} constant targets, {8} constant "
-                 "branches ({10} proven opaque predicates); {9:f2}s\n",
-                 r.instructions, r.ops, unresolved, stubs, imports,
-                 r.stats.iterations, r.stats.tables, r.stats.constantTargets,
-                 r.stats.foldedBranches, r.seconds, r.stats.provenBranches)
-      .str();
+  // Human-readable line, then a machine-readable one a harness can parse to
+  // gate trust automatically (e.g. skip functions with unresolved>0/opaque>0).
+  std::string human =
+      formatv("; {0} instructions lifted, {1} ops, {2} unresolved jumps, "
+              "{3} stubs, {4} jumps to imports; resolution: {5} "
+              "iterations, {6} tables, {7} constant targets, {8} constant "
+              "branches ({10} proven opaque predicates); {9:f2}s\n",
+              r.instructions, r.ops, unresolved, stubs, imports,
+              r.stats.iterations, r.stats.tables, r.stats.constantTargets,
+              r.stats.foldedBranches, r.seconds, r.stats.provenBranches)
+          .str();
+  json::Object stats{
+      {"instructions", int64_t(r.instructions)},
+      {"ops", int64_t(r.ops)},
+      {"unresolved", int64_t(unresolved)},
+      {"stubs", int64_t(stubs)},
+      {"imports", int64_t(imports)},
+      {"iterations", int64_t(r.stats.iterations)},
+      {"tables", int64_t(r.stats.tables)},
+      {"constant_targets", int64_t(r.stats.constantTargets)},
+      {"constant_branches", int64_t(r.stats.foldedBranches)},
+      {"opaque_predicates", int64_t(r.stats.provenBranches)}};
+  // Deliberately no timing here: the human line above carries it, and this
+  // line is meant to diff identically across runs so a harness can gate on it.
+  std::string machine;
+  llvm::raw_string_ostream ms(machine);
+  ms << "; kraftwerk-stats: " << llvm::formatv("{0}", json::Value(std::move(stats)))
+     << "\n";
+  return human + machine;
 }
 
 LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
@@ -339,6 +360,8 @@ json::Object withLiftDefaults(const ToolContext &ctx, const json::Object &a) {
 }
 
 std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a);
+static std::string applyTypeTarget(ToolContext &ctx, llvm::StringRef target,
+                                   llvm::StringRef decl, llvm::StringRef var);
 
 std::string liftToolText(ToolContext &ctx, const json::Object &given) {
   json::Object a = withLiftDefaults(ctx, given);
@@ -356,6 +379,20 @@ std::string liftToolText(ToolContext &ctx, const json::Object &given) {
 }
 
 std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
+                 // One-shot typing: apply_type + lift in one call. Each entry
+                 // maps an apply_type-style target to a decl; applied before
+                 // the lift (which changes the image state the cache key uses,
+                 // so the typed result is not served from an untyped cache).
+                 if (const json::Object *types = a.getObject("types"))
+                   for (const auto &kv : *types) {
+                     llvm::StringRef decl;
+                     if (auto s = kv.second.getAsString())
+                       decl = *s;
+                     std::string r = applyTypeTarget(ctx, kv.first.str(), decl, "");
+                     if (llvm::StringRef(r).starts_with("error") ||
+                         llvm::StringRef(r).starts_with("unknown"))
+                       throw ToolError{"types[" + kv.first.str() + "]: " + r};
+                   }
                  // Stored lifts (the project database): the same request
                  // on the same image state is not lifted again; renames
                  // update the stored text.
@@ -371,6 +408,7 @@ std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
                      (argBool(a, "devirtualize", false) ? ":devirt" : "") +
                      (snapOpt.has_value() ? (*snapOpt ? ":snap" : ":nosnap") : "") +
                      (argBool(a, "eval_loops", true) ? "" : ":noloops") +
+                     (argBool(a, "with_asm", false) ? ":asm" : "") +
                      (argBool(a, "decls", true) ? "" : ":nodecls") +
                      (argAddr(ctx, a, "end", 0) > addr
                           ? ":end" + hex(argAddr(ctx, a, "end", 0))
@@ -409,6 +447,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
   req.devirtualize = argBool(a, "devirtualize", false);
   req.snapshot = a.getBoolean("snapshot");
   req.mba = argBool(a, "mba", false);
+  req.withAsm = argBool(a, "with_asm", false);
   req.evalLoops = argBool(a, "eval_loops", true);
   req.elideTempDecls = !argBool(a, "decls", true);
   // Region lift: lift only [addr, end). A slice is not a real function, so
@@ -476,8 +515,103 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
 // The tools
 //===----------------------------------------------------------------------===//
 
+// Resolve an apply_type-style `target` (a function name/address, global:,
+// local:FUNC:OFF, func: or var:FUNC:NAME) to its stored key, then apply `decl`
+// (empty removes it) and the variable name `var`. Returns the tool's result
+// message (so apply_type and lift's one-shot `types` share one code path).
+static std::string applyTypeTarget(ToolContext &ctx, llvm::StringRef target,
+                                   llvm::StringRef decl, llvm::StringRef var) {
+  std::string key = target.str();
+  llvm::StringRef tr(target);
+  if (!tr.starts_with("global:") && !tr.starts_with("local:") &&
+      !tr.starts_with("func:") && !tr.starts_with("var:")) {
+    auto addr = ctx.session.addressOf(target.str());
+    if (!addr)
+      return "unknown function '" + target.str() + "'\n";
+    key = "func:" + llvm::utohexstr(*addr, true);
+  } else if (tr.starts_with("global:")) {
+    uint64_t v = 0;
+    llvm::StringRef g = tr.drop_front(7);
+    if (g.consume_front("0x"), g.getAsInteger(16, v))
+      if (auto addr = ctx.session.addressOf(tr.drop_front(7).str()))
+        key = "global:" + llvm::utohexstr(*addr, true);
+  } else if (tr.starts_with("local:")) {
+    auto [f, off] = tr.drop_front(6).split(':');
+    if (auto addr = ctx.session.addressOf(f.str()))
+      key = "local:" + llvm::utohexstr(*addr, true) + ":" + off.str();
+  } else if (tr.starts_with("var:")) {
+    auto [f, varName] = tr.drop_front(4).split(':');
+    auto addr = ctx.session.addressOf(f.str());
+    if (!addr)
+      return "unknown function '" + f.str() + "'\n";
+    if (!varName.starts_with("@")) {
+      std::string text =
+          liftToolText(ctx, json::Object{{"addr", hex(*addr)}, {"view", "c"}});
+      auto keys = parseVarKeys(text);
+      std::string printer = varName.str();
+      for (const auto &[p, n] : resolveVarNames(ctx.session.varNames(*addr), keys))
+        if (n == varName)
+          printer = p;
+      auto k = keys.find(printer);
+      if (k == keys.end())
+        return "error: " + varName.str() + " is not a temporary of " +
+               ctx.session.displayName(*addr) +
+               " (parameters: apply a prototype to the function; stack slots: "
+               "local:FUNC:OFFSET)\n";
+      key = "var:" + llvm::utohexstr(*addr, true) + ":" + k->second;
+    } else {
+      key = "var:" + llvm::utohexstr(*addr, true) + ":" + varName.str();
+    }
+  }
+  std::string err = ctx.session.applyType(key, decl.str(), var.str());
+  if (!err.empty())
+    return "error: " + err + "\n";
+  return std::string(decl.empty() ? "removed " : "applied ") + key + "\n";
+}
+
 std::vector<Tool> makeTools() {
   std::vector<Tool> t;
+
+  t.push_back(
+      {"info",
+       "Status of the loaded image: file format, architecture, entry point, "
+       "image base, segment and function counts. Reports explicitly when no "
+       "image is loaded / the analysis is empty.",
+       schema({}),
+       [](ToolContext &ctx, const json::Object &a) {
+         auto img = ctx.session.image();
+         if (!img)
+           return std::string("no image loaded; the analysis is empty (open a "
+                              "binary first)\n");
+         const char *archName = "unknown";
+         switch (img->arch()) {
+         case BinaryImage::Arch::X86_64: archName = "x86-64"; break;
+         case BinaryImage::Arch::X86_32: archName = "i386"; break;
+         case BinaryImage::Arch::AArch64: archName = "aarch64"; break;
+         case BinaryImage::Arch::ARM: archName = "arm"; break;
+         case BinaryImage::Arch::BPF: archName = "bpf"; break;
+         case BinaryImage::Arch::RISCV64: archName = "riscv64"; break;
+         case BinaryImage::Arch::RISCV32: archName = "riscv32"; break;
+         case BinaryImage::Arch::Unknown: archName = "unknown"; break;
+         }
+         const char *fmt = img->isPE()      ? "PE"
+                           : img->isMachO() ? "Mach-O"
+                                            : "ELF/other";
+         size_t nfuncs = ctx.session.functions().size();
+         std::string out;
+         llvm::raw_string_ostream os(out);
+         os << "path:      " << ctx.session.path() << "\n"
+            << "format:    " << fmt << "\n"
+            << "arch:      " << archName << "\n"
+            << "entry:     " << hex(img->entryPoint()) << "\n"
+            << "base:      " << hex(img->imageBase()) << "\n"
+            << "segments:  " << img->segments().size() << "\n"
+            << "functions: " << nfuncs << "\n";
+         if (nfuncs == 0)
+           os << "note:      no functions discovered yet (run analyze_all, or "
+                 "the image may contain no code)\n";
+         return out;
+       }});
 
   t.push_back({"list_functions",
                "List known functions (address, name, size in bytes, "
@@ -788,17 +922,21 @@ std::vector<Tool> makeTools() {
                "(pass case_sensitive true for exact case); a leading (?i) is "
                "accepted and ignored. min_addr/max_addr restrict the search to "
                "an address range (e.g. one of several copies of an image).",
-               schema({{"pattern", prop("string", "regular expression (LLVM/POSIX extended)")},
+               schema({{"pattern", prop("string", "regular expression (LLVM/POSIX extended); 'query' is accepted as an alias")},
+                       {"query", prop("string", "alias for 'pattern'")},
                        {"case_sensitive", prop("boolean", "match case exactly (default false)")},
                        {"min_addr", prop("string", "only strings at or above this address")},
                        {"max_addr", prop("string", "only strings below this address")},
                        {"limit", prop("integer", "default 50")}},
-                      {"pattern"}),
+                      {}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string pattern = argStr(a, "pattern");
                  if (pattern.empty())
-                   throw ToolError{"pattern is required (got empty); the arg "
-                                   "key is 'pattern', an LLVM/POSIX-extended regex"};
+                   pattern = argStr(a, "query"); // 'query' alias
+                 if (pattern.empty())
+                   throw ToolError{"a regular expression is required (got empty); "
+                                   "the arg key is 'pattern' (or its alias "
+                                   "'query'), an LLVM/POSIX-extended regex"};
                  // A leading inline-flag group (e.g. (?i)) is not supported by
                  // LLVM's regex and is redundant here (case-insensitive by
                  // default); accept and drop it rather than reject the search.
@@ -1184,54 +1322,8 @@ std::vector<Tool> makeTools() {
                      out += k + "  " + v.decl + (v.var.empty() ? "" : "  " + v.var) + "\n";
                    return out.empty() ? std::string("no applied types\n") : out;
                  }
-                 std::string key = target;
-                 llvm::StringRef tr(target);
-                 if (!tr.starts_with("global:") && !tr.starts_with("local:") && !tr.starts_with("func:") &&
-                     !tr.starts_with("var:")) {
-                   auto addr = ctx.session.addressOf(target);
-                   if (!addr)
-                     return "unknown function '" + target + "'\n";
-                   key = "func:" + llvm::utohexstr(*addr, true);
-                 } else if (tr.starts_with("global:")) {
-                   // global:NAME with a symbol or name.
-                   uint64_t v = 0;
-                   llvm::StringRef g = tr.drop_front(7);
-                   if (g.consume_front("0x"), g.getAsInteger(16, v))
-                     if (auto addr = ctx.session.addressOf(tr.drop_front(7).str()))
-                       key = "global:" + llvm::utohexstr(*addr, true);
-                 } else if (tr.starts_with("local:")) {
-                   // local:NAME:OFF with a function name.
-                   auto [f, off] = tr.drop_front(6).split(':');
-                   if (auto addr = ctx.session.addressOf(f.str()))
-                     key = "local:" + llvm::utohexstr(*addr, true) + ":" + off.str();
-                 } else if (tr.starts_with("var:")) {
-                   // var:FUNC:NAME, NAME a pseudo C variable as shown: stored
-                   // under its stable key (survives other lift options).
-                   auto [f, var] = tr.drop_front(4).split(':');
-                   auto addr = ctx.session.addressOf(f.str());
-                   if (!addr)
-                     return "unknown function '" + f.str() + "'\n";
-                   if (!var.starts_with("@")) {
-                     std::string text = liftToolText(ctx, json::Object{{"addr", hex(*addr)}, {"view", "c"}});
-                     auto keys = parseVarKeys(text);
-                     std::string printer = var.str();
-                     for (const auto &[p, n] : resolveVarNames(ctx.session.varNames(*addr), keys))
-                       if (n == var)
-                         printer = p;
-                     auto k = keys.find(printer);
-                     if (k == keys.end())
-                       return "error: " + var.str() + " is not a temporary of " + ctx.session.displayName(*addr) +
-                              " (parameters: apply a prototype to the function; stack slots: local:FUNC:OFFSET)\n";
-                     var = k->second;
-                     key = "var:" + llvm::utohexstr(*addr, true) + ":" + k->second;
-                   } else {
-                     key = "var:" + llvm::utohexstr(*addr, true) + ":" + var.str();
-                   }
-                 }
-                 std::string err = ctx.session.applyType(key, argStr(a, "decl"), argStr(a, "var"));
-                 if (!err.empty())
-                   return "error: " + err + "\n";
-                 return std::string(argStr(a, "decl").empty() ? "removed " : "applied ") + key + "\n";
+                 return applyTypeTarget(ctx, target, argStr(a, "decl"),
+                                        argStr(a, "var"));
                }});
 
   t.push_back({"lookup_prototype",
@@ -2046,6 +2138,8 @@ std::vector<Tool> makeTools() {
                        {"devirtualize", prop("boolean", "evaluate the function through an interpreter it runs over constant bytecode (VM devirtualization; the trace shows as vm.insn in the mach view)")},
                        {"snapshot", prop("boolean", "treat the binary as a memory snapshot: fold loads from writable data sections (.data) when unwritten by the function")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
+                       {"with_asm", prop("boolean", "views llvm/llvm_o2: interleave the source disassembly as a comment above each IR block, and annotate loads/stores with their struct offset (`; +0x28`) and any resolved global (`; @sym+0x48`), so the IR can be eyeballed against a known layout without a separate disassemble (default false)")},
+                       {"types", prop("object", "apply types then lift, in one call (apply_type + lift): an object mapping an apply_type-style target to a C decl, e.g. {\"check\":\"int check(const char *key, unsigned n)\", \"local:check:0x68\":\"struct ctx\", \"var:check:t3\":\"struct item *\"}. Record types name the object's fields in the pseudo C. Persists like apply_type")},
                        {"self_contained", prop("boolean", "view c: the platform types the code uses (definitions, constants, function declarations) instead of #include lines")},
                        {"decls", prop("boolean", "view c: declare the function's temporaries (default true); false drops the declaration block (thousands of lines in a huge function) for a count, so the text no longer compiles but starts at the logic")},
                        {"end", prop("string", "region lift: lift only the slice [addr, end) of a large function, stubbing targets outside it (a continue-at-address jump); not a real function, so the state ABI is used, not a C signature")},

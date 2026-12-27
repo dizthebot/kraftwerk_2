@@ -95,6 +95,10 @@ struct LiftRequest {
   /// Resolution never follows jumps to these (x86::ResolveOptions).
   std::shared_ptr<const std::set<uint64_t>> stopTargets;
   bool wantLLVM = true, wantLLVMOpt = true, wantAsm = true;
+  /// Interleave the source instruction (disassembly) as a comment above each
+  /// IR block in the llvm/llvm_o2 views (lift with_asm), and annotate loads/
+  /// stores with their struct offset and resolved-global symbol.
+  bool withAsm = false;
   unsigned llvmOptLevel = 2;
   const std::atomic<bool> *cancel = nullptr;
 };

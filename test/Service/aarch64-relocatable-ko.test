@@ -1,0 +1,27 @@
+# Relocatable AArch64 objects (kernel modules, .ko): their sh_addr==0 sections
+# are laid out at synthetic VAs and the static RELA relocations are applied, so
+#  - a bl to an undefined extern resolves to a named stub (the symbol), not an
+#    unresolved self-reference;
+#  - an adrp+add page/lo12 pair to a defined global resolves to that global.
+# REQUIRES: aarch64-cross
+# RUN: clang --target=aarch64-linux-gnu -c %S/../Inputs/aarch64/ko_reloc.s -o %t.o
+
+# The image loads as aarch64 with the module's two functions plus the synthetic
+# extern stub.
+# RUN: kraftwerk-server %t.o --tool=info --tool-args='{}' | FileCheck %s --check-prefix=INFO
+# INFO: arch:{{ *}}aarch64
+
+# The CALL26 branch now points at the named extern stub.
+# RUN: kraftwerk-server %t.o --tool=disassemble --tool-args='{"addr":"modfn","count":8}' | FileCheck %s --check-prefix=DIS
+# DIS: bl {{.*}} ; __kmalloc
+
+# Lifting the function renders the call as the symbol, with nothing unresolved.
+# RUN: kraftwerk-server %t.o --tool=lift --tool-args='{"addr":"modfn","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=CALL
+# CALL-NOT: __kraftwerk_call
+# CALL: __kmalloc(
+# CALL: ; {{.*}}0 unresolved jumps
+
+# The adrp+add data reference resolves to the defined global.
+# RUN: kraftwerk-server %t.o --tool=lift --tool-args='{"addr":"readg","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=DATA
+# DATA: @gvar = external global
+# DATA: load i64, ptr @gvar

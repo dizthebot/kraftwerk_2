@@ -1257,6 +1257,11 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
   uint64_t bpfNextVA = 0x10000;
   if (img.archKind == Arch::BPF && obj->isRelocatableObject())
     bpfReloc = true;
+  // AArch64 kernel modules (.ko) are relocatable ELFs (ET_REL) too: lay their
+  // sh_addr==0 sections out at synthetic VAs just like eBPF, then apply the
+  // static relocations below so bl/adrp targets and data pointers resolve.
+  bool a64Reloc = img.archKind == Arch::AArch64 && obj->isRelocatableObject();
+  bool synthReloc = bpfReloc || a64Reloc;
 
   // Sections give precise contents and are present in all three formats.
   // Only allocated sections with an address are mapped (plus synthetic VAs for
@@ -1287,9 +1292,10 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
       if (!(ELFSectionRef(sec).getFlags() & ELF::SHF_ALLOC))
         continue;
     }
-    if (sec.getAddress() == 0 && !bpfReloc) {
-      // A relocatable object's sections are unplaced (sh_addr 0); eBPF gets
-      // synthetic VAs below. But a non-relocatable ELF (ET_EXEC/ET_DYN) can
+    if (sec.getAddress() == 0 && !synthReloc) {
+      // A relocatable object's sections are unplaced (sh_addr 0); eBPF and
+      // AArch64 .ko get synthetic VAs below. But a non-relocatable ELF
+      // (ET_EXEC/ET_DYN) can
       // legitimately link allocated content at virtual address 0 -- PIE
       // binaries and firmware/trustlets (a QSEE keymaster trustlet puts its
       // whole code segment at VA 0). Keep it, so the code is mapped,
@@ -1300,7 +1306,7 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
     }
     Segment seg;
     addSection(seg, sec);
-    if (bpfReloc && sec.getAddress() == 0) {
+    if (synthReloc && sec.getAddress() == 0) {
       seg.addr = bpfNextVA;
       bpfSecBase[sec.getIndex()] = seg.addr;
       bpfNextVA = (bpfNextVA + mappedSize + 0xfff) & ~uint64_t(0xfff);
@@ -1391,7 +1397,7 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
       consumeError(rawAddr.takeError());
       return std::nullopt;
     }
-    if (!bpfReloc)
+    if (!synthReloc)
       return *rawAddr ? std::optional<uint64_t>(*rawAddr) : std::nullopt;
     auto sec = sym.getSection();
     if (!sec) {
@@ -1709,10 +1715,196 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
         }
       }
     }
-    // GOT slots written by the dynamic linker (JUMP_SLOT, GLOB_DAT).
+    if (a64Reloc) {
+      // Undefined externs a branch targets (e.g. __kmalloc) get a one-
+      // instruction `ret` stub at a synthetic VA and a name, so the call reads
+      // as the symbol instead of an unresolved self-reference.
+      std::map<std::string, uint64_t> stub;
+      auto externStub = [&](llvm::StringRef name) -> uint64_t {
+        auto it = stub.find(name.str());
+        if (it != stub.end())
+          return it->second;
+        uint64_t va = bpfNextVA;
+        bpfNextVA += 4;
+        stub.emplace(name.str(), va);
+        return va;
+      };
+      auto relocTarget = [&](const SymbolRef &s) -> std::optional<uint64_t> {
+        if (auto va = symVA(s))
+          return va;
+        auto nm = s.getName();
+        if (!nm || nm->empty()) {
+          if (!nm)
+            consumeError(nm.takeError());
+          return std::nullopt;
+        }
+        return externStub(*nm);
+      };
+      // Pass 1: reserve a stub for every branch to an undefined extern.
+      for (const SectionRef &sec : obj->sections()) {
+        auto tgt = sec.getRelocatedSection();
+        if (!tgt) {
+          consumeError(tgt.takeError());
+          continue;
+        }
+        if (*tgt == obj->section_end() ||
+            bpfSecBase.find((*tgt)->getIndex()) == bpfSecBase.end())
+          continue;
+        for (const RelocationRef &r : sec.relocations()) {
+          uint64_t type = r.getType();
+          if (type != ELF::R_AARCH64_CALL26 && type != ELF::R_AARCH64_JUMP26)
+            continue;
+          auto sym = r.getSymbol();
+          if (sym == obj->symbol_end() || symVA(*sym))
+            continue;
+          if (auto nm = sym->getName(); nm && !nm->empty())
+            externStub(*nm);
+          else if (!nm)
+            consumeError(nm.takeError());
+        }
+      }
+      if (!stub.empty()) {
+        uint64_t base = UINT64_MAX, top = 0;
+        for (auto &kv : stub) {
+          base = std::min(base, kv.second);
+          top = std::max(top, kv.second + 4);
+        }
+        Segment plt;
+        plt.addr = base;
+        plt.name = ".plt.synth";
+        plt.readable = true;
+        plt.executable = true;
+        plt.writable = false;
+        plt.bytes.assign(top - base, 0);
+        for (auto &kv : stub) {
+          support::endian::write32le(plt.bytes.data() + (kv.second - base),
+                                     0xD65F03C0u); // ret
+          img.symbols.try_emplace(kv.first, kv.second);
+          img.byAddr.push_back({kv.second, kv.first});
+          img.funcs.push_back(kv.second);
+          img.thunks[kv.second] = kv.first;
+        }
+        img.segs.push_back(std::move(plt));
+        std::sort(img.segs.begin(), img.segs.end(),
+                  [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
+        bpfNextVA = (bpfNextVA + 0xfff) & ~uint64_t(0xfff);
+      }
+      // Pass 2: apply the static RELA relocations into the mapped sections.
+      for (const SectionRef &sec : obj->sections()) {
+        auto tgt = sec.getRelocatedSection();
+        if (!tgt) {
+          consumeError(tgt.takeError());
+          continue;
+        }
+        if (*tgt == obj->section_end())
+          continue;
+        auto baseIt = bpfSecBase.find((*tgt)->getIndex());
+        if (baseIt == bpfSecBase.end())
+          continue;
+        uint64_t secVA = baseIt->second;
+        for (const RelocationRef &r : sec.relocations()) {
+          uint64_t type = r.getType();
+          uint64_t P = secVA + r.getOffset();
+          auto sym = r.getSymbol();
+          if (sym == obj->symbol_end())
+            continue;
+          auto tv = relocTarget(*sym);
+          if (!tv)
+            continue;
+          uint64_t S = *tv;
+          int64_t A = 0;
+          if (auto ad = ELFRelocationRef(r).getAddend())
+            A = *ad;
+          else
+            consumeError(ad.takeError());
+          ArrayRef<uint8_t> old = img.bytesAt(P);
+          if (old.size() < 4)
+            continue;
+          uint32_t insn = support::endian::read32le(old.data());
+          auto patch32 = [&](uint32_t v) {
+            uint8_t b[4];
+            support::endian::write32le(b, v);
+            img.writeBytes(P, b);
+          };
+          switch (type) {
+          case ELF::R_AARCH64_CALL26:
+          case ELF::R_AARCH64_JUMP26: {
+            int64_t off = int64_t(S + A) - int64_t(P);
+            patch32((insn & 0xfc000000u) | (uint32_t(off >> 2) & 0x03ffffffu));
+            break;
+          }
+          case ELF::R_AARCH64_ADR_PREL_PG_HI21: {
+            int64_t x = int64_t((S + A) & ~uint64_t(0xfff)) -
+                        int64_t(P & ~uint64_t(0xfff));
+            uint32_t imm = uint32_t(x >> 12);
+            patch32((insn & 0x9f00001fu) | ((imm & 0x3u) << 29) |
+                    (((imm >> 2) & 0x7ffffu) << 5));
+            break;
+          }
+          case ELF::R_AARCH64_ADD_ABS_LO12_NC:
+            patch32((insn & 0xffc003ffu) | ((uint32_t(S + A) & 0xfffu) << 10));
+            break;
+          case ELF::R_AARCH64_LDST8_ABS_LO12_NC:
+          case ELF::R_AARCH64_LDST16_ABS_LO12_NC:
+          case ELF::R_AARCH64_LDST32_ABS_LO12_NC:
+          case ELF::R_AARCH64_LDST64_ABS_LO12_NC:
+          case ELF::R_AARCH64_LDST128_ABS_LO12_NC: {
+            unsigned scale = type == ELF::R_AARCH64_LDST8_ABS_LO12_NC    ? 0
+                             : type == ELF::R_AARCH64_LDST16_ABS_LO12_NC ? 1
+                             : type == ELF::R_AARCH64_LDST32_ABS_LO12_NC ? 2
+                             : type == ELF::R_AARCH64_LDST64_ABS_LO12_NC ? 3
+                                                                         : 4;
+            uint32_t imm = (uint32_t(S + A) & 0xfffu) >> scale;
+            patch32((insn & 0xffc003ffu) | (imm << 10));
+            break;
+          }
+          case ELF::R_AARCH64_ABS64:
+          case ELF::R_AARCH64_PREL64: {
+            uint64_t v = type == ELF::R_AARCH64_PREL64
+                             ? uint64_t(int64_t(S + A) - int64_t(P))
+                             : S + A;
+            uint8_t b[8];
+            for (unsigned k = 0; k < 8; ++k)
+              b[k] = uint8_t(v >> (8 * k));
+            img.writeBytes(P, b);
+            break;
+          }
+          case ELF::R_AARCH64_ABS32:
+          case ELF::R_AARCH64_PREL32:
+            patch32(type == ELF::R_AARCH64_PREL32
+                        ? uint32_t(int64_t(S + A) - int64_t(P))
+                        : uint32_t(S + A));
+            break;
+          default:
+            break;
+          }
+        }
+      }
+      // Every executable section should have a function entry to anchor it.
+      for (const Segment &seg : img.segs) {
+        if (!seg.executable || seg.bytes.empty())
+          continue;
+        bool has = false;
+        for (uint64_t f : img.funcs)
+          if (f >= seg.addr && f < seg.addr + seg.bytes.size()) {
+            has = true;
+            break;
+          }
+        if (!has) {
+          img.funcs.push_back(seg.addr);
+          if (!seg.name.empty() &&
+              img.symbols.try_emplace(seg.name, seg.addr).second)
+            img.byAddr.push_back({seg.addr, seg.name});
+        }
+      }
+    }
+    // GOT slots written by the dynamic linker (JUMP_SLOT, GLOB_DAT). Skipped
+    // for relocatable objects laid out synthetically (eBPF, AArch64 .ko): their
+    // relocation offsets are section-relative and are applied in the dedicated
+    // passes above, not as dynamic-linker GOT writes at those offsets.
     for (const SectionRef &sec : obj->sections())
       for (const RelocationRef &r : sec.relocations()) {
-        if (img.archKind == Arch::BPF)
+        if (synthReloc)
           continue;
         uint64_t type = r.getType();
         if (img.archKind == Arch::X86_32 || img.archKind == Arch::ARM) {
@@ -3080,6 +3272,24 @@ std::optional<std::string> BinaryImage::symbolAt(uint64_t addr) const {
   if (it != byAddr.end() && it->first == addr)
     return it->second;
   return std::nullopt;
+}
+
+std::optional<std::pair<std::string, uint64_t>>
+BinaryImage::symbolContaining(uint64_t addr) const {
+  if (byAddr.empty())
+    return std::nullopt;
+  // First symbol strictly above addr; step back to the nearest at/below.
+  auto it = std::lower_bound(byAddr.begin(), byAddr.end(),
+                             std::make_pair(addr + 1, std::string()));
+  if (it == byAddr.begin())
+    return std::nullopt;
+  --it;
+  // Stay within one segment, so an address is not labelled with an unrelated
+  // earlier symbol across a gap.
+  const Segment *s1 = segmentFor(it->first), *s2 = segmentFor(addr);
+  if (!s2 || s1 != s2)
+    return std::nullopt;
+  return std::make_pair(it->second, addr - it->first);
 }
 
 } // namespace kraftwerk
