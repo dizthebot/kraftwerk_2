@@ -1,6 +1,7 @@
-# Release builds for Linux (x64), Windows (x64), macOS (arm64) and Android
-# (arm64), through the same scripts as a local build (scripts/build.sh,
-# scripts/build.ps1, scripts/build-android.sh).
+# Release builds for Linux (x64), Windows (x64) and macOS (arm64), through the
+# same scripts as a local build (scripts/build.sh, scripts/build.ps1). The
+# Android app is for testing only: its job is off, build it locally with
+# scripts/build-android.sh.
 #
 # - Run manually (Actions > release > Run workflow) to build and upload the
 #   packages as workflow artifacts only.
@@ -329,6 +330,8 @@ jobs:
             kraftwerk-*.zip
           if-no-files-found: error
 
+  # Off (remove `if: false` to build it again, and add it to the needs of
+  # `release` to publish the APK).
   # Kraftwerk Studio for Android (arm64). Needs the native LLVM/MLIR and Z3 of
   # the Linux build, for its table generators. Does not hold back a release:
   # without this job it has no APK. Repository secrets for signing:
@@ -336,6 +339,7 @@ jobs:
   # ANDROID_KEY_PASSWORD (if it differs). Without them the APK is unsigned and
   # stays a workflow artifact.
   android:
+    if: false
     needs: build
     runs-on: ubuntu-22.04
     timeout-minutes: 360
@@ -474,7 +478,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build, android]
+    needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:

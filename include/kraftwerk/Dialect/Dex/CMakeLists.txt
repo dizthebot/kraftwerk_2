@@ -5,4 +5,7 @@ set(LLVM_TARGET_DEFINITIONS DexOps.td)
 tablegen(KRAFTWERK DexOpcodes.inc -gen-dex-opcodes
   -I ${KRAFTWERK_SOURCE_DIR}/include -I ${MLIR_INCLUDE_DIRS})
 add_public_tablegen_target(KraftwerkDexOpcodesIncGen)
-add_dependencies(KraftwerkDexOpcodesIncGen ${KRAFTWERK_TABLEGEN_TARGET})
+# (Empty in cross builds, which CMake before 4 does not accept here.)
+if(KRAFTWERK_TABLEGEN_TARGET)
+  add_dependencies(KraftwerkDexOpcodesIncGen ${KRAFTWERK_TABLEGEN_TARGET})
+endif()

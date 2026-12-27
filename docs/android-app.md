@@ -56,8 +56,8 @@ Release: `--release` builds `com.kraftwerk.studio`, signed with the keystore in
 phone installs that). Source paths of the build machine are mapped away
 (`-ffile-prefix-map`; dependencies built before 2026-12-24 have to be built
 again). `.github/workflows/release.yml` has the job `android`; it signs with the
-secrets named there. **The job has not run yet** (it needs a push), and its first
-run builds LLVM for Android.
+secrets named there. **The job is off** (`if: false`, 2026-12-27): the app is for
+testing only and no part of a release.
 
 ## Opening files
 
