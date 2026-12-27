@@ -64,6 +64,7 @@ add_mlir_library(KraftwerkService
   Patcher.cpp
   JNI.cpp
   Prototypes.cpp
+  ReturnPair.cpp
   PseudoC.cpp
   SelfContainedC.cpp
   CDecl.cpp

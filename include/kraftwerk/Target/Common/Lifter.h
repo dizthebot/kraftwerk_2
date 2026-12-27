@@ -240,6 +240,11 @@ liftFunction(FrontEnd &fe, mlir::ModuleOp module, const BinaryImage &image,
              uint64_t entry, llvm::StringRef name,
              const LiftOptions &options = {});
 
+/// Library functions that never return, by name ("abort", "libc.so!exit"): a
+/// call to an import thunk for one ends its block (on ARM, literal pools
+/// follow such calls).
+bool isNoReturnImport(llvm::StringRef name);
+
 } // namespace kraftwerk::common
 
 #endif

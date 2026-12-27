@@ -1,0 +1,70 @@
+# Functions returning two registers (a pointer and a length) show both, and
+# so do their callers; a second register that only holds leftovers is none.
+
+# RUN: %clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-exceptions -fno-rtti -fstack-protector-strong -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_pair.cpp -o %t.x86.so
+# RUN: %clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-exceptions -fno-rtti -fstack-protector-strong -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_pair.cpp -o %t.a64.so
+
+# The length is only computed for the result: without its register the loop
+# would be gone.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"from_c","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FROMC
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"from_c","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FROMC
+# FROMC: C signature: i128 from_c({{rdi|x0}})
+# FROMC: unsigned __int128 from_c(uint64_t [[S:rdi|x0]]) {
+# FROMC: [[N:t[0-9]+]] = strlen([[S]]);
+# FROMC: return ((unsigned __int128)[[N]] << 64) | (unsigned __int128)[[S]];
+
+# Returns in several places are merged for the two registers, not as whole
+# machine states.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"find","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FIND
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"find","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FIND
+# FIND: C signature: i128 find(
+# FIND-NOT: UNSUPPORTED
+# FIND: = i;
+# FIND: return ((unsigned __int128)
+
+# Callers: of a function in the image, and of an unknown one whose second
+# register the code goes on to read.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"use_local","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=USE
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"use_local","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=USE
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"use_extern","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=USE
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"use_extern","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=USE
+# USE: C signature: i64 use_
+# USE: unsigned __int128 ret = {{field|ext_text}}(
+# USE: (uint64_t)ret - 1 + (uint64_t)(ret >> 64)
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"forward","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FWD
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"forward","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FWD
+# FWD: C signature: i128 forward(
+# FWD: unsigned __int128 ret = field({{rdi|x0}} + 16);
+# FWD: return ret;
+
+# The second half passed on as an argument.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"pass_on","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PASS
+# PASS: [[HI:t[0-9]+]] = (uint64_t)(ret >> 64);
+# PASS: sink((uint64_t)ret, [[HI]],
+
+# One register: a remainder, the high half of a product, a plain result.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"divide","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONE
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"tenth","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONE
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"one_result","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONE
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"tenth","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=ONE
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"one_result","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=ONE
+# ONE: C signature: i64
+
+# The class in a template's mangling has no size: the code tells.
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"_Z6middleIlE5RangeIT_EPS1_m","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TMPL
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"_Z6middleIlE5RangeIT_EPS1_m","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=TMPL
+# TMPL: C signature: i128 _Z6middle
+# TMPL: << 64)
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"guarded","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=GUARD
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"guarded","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=GUARD
+# GUARD: C signature: i128 guarded(
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"too_long","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=THROW
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"too_long","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=THROW
+# THROW: __throw_length_error(
+# THROW-NOT: 0x7777
+
+# RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"raw_call","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONE
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"raw_call","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=ONE
