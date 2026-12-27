@@ -10,6 +10,7 @@
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
+#include "kraftwerk/Service/StackFrame.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "llvm/Support/Regex.h"
@@ -2161,6 +2162,60 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
     return false;
   };
+  llvm::DenseMap<Operation *, std::optional<CallSummary>> callSummaries;
+  auto summaryOfCall = [&](mach::CallOp call) -> std::optional<CallSummary> & {
+    auto it = callSummaries.find(call);
+    if (it == callSummaries.end())
+      it = callSummaries
+               .try_emplace(call, calleeSummary(call.getTarget(), nullptr,
+                                                /*allowIncomplete=*/true))
+               .first;
+    return it->second;
+  };
+  // An FP result register after a call that only further calls receive (every
+  // call gets every register), none of them known to take FP arguments: left
+  // there, no result. (rewriteStateCalls: fpResultRead.)
+  llvm::DenseMap<Value, bool> fpLeftovers;
+  auto fpLeftover = [&](Value result) {
+    auto [it, fresh] = fpLeftovers.try_emplace(result, false);
+    if (!fresh)
+      return it->second;
+    llvm::SmallVector<Value> work{result};
+    llvm::DenseSet<Value> seen;
+    bool read = false;
+    while (!work.empty() && !read) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (OpOperand &u : v.getUses()) {
+        Operation *op = u.getOwner();
+        unsigned n = u.getOperandNumber();
+        if (auto call = dyn_cast<mach::CallOp>(op)) {
+          std::optional<CallSummary> &s = summaryOfCall(call);
+          read = n != call.getArgs().getBeginOperandIndex() + kFpRet ||
+                 (s && (s->fpArgs || s->variadic));
+        } else if (isa<func::ReturnOp>(op)) {
+          read = sig.returnsFP && !sig.returnsRax;
+        } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
+          bool forwarded = false;
+          for (unsigned i = 0; i < op->getNumSuccessors(); ++i) {
+            OperandRange r = br.getSuccessorOperands(i).getForwardedOperands();
+            if (!r.empty() && n >= r.getBeginOperandIndex() &&
+                n < r.getBeginOperandIndex() + r.size()) {
+              work.push_back(op->getSuccessor(i)->getArgument(n - r.getBeginOperandIndex()));
+              forwarded = true;
+            }
+          }
+          read = !forwarded;
+        } else {
+          read = true;
+        }
+        if (read)
+          break;
+      }
+    }
+    return fpLeftovers[result] = !read;
+  };
   auto pushCallInputs = [&](Operation *callOp, Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
     const bool complete = s && s->argumentsKnown();
@@ -2286,16 +2341,55 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       // value after an earlier dominating call was explicitly saved and passed.
       // Garbage: undefined, or what an earlier call left in a register it
       // does not return in; no argument comes after it.
-      auto garbage = [&](unsigned reg) {
-        Value v = state[reg];
+      auto leftover = [&](Value v, unsigned reg) {
         if (isa_and_nonnull<mach::UndefOp>(v.getDefiningOp()))
           return true;
-        if (auto r = dyn_cast<OpResult>(v))
-          if (isa<mach::CallOp>(r.getOwner()) && r.getResultNumber() == reg &&
-              reg != kRet && (ci.fpRets.empty() || reg != ci.fpRets[0]) &&
-              !ci.calleeSaved.test(reg))
-            return true;
-        return false;
+        auto r = dyn_cast<OpResult>(v);
+        if (!r || !isa<mach::CallOp>(r.getOwner()) || r.getResultNumber() != reg ||
+            ci.calleeSaved.test(reg))
+          return false;
+        // A result is the next call's first argument where that is the same
+        // register (x0). Not on x86: there nobody set al by it.
+        if (reg == kRet)
+          return !llvm::is_contained(intArgs, reg);
+        return ci.fpRets.empty() || reg != ci.fpRets[0] || fpLeftover(v);
+      };
+      // Through merges (a call in a loop): garbage on one path, and on the
+      // others garbage too or the register as it came in.
+      auto garbage = [&](unsigned reg) {
+        if (leftover(state[reg], reg))
+          return true;
+        bool any = false;
+        llvm::SmallVector<Value> work{state[reg]};
+        llvm::DenseSet<Value> seen;
+        while (!work.empty()) {
+          Value v = work.pop_back_val();
+          if (!seen.insert(v).second)
+            continue;
+          if (seen.size() > 64)
+            return false;
+          if (leftover(v, reg)) {
+            any = true;
+            continue;
+          }
+          auto a = dyn_cast<BlockArgument>(v);
+          if (!a)
+            return false;
+          if (a.getOwner() == &entry) {
+            if (a.getArgNumber() != reg)
+              return false;
+            continue;
+          }
+          for (auto it = a.getOwner()->pred_begin(); it != a.getOwner()->pred_end(); ++it) {
+            auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+            Value in = br ? br.getSuccessorOperands(it.getSuccessorIndex())[a.getArgNumber()]
+                          : Value();
+            if (!in)
+              return false;
+            work.push_back(in);
+          }
+        }
+        return any;
       };
       auto set = [&](unsigned reg) {
         if (garbage(reg))
@@ -2337,16 +2431,6 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     for (auto &sp : specials)
       push(state[sp.first]);
     push(state[kMemIdx]);
-  };
-  llvm::DenseMap<Operation *, std::optional<CallSummary>> callSummaries;
-  auto summaryOfCall = [&](mach::CallOp call) -> std::optional<CallSummary> & {
-    auto it = callSummaries.find(call);
-    if (it == callSummaries.end())
-      it = callSummaries
-               .try_emplace(call, calleeSummary(call.getTarget(), nullptr,
-                                                /*allowIncomplete=*/true))
-               .first;
-    return it->second;
   };
   // The returned rax: followed through the merges of its own chain. Where
   // it arrives at the incoming rax, that path does not set rax and returns
@@ -2794,6 +2878,16 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   return sig;
 }
 
+/// The C view's own stack: 64 KB while LLVM optimizes, so that nothing the
+/// code touches near its frame is out of bounds (compactStackFrame cuts it
+/// afterwards). The stack pointer has 64 bytes (home space, alignment) above
+/// it and points at the return-address slot on x86 (8 mod 16 as after a
+/// call), 16-byte aligned on AArch64.
+constexpr uint64_t kOwnStackBytes = 0x10000;
+int64_t ownStackEntrySp(const common::ArchInfo &arch) {
+  return int64_t(kOwnStackBytes - 64 - arch.callPushBytes);
+}
+
 /// Renames the lifted function to NAME.state (internal, always inlined)
 /// and adds `NAME` with the C signature calling it.
 bool addCWrapper(llvm::Module &m, const std::string &name,
@@ -2896,15 +2990,11 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   };
   llvm::Value *ownRsp = nullptr;
   if (sig.ownStack) {
-    // 64 KB of stack; the stack pointer has 64 bytes (home space,
-    // alignment) above it and points at the return-address slot on x86
-    // (8 mod 16 as after a call), 16-byte aligned on AArch64.
-    constexpr uint64_t kStack = 0x10000;
-    auto *frame = b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), kStack),
+    auto *frame = b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), kOwnStackBytes),
                                  nullptr, "stack");
     frame->setAlignment(llvm::Align(16));
     ownRsp = b.CreateAdd(b.CreatePtrToInt(frame, i64),
-                         b.getInt64(kStack - 64 - arch.callPushBytes),
+                         b.getInt64(uint64_t(ownStackEntrySp(arch))),
                          arch.valueName(arch.spIdx));
     // The stack arguments in their slots above the return address.
     for (unsigned j = 0; j < stackOffsets.size(); ++j) {
@@ -5209,6 +5299,80 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       }
     }
   }
+  // What is known of a call's callee before the call is rewritten: its
+  // prototype, its import or its summary.
+  auto knownCallee = [&](llvm::CallInst *c) -> std::optional<CallSummary> {
+    llvm::Value *t = c->getArgOperand(0);
+    std::optional<CallSummary> s;
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(t)) {
+      uint64_t a = k->getZExtValue();
+      if (auto al = image.pltAliasMap().find(a); al != image.pltAliasMap().end())
+        a = al->second;
+      if (conv != Convention::None)
+        if (auto own = ownPrototype(image, a, conv))
+          return summaryFromPrototype(*own, conv);
+      if (callees)
+        s = callees(a);
+    } else {
+      if (auto *z = llvm::dyn_cast<llvm::ZExtInst>(t))
+        t = z->getOperand(0);
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(t))
+        if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(ld->getPointerOperand());
+            ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
+            if (auto imp = image.importAt(k->getZExtValue()))
+              s = importSummary(*imp, conv, &PrototypeDB::forImage(image));
+    }
+    if (s && !s->argumentsKnown())
+      s.reset();
+    return s;
+  };
+  // A state call not rewritten yet (rewritten ones are erased).
+  auto isStateCall = [&](llvm::Value *v) {
+    auto *c = llvm::dyn_cast<llvm::CallInst>(v);
+    llvm::Function *f = c ? c->getCalledFunction() : nullptr;
+    return f && f->getName().starts_with("__kraftwerk_call.") && c->arg_size() == kNumStateValues + 1;
+  };
+  // Whether an FP result register after a call is read. The next call gets
+  // every register, so reaching one says nothing, unless its callee is known
+  // to take FP arguments.
+  auto fpResultRead = [&](llvm::ExtractValueInst *ev) {
+    llvm::SmallVector<llvm::Value *, 8> work{ev};
+    llvm::SmallPtrSet<llvm::Value *, 8> seen;
+    while (!work.empty()) {
+      llvm::Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (llvm::User *u : v->users()) {
+        if (llvm::isa<llvm::PHINode, llvm::SelectInst>(u)) {
+          work.push_back(u);
+          continue;
+        }
+        if (!isStateCall(u))
+          return true;
+        auto s = knownCallee(llvm::cast<llvm::CallInst>(u));
+        if (s && (s->fpArgs || s->variadic))
+          return true;
+      }
+    }
+    return false;
+  };
+  // A register an unknown callee left behind, seen before its call is
+  // rewritten (a call further down a loop).
+  auto leftBehind = [&](llvm::Value *v) {
+    auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(v);
+    if (!ev || ev->getNumIndices() != 1 || !isStateCall(ev->getAggregateOperand()))
+      return false;
+    unsigned i = ev->getIndices()[0];
+    if (i == kRet || i == kSp || i == kMemIdx || ci.calleeSaved.test(i))
+      return false;
+    // The other result registers (a pair, v1-v3) only for a callee known to
+    // return in them.
+    if (llvm::is_contained(ci.intRets, i) || llvm::is_contained(ci.fpRets, i))
+      return !(i == kFpRet && fpResultRead(ev)) &&
+             !knownCallee(llvm::cast<llvm::CallInst>(ev->getAggregateOperand()));
+    return true;
+  };
   unsigned rewritten = 0;
   std::vector<llvm::StoreInst *> consumedStackArgStores;
   llvm::LLVMContext &ctx = m.getContext();
@@ -5592,6 +5756,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           return true; // a cycle adds nothing
         if (seen.size() > 64)
           return false;
+        if (leftBehind(v))
+          return true;
         if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v))
           return llvm::all_of(phi->incoming_values(),
                               [&](llvm::Value *in) { return unsetRec(in, seen); });
@@ -5599,16 +5765,44 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           return unsetRec(sel->getTrueValue(), seen) && unsetRec(sel->getFalseValue(), seen);
         return false;
       };
-      auto unset = [&](llvm::Value *v) {
+      // `reg` as the function got it: no argument where the other ways to the
+      // call (a loop's) leave something unset in it.
+      auto asItCameIn = [&](llvm::Value *v, unsigned reg) {
+        auto *a = llvm::dyn_cast<llvm::Argument>(v);
+        return a && (a->getParent()->arg_size() == kNumStateValues
+                         ? a->getArgNo() == reg
+                         : a->getName() == stateValueName(reg, archI.arch));
+      };
+      auto unset = [&](unsigned reg) {
         llvm::SmallPtrSet<llvm::Value *, 8> seen;
-        return unsetRec(v, seen);
+        if (unsetRec(state(reg), seen))
+          return true;
+        bool any = false;
+        llvm::SmallVector<llvm::Value *, 8> work{state(reg)};
+        seen.clear();
+        while (!work.empty()) {
+          llvm::Value *v = work.pop_back_val();
+          if (!seen.insert(v).second)
+            continue;
+          if (seen.size() > 64)
+            return false;
+          if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+            work.append(phi->op_begin(), phi->op_end());
+            continue;
+          }
+          llvm::SmallPtrSet<llvm::Value *, 8> sub;
+          if (unsetRec(v, sub))
+            any = true;
+          else if (!asItCameIn(v, reg))
+            return false;
+        }
+        return any;
       };
       std::vector<llvm::Value *> liveFp;
       for (unsigned r : fpArgs) {
-        llvm::Value *v = state(r);
-        if (unset(v))
+        if (unset(r))
           continue;
-        liveFp.push_back(v);
+        liveFp.push_back(state(r));
       }
       size_t intEnd = intArgs.size();
       if (liveFp.empty()) {
@@ -5626,22 +5820,23 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           // base the pointer was loaded from. Otherwise a call with no real
           // arguments (where the only set register is the saved target) keeps
           // its empty argument list.
-          auto realArg = [&](llvm::Value *v) {
-            return !unset(v) && v != target && !(targetBase && v == targetBase);
+          auto realArg = [&](unsigned reg) {
+            llvm::Value *v = state(reg);
+            return !unset(reg) && v != target && !(targetBase && v == targetBase);
           };
           bool hasRealArg = false;
           for (size_t j = 0; j < intArgs.size(); ++j)
-            if (realArg(state(intArgs[j]))) {
+            if (realArg(intArgs[j])) {
               hasRealArg = true;
               break;
             }
           if (hasRealArg)
-            while (start + 1 < intArgs.size() && unset(state(intArgs[start])))
+            while (start + 1 < intArgs.size() && unset(intArgs[start]))
               ++start;
         }
         // No argument after one that is unset (C passes no gaps).
         for (size_t j = start; j < intEnd; ++j)
-          if (unset(state(intArgs[j]))) {
+          if (unset(intArgs[j])) {
             intEnd = j;
             break;
           }
@@ -5649,7 +5844,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           intEnd = 0; // no set register past the leading run: no arguments
         while (intEnd > 0) {
           llvm::Value *v = state(intArgs[intEnd - 1]);
-          if (unset(v) || (targetBase && v == targetBase) ||
+          if (unset(intArgs[intEnd - 1]) || (targetBase && v == targetBase) ||
               (intEnd == 1 && v == target))
             --intEnd;
           else
@@ -5678,7 +5873,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       unsigned idx = ev->getIndices()[0];
       if (idx == kRet)
         usesIntRet = true;
-      else if (idx == kFpRet) {
+      else if (idx == kFpRet && (s || fpResultRead(ev))) {
         usesFpRet = true;
         // Infer float (32), double (64), or vector (128) return width from how
         // the caller slices the FP return register.
@@ -6855,13 +7050,17 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       }
       pointerParamGEPs(*optMod, name, csig->paramTypes, PrototypeDB::forImage(image));
       // The entry stack pointer in the C view's frame (addCWrapper).
-      unsigned push = image.arch() == BinaryImage::Arch::X86_64 ? 8
-                      : image.arch() == BinaryImage::Arch::X86_32 ? 4 : 0;
+      int64_t entrySp = ownStackEntrySp(
+          csig->arch ? *csig->arch : common::archInfo(common::Arch::X86_64));
       nameStructArgs(*optMod, PrototypeDB::forImage(image), name, req.addr,
-                     int64_t(0x10000 - 64 - push), image.isPE());
+                     entrySp, image.isPE());
       // The printer names slots local_N from the same point.
       if (llvm::Function *cf = optMod->getFunction(name)) {
-        cf->addFnAttr("kraftwerk.entry_sp", std::to_string(0x10000 - 64 - push));
+        // Nothing optimizes this module from here on: the frame can shrink.
+        if (req.readableFrame)
+          if (auto sp = compactStackFrame(*cf, entrySp))
+            entrySp = *sp;
+        cf->addFnAttr("kraftwerk.entry_sp", std::to_string(entrySp));
         if (csig->variadic)
           cf->addFnAttr("kraftwerk.variadic");
       }
@@ -6972,6 +7171,9 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
             other->setName(n + ".ir");
           v->setName(n);
         }
+        // Its buffers and locals too (last: this replaces values).
+        if (req.readableFrame)
+          nameFrameSlots(*cf, pc.frameSlots);
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
         res.resolvedGlobals = std::move(pc.resolvedGlobals);
       }

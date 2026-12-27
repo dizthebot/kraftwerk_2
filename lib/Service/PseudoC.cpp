@@ -221,6 +221,16 @@ class Printer {
   uint64_t entry_addr = 0; // Kraftwerk: the function's address (its applied locals)
   // Kraftwerk: the printed names of values (printPseudoC's `values`).
   const std::map<const llvm::Value *, std::string> &Names() const { return names; }
+  std::vector<kraftwerk::service::FrameSlot> FrameSlots() const {
+    std::vector<kraftwerk::service::FrameSlot> out;
+    for (const auto &[off, sb] : stack_bufs)
+      if (used_stack_bufs.count(off))
+        out.push_back({off, sb.size, sb.name});
+    for (const auto &[off, l] : locals)
+      if (!l.mixed && l.loaded)
+        out.push_back({off, l.size, l.name});
+    return out;
+  }
   const std::map<uint64_t, kraftwerk::service::ResolvedGlobal> &InferredGlobals() const {
     return inferred_globals;
   }
@@ -6389,6 +6399,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
   unsigned unsupported = 0;
   std::map<std::string, const llvm::Value *> values;
   std::vector<kraftwerk::service::ResolvedGlobal> resolvedGlobals;
+  std::vector<kraftwerk::service::FrameSlot> frameSlots;
   for (int round = 0; round < 8; ++round) {
     Printer p(f);
     p.base = base;
@@ -6423,6 +6434,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     for (const llvm::BasicBlock &bb : f)
       for (const llvm::Instruction &i : bb)
         note(&i);
+    frameSlots = p.FrameSlots();
     resolvedGlobals.clear();
     for (const auto &[a, rg] : p.InferredGlobals())
       resolvedGlobals.push_back(rg);
@@ -6434,6 +6446,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
   out.unsupported = unsupported;
   out.values = std::move(values);
   out.resolvedGlobals = std::move(resolvedGlobals);
+  out.frameSlots = std::move(frameSlots);
   // Split the address markers off the lines.
   llvm::StringRef rest(text);
   while (!rest.empty()) {

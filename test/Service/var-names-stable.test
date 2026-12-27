@@ -28,11 +28,13 @@
 # their names across lift options too (keyed by what they copy).
 # RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/copyloop.c -o %t/loop.so
 # RUN: kraftwerk-server %t/loop.so --tool=lift --tool-args='{"addr":"walk","view":"c"}' | FileCheck %s --check-prefix=LOOPRAW
-# LOOPRAW: t1 = 0;
-# LOOPRAW: t1 = ret;
-# RUN: kraftwerk-server %t/loop.so --tool=rename_variables --tool-args='{"addr":"walk","names":{"t1":"cur","t2":"saved_rcx"}}'
+# LOOPRAW: walk(uint64_t rdi, uint64_t rsi) {
+# LOOPRAW: t1 = rsi;
+# LOOPRAW: t2 = 0;
+# LOOPRAW: t2 = ret;
+# RUN: kraftwerk-server %t/loop.so --tool=rename_variables --tool-args='{"addr":"walk","names":{"t2":"cur","t1":"saved_rsi"}}'
 # RUN: kraftwerk-server %t/loop.so --tool=lift --tool-args='{"addr":"walk","view":"c","callee_arity":false}' | FileCheck %s --check-prefix=LOOP
 # RUN: kraftwerk-server %t/loop.so --tool=lift --tool-args='{"addr":"walk","view":"c","mba":true}' | FileCheck %s --check-prefix=LOOP
+# LOOP: saved_rsi = rsi;
 # LOOP: cur = 0;
-# LOOP: saved_rcx = rcx;
 # LOOP: cur = ret;

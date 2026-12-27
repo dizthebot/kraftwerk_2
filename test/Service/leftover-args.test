@@ -1,0 +1,34 @@
+# Every call gets the whole register state, so what an unknown callee leaves
+# in the argument registers reaches the next call. It is no argument of it:
+# v0 looked like a floating-point result ("read" by the next call) and then
+# like an argument, and with it x2-x7 were printed as arguments too.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/aarch64/leftover_args.s -o %t
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"twice","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=TWICE
+# TWICE: twice(uint64_t x0) {
+# TWICE: {{^ *}}unknown(buf_30, x0);
+# TWICE-NEXT: {{^ *}}unknown(buf_18, x0);
+
+# In a loop: neither arguments of the call nor parameters of the function.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"looped","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=LOOP
+# LOOP: looped(uint64_t x0) {
+# LOOP: unknown(buf_20, i);
+
+# A floating-point result that is one: the callee is known to take it.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_passed","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=FP
+# FP: [[R:[a-z0-9_]+]] = unknown();
+# FP-NEXT: takes_double(buf_10, [[R]]);
+
+# Or the code computes with it.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_used","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=USED
+# USED: %[[D:.*]] = {{.*}}call double @unknown(
+# USED: fadd double %[[D]], 1.0
+
+# The same on x86-64: a loop's call gets neither what the calls before it
+# left nor a parameter that is only in its register the first time round.
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/copyloop.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"walk","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=X86
+# X86: walk(uint64_t rdi, uint64_t rsi) {
+# X86: = step({{[a-z0-9_]+}});
+# X86: = keep({{[a-z0-9_]+}});

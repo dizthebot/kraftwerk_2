@@ -1,0 +1,68 @@
+# The C view's own stack (64 KB while LLVM optimizes) is cut to what the
+# optimized code uses, and its buffers have the pseudo C's names in the IR.
+# They stay parts of one frame, and a frame accessed at a variable index
+# stays whole.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 -ffreestanding %S/../Inputs/aarch64/frame_slots.c -o %t
+# RUN: %clang -O2 -ffreestanding -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
+# RUN:   -fno-asynchronous-unwind-tables -nostdlib -static -fuse-ld=lld -Wl,-e,0 \
+# RUN:   --target=x86_64-linux-gnu %S/../Inputs/aarch64/frame_slots.c -o %t.x86
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"one_buffer","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefixes=ONE,A64
+# RUN: kraftwerk-server %t.x86 --tool=lift --tool-args='{"addr":"one_buffer","abi":"sysv","view":"llvm_o2"}' | FileCheck %s --check-prefixes=ONE,X86
+# ONE-LABEL: define {{.*}}@one_buffer(
+# A64: %stack = alloca [160 x i8], align 16
+# X86: %stack = alloca [{{1[0-9][0-9]}} x i8], align 16
+# ONE: %[[BUF:buf_[0-9a-f]+]] = getelementptr inbounds i8, ptr %stack, i64 {{[0-9]+$}}
+# ONE: %[[INT:.*]] = ptrtoint ptr %[[BUF]] to i64
+# ONE: call {{.*}}@fill(i64 %[[INT]],
+# ONE: getelementptr inbounds nuw i8, ptr %[[BUF]], i64 3
+# ONE-NOT: i64 65
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"two_buffers","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=TWO
+# TWO-LABEL: define {{.*}}@two_buffers(
+# TWO: %stack = alloca [192 x i8], align 16
+# TWO-NOT: alloca
+# TWO-DAG: %buf_70 = getelementptr inbounds i8, ptr %stack, i64 16
+# TWO-DAG: %buf_40 = getelementptr inbounds i8, ptr %stack, i64 64
+# TWO-DAG: getelementptr inbounds nuw i8, ptr %buf_40, i64 3
+# TWO-DAG: getelementptr inbounds nuw i8, ptr %buf_70, i64 5
+# TWO-NOT: alloca
+
+# The pseudo C's names do not depend on the frame's size.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"two_buffers","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=TWOC
+# TWOC: uint8_t buf_70[48];
+# TWOC: uint8_t buf_40[64];
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"written_first","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=FIRST
+# FIRST-LABEL: define {{.*}}@written_first(
+# FIRST: %stack = alloca [{{[0-9][0-9][0-9]}} x i8], align 16
+# FIRST-DAG: %[[LO:buf_[0-9a-f]+]] = getelementptr inbounds i8, ptr %stack, i64 16
+# FIRST-DAG: %[[P:.*]] = getelementptr inbounds nuw i8, ptr %[[LO]], i64 7
+# FIRST-DAG: store i8 {{.*}}, ptr %[[P]]
+# FIRST: ret i64
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"compared","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=CMP
+# CMP-LABEL: define {{.*}}@compared(
+# CMP: %stack = alloca [{{[0-9][0-9][0-9]}} x i8], align 16
+# CMP: icmp eq
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"merged","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=MERGE
+# MERGE-LABEL: define {{.*}}@merged(
+# MERGE: %stack = alloca [{{[0-9][0-9][0-9]}} x i8], align 16
+# MERGE: {{select|phi}}
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"walked","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=WALK
+# WALK-LABEL: define {{.*}}@walked(
+# WALK: %stack = alloca [65536 x i8], align 16
+# WALK: phi
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"variable_index","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=VAR
+# VAR-LABEL: define {{.*}}@variable_index(
+# VAR: %stack = alloca [65536 x i8], align 16
+# VAR: %buf_{{[0-9a-f]+}} = getelementptr inbounds i8, ptr %stack, i64 653{{[0-9]+}}
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"no_frame","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s --check-prefix=NONE
+# NONE-LABEL: define {{.*}}@no_frame(
+# NONE-NOT: alloca
+# NONE: ret i64

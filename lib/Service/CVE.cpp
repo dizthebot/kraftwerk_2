@@ -2129,6 +2129,9 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       req.resolve = true;
       req.wantLLVMOpt = true;
       req.returnRax = !req.abi.empty();
+      // factsOf takes every number in the text for a constant of the code:
+      // small frame offsets would match the patch's.
+      req.readableFrame = false;
       req.cancel = cancel;
       Session *sp = &s;
       req.nameOf = [sp](uint64_t t) { return sp->liftNameAt(t); };

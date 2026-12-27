@@ -45,6 +45,11 @@ struct LiftRequest {
   /// result (anti-tamper checksums, decryption over constant data; see
   /// LoopEvaluation.h). Off: such checks stay visible as loops.
   bool evalLoops = true;
+  /// C view: cut the unused part off the function's own stack and name its
+  /// slots (StackFrame.h). Off: the 64 KB frame with raw offsets, whose
+  /// numbers no reader of the IR text takes for constants of the code (CVE
+  /// matching).
+  bool readableFrame = true;
   bool vectorize = true;
   /// C signature: the LLVM views get `i64|void NAME(args...)`, a wrapper
   /// taking the convention's argument registers (plus any other input the

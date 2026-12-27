@@ -7,6 +7,8 @@
 #ifndef KRAFTWERK_SERVICE_PSEUDOC_H
 #define KRAFTWERK_SERVICE_PSEUDOC_H
 
+#include "kraftwerk/Service/StackFrame.h"
+
 #include "llvm/IR/Function.h"
 
 #include <cstdint>
@@ -38,6 +40,8 @@ struct PseudoC {
   /// Global function-pointer slots populated by GetProcAddress/dlsym in this
   /// function (so the session can name and type them across the binary).
   std::vector<ResolvedGlobal> resolvedGlobals;
+  /// The buffers and locals the text declares in the function's own stack.
+  std::vector<FrameSlot> frameSlots;
 };
 
 /// `f` (an optimized C-view function) as C; `base` maps its debug lines to
