@@ -2272,6 +2272,12 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           std::optional<CallSummary> &s = summaryOfCall(call);
           read = n != call.getArgs().getBeginOperandIndex() + kFpRet ||
                  (s && (s->fpArgs || s->variadic));
+        } else if (auto j = dyn_cast<mach::JumpIndirectOp>(op);
+                   j && j.getState().size() == kNumStateValues) {
+          std::optional<CallSummary> s;
+          std::string kind = tailTarget(j, s, /*allowIncomplete=*/true);
+          read = n != j.getState().getBeginOperandIndex() + kFpRet ||
+                 (kind == "tail" ? s && (s->fpArgs || s->variadic) : kind != "switch-default");
         } else if (isa<func::ReturnOp>(op)) {
           read = sig.returnsFP && !sig.returnsRax;
         } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
@@ -2477,6 +2483,28 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           return ownArgRegs.test(reg) || clobberedBefore(callOp, reg);
         return true;
       };
+      // al counts a variadic call's vector registers: set on every way to
+      // it. A scratch value on one way and rax as it came in on another is
+      // none.
+      auto mayBeUntouched = [&](unsigned reg) {
+        llvm::SmallVector<Value> work{state[reg]};
+        llvm::DenseSet<Value> seen;
+        while (!work.empty()) {
+          Value v = work.pop_back_val();
+          auto a = dyn_cast_or_null<BlockArgument>(v);
+          if (!a || !seen.insert(v).second)
+            continue;
+          if (a.getOwner() == &entry) {
+            if (a.getArgNumber() == reg)
+              return true;
+            continue;
+          }
+          for (auto it = a.getOwner()->pred_begin(); it != a.getOwner()->pred_end(); ++it)
+            if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+              work.push_back(br.getSuccessorOperands(it.getSuccessorIndex())[a.getArgNumber()]);
+        }
+        return false;
+      };
       auto prefix = [&](const std::vector<unsigned> &regs) {
         unsigned last = 0;
         for (unsigned j = 0; j < regs.size() && !garbage(regs[j]); ++j)
@@ -2502,7 +2530,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       }
       for (unsigned i = 0; i < kNumStateValues; ++i)
         if (ci.arguments.test(i) && !llvm::is_contained(intArgs, i) &&
-            !llvm::is_contained(fpArgs, i) && set(i))
+            !llvm::is_contained(fpArgs, i) && set(i) && !(i == kRet && mayBeUntouched(i)))
           push(state[i]);
     }
     push(state[kSp]);
@@ -4825,6 +4853,10 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
             if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
                 k && k->getSExtValue() == o.off)
               asInt.push_back(add);
+      // (An existing one can be further down the entry block than its new
+      // uses.)
+      if (!asInt.empty())
+        base->moveAfter(o.base);
       for (llvm::Instruction *add : asInt) {
         llvm::IRBuilder<> b(add);
         add->replaceAllUsesWith(b.CreatePtrToInt(base, add->getType()));
@@ -5104,6 +5136,82 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
   return n;
 }
 
+/// Whether the caller of an unknown function leaves argument register `reg`
+/// unset: undefined, or what an earlier unknown call left there
+/// (freeze(poison), which LLVM folds to 0 later; `leftBehind` tells for calls
+/// not rewritten yet). `state` gives the registers at the call.
+bool argumentUnset(llvm::function_ref<llvm::Value *(unsigned)> state, unsigned reg,
+                   x86::Convention conv, const std::vector<unsigned> &intArgs,
+                   llvm::function_ref<bool(llvm::Value *)> leftBehind) {
+  const ConventionInfo ci = convInfo(conv);
+  const common::ArchInfo &archI = *ci.arch;
+  // (Through phis and selects: every incoming value unset.)
+  std::function<bool(llvm::Value *, llvm::SmallPtrSetImpl<llvm::Value *> &)> unsetRec =
+      [&](llvm::Value *v, llvm::SmallPtrSetImpl<llvm::Value *> &seen) -> bool {
+    if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+      return true;
+    if (auto *fr = llvm::dyn_cast<llvm::FreezeInst>(v))
+      return llvm::isa<llvm::PoisonValue>(fr->getOperand(0)) ||
+             llvm::isa<llvm::UndefValue>(fr->getOperand(0));
+    if (!seen.insert(v).second)
+      return true; // a cycle adds nothing
+    if (seen.size() > 64)
+      return false;
+    if (leftBehind(v))
+      return true;
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v))
+      return llvm::all_of(phi->incoming_values(),
+                          [&](llvm::Value *in) { return unsetRec(in, seen); });
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(v))
+      return unsetRec(sel->getTrueValue(), seen) && unsetRec(sel->getFalseValue(), seen);
+    return false;
+  };
+  // `reg` as the function got it: no argument where the other ways to the
+  // call (a loop's) leave something unset in it.
+  auto asItCameIn = [&](llvm::Value *v) {
+    auto *a = llvm::dyn_cast<llvm::Argument>(v);
+    return a && (a->getParent()->arg_size() == archI.numValues
+                     ? a->getArgNo() == reg
+                     : a->getName() == stateValueName(reg, archI.arch));
+  };
+  // The second half of an earlier call's result, still where that call left
+  // it: an argument only right behind the first half (`foo(g())` on AArch64).
+  auto halfOf = [&](llvm::Value *v, bool second) -> llvm::Value * {
+    using namespace llvm::PatternMatch;
+    llvm::Value *w = nullptr;
+    bool ok = second ? match(v, m_Trunc(m_LShr(m_Value(w), m_SpecificInt(64))))
+                     : match(v, m_Trunc(m_Value(w)));
+    return ok && w->getType()->isIntegerTy(128) && llvm::isa<llvm::CallInst>(w) ? w : nullptr;
+  };
+  if (archI.pointerBytes == 8 && ci.intRets.size() > 1 && reg == ci.intRets[1])
+    if (llvm::Value *w = halfOf(state(reg), true);
+        w && !(reg == intArgs[1] && halfOf(state(intArgs[0]), false) == w))
+      return true;
+  llvm::SmallPtrSet<llvm::Value *, 8> seen;
+  if (unsetRec(state(reg), seen))
+    return true;
+  bool any = false;
+  llvm::SmallVector<llvm::Value *, 8> work{state(reg)};
+  seen.clear();
+  while (!work.empty()) {
+    llvm::Value *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (seen.size() > 64)
+      return false;
+    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+      work.append(phi->op_begin(), phi->op_end());
+      continue;
+    }
+    llvm::SmallPtrSet<llvm::Value *, 8> sub;
+    if (unsetRec(v, sub))
+      any = true;
+    else if (!asItCameIn(v))
+      return false;
+  }
+  return any;
+}
+
 /// C view of tail calls to imports (`jmp [iat slot]`): the
 /// `__kraftwerk_jump_indirect(target, state...)` + `unreachable` left in
 /// the C function becomes a typed call of the import and a return of its
@@ -5188,21 +5296,22 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
     llvm::CallInst *nc = nullptr;
     // What the function returns in two registers, its tail callee does.
     const bool pair = archI.pointerBytes == 8 && f->getReturnType()->isIntegerTy(128);
+    auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
+    // (All calls are rewritten by now.)
+    auto unset = [&](unsigned reg) {
+      return argumentUnset(state, reg, conv, intArgs, [](llvm::Value *) { return false; });
+    };
     if (viaPointer) {
-      // Arguments as at an unknown call: a prefix without unset registers
-      // (undefined, or freeze(poison) an earlier call left).
-      auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
-      auto unset = [](llvm::Value *v) {
-        if (auto *fr = llvm::dyn_cast<llvm::FreezeInst>(v))
-          v = fr->getOperand(0);
-        return llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v);
-      };
+      // Arguments as at an unknown call: a prefix without unset registers.
       std::vector<llvm::Value *> args;
       std::vector<llvm::Type *> types;
       auto prefix = [&](const std::vector<unsigned> &regs) {
         size_t end = 0;
-        while (end < regs.size() && !unset(state(regs[end])))
+        while (end < regs.size() && !unset(regs[end]))
           ++end;
+        // The register the target was loaded into is no argument.
+        while (end > 0 && state(regs[end - 1]) == c->getArgOperand(0))
+          --end;
         for (size_t j = 0; j < end; ++j) {
           args.push_back(state(regs[j]));
           types.push_back(args.back()->getType());
@@ -5234,7 +5343,6 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
         continue;
       if (m.getFunction(sym) == f)
         sym = "__imp_" + sym;
-      auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
       std::vector<llvm::Value *> args;
       std::vector<llvm::Type *> types;
       auto add = [&](llvm::Value *v) {
@@ -5242,22 +5350,16 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
         types.push_back(v->getType());
       };
       std::vector<llvm::Value *> liveFp;
-      for (unsigned r : fpArgs) {
-        llvm::Value *v = state(r);
-        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
-          continue;
-        liveFp.push_back(v);
-      }
+      for (unsigned r : fpArgs)
+        if (!unset(r))
+          liveFp.push_back(state(r));
+      // No argument after one that is unset (C passes no gaps), except on
+      // Win64, where a floating-point argument leaves one.
       size_t intEnd = intArgs.size();
-      if (liveFp.empty()) {
-        while (intEnd > 0) {
-          llvm::Value *v = state(intArgs[intEnd - 1]);
-          if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
-            --intEnd;
-          else
-            break;
-        }
-      }
+      if (liveFp.empty() || conv != x86::Convention::Win64)
+        for (size_t j = 0; j < intEnd; ++j)
+          if (unset(intArgs[j]))
+            intEnd = j;
       for (size_t j = 0; j < intEnd; ++j)
         add(state(intArgs[j]));
       for (llvm::Value *v : liveFp)
@@ -5476,6 +5578,12 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     llvm::Function *f = c ? c->getCalledFunction() : nullptr;
     return f && f->getName().starts_with("__kraftwerk_call.") && c->arg_size() == kNumStateValues + 1;
   };
+  auto isStateJump = [&](llvm::User *u) { // a tail call not resolved yet
+    auto *c = llvm::dyn_cast<llvm::CallInst>(u);
+    llvm::Function *f = c ? c->getCalledFunction() : nullptr;
+    return f && f->getName().starts_with("__kraftwerk_jump_indirect") &&
+           c->arg_size() == kNumStateValues + 1;
+  };
   // Whether an FP result register after a call is read. The next call gets
   // every register, so reaching one says nothing, unless its callee is known
   // to take FP arguments.
@@ -5491,7 +5599,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           work.push_back(u);
           continue;
         }
-        if (!isStateCall(u))
+        if (!isStateCall(u) && !isStateJump(u))
           return true;
         auto s = knownCallee(llvm::cast<llvm::CallInst>(u));
         if (s && (s->fpArgs || s->variadic))
@@ -5504,12 +5612,6 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
   // x1) after a call. In its own place in the next call's state it says
   // nothing, unless that callee is known to take it; moved elsewhere it does.
   const unsigned kRet2 = archI.pointerBytes == 8 && ci.intRets.size() > 1 ? ci.intRets[1] : ~0u;
-  auto isStateJump = [&](llvm::User *u) { // a tail call not resolved yet
-    auto *c = llvm::dyn_cast<llvm::CallInst>(u);
-    llvm::Function *f = c ? c->getCalledFunction() : nullptr;
-    return f && f->getName().starts_with("__kraftwerk_jump_indirect") &&
-           c->arg_size() == kNumStateValues + 1;
-  };
   auto secondResultRead = [&](llvm::CallInst *c) {
     for (llvm::User *cu : c->users()) {
       auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(cu);
@@ -5964,73 +6066,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           targetBase = p;
         }
       }
-      // (Through phis and selects: every incoming value unset.)
-      std::function<bool(llvm::Value *, llvm::SmallPtrSetImpl<llvm::Value *> &)> unsetRec =
-          [&](llvm::Value *v, llvm::SmallPtrSetImpl<llvm::Value *> &seen) -> bool {
-        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
-          return true;
-        if (auto *fr = llvm::dyn_cast<llvm::FreezeInst>(v))
-          return llvm::isa<llvm::PoisonValue>(fr->getOperand(0)) ||
-                 llvm::isa<llvm::UndefValue>(fr->getOperand(0));
-        if (!seen.insert(v).second)
-          return true; // a cycle adds nothing
-        if (seen.size() > 64)
-          return false;
-        if (leftBehind(v))
-          return true;
-        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v))
-          return llvm::all_of(phi->incoming_values(),
-                              [&](llvm::Value *in) { return unsetRec(in, seen); });
-        if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(v))
-          return unsetRec(sel->getTrueValue(), seen) && unsetRec(sel->getFalseValue(), seen);
-        return false;
-      };
-      // `reg` as the function got it: no argument where the other ways to the
-      // call (a loop's) leave something unset in it.
-      auto asItCameIn = [&](llvm::Value *v, unsigned reg) {
-        auto *a = llvm::dyn_cast<llvm::Argument>(v);
-        return a && (a->getParent()->arg_size() == kNumStateValues
-                         ? a->getArgNo() == reg
-                         : a->getName() == stateValueName(reg, archI.arch));
-      };
-      // The second half of an earlier call's result, still where that call
-      // left it: an argument only right behind the first half (`foo(g())` on
-      // AArch64).
-      auto halfOf = [&](llvm::Value *v, bool second) -> llvm::Value * {
-        using namespace llvm::PatternMatch;
-        llvm::Value *w = nullptr;
-        bool ok = second ? match(v, m_Trunc(m_LShr(m_Value(w), m_SpecificInt(64))))
-                         : match(v, m_Trunc(m_Value(w)));
-        return ok && w->getType()->isIntegerTy(128) && llvm::isa<llvm::CallInst>(w) ? w : nullptr;
-      };
       auto unset = [&](unsigned reg) {
-        if (reg == kRet2)
-          if (llvm::Value *w = halfOf(state(reg), true);
-              w && !(reg == intArgs[1] && halfOf(state(intArgs[0]), false) == w))
-            return true;
-        llvm::SmallPtrSet<llvm::Value *, 8> seen;
-        if (unsetRec(state(reg), seen))
-          return true;
-        bool any = false;
-        llvm::SmallVector<llvm::Value *, 8> work{state(reg)};
-        seen.clear();
-        while (!work.empty()) {
-          llvm::Value *v = work.pop_back_val();
-          if (!seen.insert(v).second)
-            continue;
-          if (seen.size() > 64)
-            return false;
-          if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-            work.append(phi->op_begin(), phi->op_end());
-            continue;
-          }
-          llvm::SmallPtrSet<llvm::Value *, 8> sub;
-          if (unsetRec(v, sub))
-            any = true;
-          else if (!asItCameIn(v, reg))
-            return false;
-        }
-        return any;
+        return argumentUnset(state, reg, conv, intArgs, leftBehind);
       };
       std::vector<llvm::Value *> liveFp;
       for (unsigned r : fpArgs) {
@@ -6078,8 +6115,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           intEnd = 0; // no set register past the leading run: no arguments
         while (intEnd > 0) {
           llvm::Value *v = state(intArgs[intEnd - 1]);
-          if (unset(intArgs[intEnd - 1]) || (targetBase && v == targetBase) ||
-              (intEnd == 1 && v == target))
+          // (The target itself: loaded into the next free register, `br x2`.)
+          if (unset(intArgs[intEnd - 1]) || (targetBase && v == targetBase) || v == target)
             --intEnd;
           else
             break;

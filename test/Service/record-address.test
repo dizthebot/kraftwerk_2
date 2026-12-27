@@ -1,0 +1,12 @@
+# The address of a named record as a number, taken before the first access to
+# the record: the getelementptr it comes from precedes it (the one of the
+# store further down was used, and the IR did not verify).
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/record_address.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"nap","abi":"sysv","view":"llvm_o2"}' | FileCheck %s
+# RUN: %clang --target=aarch64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/record_address.c -o %t.a64.so
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"nap","abi":"aapcs64","view":"llvm_o2"}' | FileCheck %s
+# CHECK-LABEL: define {{.*}}@nap(
+# CHECK: %timespec = getelementptr
+# CHECK: %[[A:[0-9]+]] = ptrtoint ptr %timespec to i64
+# CHECK: call {{.*}}@prepare(i64 %[[A]])
+# CHECK: call i32 @nanosleep(ptr {{.*}}%timespec, ptr null)

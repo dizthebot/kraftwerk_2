@@ -40,8 +40,7 @@
 
 # The second half passed on as an argument.
 # RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"pass_on","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PASS
-# PASS: [[HI:t[0-9]+]] = (uint64_t)(ret >> 64);
-# PASS: sink((uint64_t)ret, [[HI]],
+# PASS: sink((uint64_t)ret, (uint64_t)(ret >> 64));
 
 # One register: a remainder, the high half of a product, a plain result.
 # RUN: kraftwerk-server %t.x86.so --tool=lift --tool-args='{"addr":"divide","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ONE

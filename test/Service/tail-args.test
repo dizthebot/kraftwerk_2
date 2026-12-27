@@ -1,0 +1,34 @@
+# A tail call of an import without a prototype gets the arguments the code
+# sets. What an earlier call left in the registers is none (it was printed as
+# zeros, `sink(n, 7, 0, 0, ...)`), nor does it make xmm0/v0 a parameter of the
+# function itself.
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/tail_args.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"after_call","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=AFTER
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"merged","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=MERGED
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"looped","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LOOP
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"pointer","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PTR
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"with_double","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=DOUBLE
+# RUN: %clang --target=aarch64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/tail_args.c -o %t.a64.so
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"after_call","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=AFTER
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"merged","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=MERGED
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"looped","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=LOOP
+# RUN: kraftwerk-server %t.a64.so --tool=lift --tool-args='{"addr":"pointer","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=PTR
+# AFTER: after_call(uint64_t {{[a-z0-9]+}}, uint64_t [[N:[a-z0-9]+]]) {
+# AFTER: = sink([[N]], 7);
+# MERGED: merged(uint64_t [[P:[a-z0-9]+]], uint64_t [[N:[a-z0-9]+]]) {
+# MERGED: = sink([[P]], [[N]] + 1);
+# LOOP: looped(uint64_t {{[a-z0-9]+}}, uint64_t {{[a-z0-9]+}}) {
+# LOOP: = next({{[a-z0-9]+}});
+# LOOP: = sink({{[a-z0-9]+}}, 3);
+# The register the target was loaded into (`br x2`) is no argument.
+# PTR: pointer(uint64_t *{{[a-z0-9]+}}, uint64_t [[N:[a-z0-9]+]]) {
+# PTR: )([[N]], 4);
+# With a floating-point argument, no integer registers that are not set.
+# DOUBLE-NOT: undef
+# DOUBLE: = fsink(rdi << 1, {{.*}}xmm0
+
+# rax is no parameter: al is set on every way to a variadic call.
+# RUN: %clang --target=x86_64-linux-gnu -shared -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/tail_args_rax.s -o %t.rax.so
+# RUN: kraftwerk-server %t.rax.so --tool=lift --tool-args='{"addr":"scratch_rax","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=RAX
+# RAX: scratch_rax(uint64_t rdi, uint64_t rsi) {
+# RAX: = sink(rdi, 5);

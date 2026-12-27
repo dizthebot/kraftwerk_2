@@ -39,5 +39,5 @@
 #
 # 2. Dynamic target in rdx -> rax: calls `rdx(7)` directly.
 # RUN: kraftwerk-server %t/cfg --tool=lift --tool-args='{"addr":"caller_dyn","view":"c","abi":"win64"}' | FileCheck %s --check-prefix=DYN
-# DYN: (*(uint64_t (*)(uint64_t, uint64_t))rdx)(7, rdx)
+# DYN: (*(uint64_t (*)(uint64_t))rdx)(7)
 # DYN-NOT: _guard_dispatch_icall_nop
