@@ -512,6 +512,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
     ao.convention = *conv;
     ao.roots = {addr};
     ao.depth = 2;
+    ao.lift = std::make_shared<LiftSummaries>(ctx.session, *conv);
     ao.skipRoots = true;
     ao.snapshot = req.snapshot;
     AnalysisProgress prog;
@@ -528,14 +529,16 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
     watch.join();
     Session *sp = &ctx.session;
     x86::Convention c = *conv;
-    req.callees = [sp, c](uint64_t t) { return sp->summary(c, t); };
-    req.summarize = [sp, c, snap = req.snapshot, cancel = ctx.cancel](const std::vector<uint64_t> &fns) {
+    auto known = ao.lift;
+    req.callees = [known](uint64_t t) { return (*known)(t); };
+    req.summarize = [sp, c, known, snap = req.snapshot, cancel = ctx.cancel](const std::vector<uint64_t> &fns) {
       if (cancel && cancel->load())
         return;
       AnalysisOptions ao;
       ao.convention = c;
       ao.roots = fns;
       ao.depth = 1;
+      ao.lift = known;
       ao.snapshot = snap;
       AnalysisProgress prog;
       runAnalysis(*sp, ao, prog);
@@ -767,15 +770,17 @@ std::vector<Tool> makeTools() {
                  auto conv = common::parseConvention(abi.empty() ? "win64" : abi);
                  if (!conv || *conv == x86::Convention::None)
                    throw ToolError{"needs a calling convention"};
-                 if (!ctx.session.summary(*conv, addr)) {
+                 auto s = ctx.session.summary(*conv, addr);
+                 if (!s) {
                    AnalysisOptions ao;
                    ao.convention = *conv;
                    ao.roots = {addr};
                    ao.depth = 3;
+                   ao.lift = std::make_shared<LiftSummaries>(ctx.session, *conv);
                    AnalysisProgress prog;
                    runAnalysis(ctx.session, ao, prog);
+                   s = (*ao.lift)(addr);
                  }
-                 auto s = ctx.session.summary(*conv, addr);
                  if (!s)
                    throw ToolError{"no summary"};
                  return ctx.session.displayName(addr) + ": " +

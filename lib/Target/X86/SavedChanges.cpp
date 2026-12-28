@@ -27,7 +27,9 @@
 #include "kraftwerk/Target/X86/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/PassManager.h"
@@ -46,7 +48,7 @@ namespace {
 using Breaks = BinaryImage::CalleeFacts::Breaks;
 
 Breaks breaksOf(uint64_t entry, const BinaryImage &image, Convention conv,
-                MLIRContext *ctx, unsigned depth);
+                MLIRContext *ctx, unsigned levels);
 
 /// The constant a call or jump goes to, unless it is an import.
 std::optional<uint64_t> localTarget(Operation *op, Value target) {
@@ -188,9 +190,11 @@ private:
   SmallVector<std::pair<int64_t, mach::StoreOp>> stores;
 };
 
-/// What `entry` does that its convention does not allow.
+/// What `entry` does that its convention does not allow. `callees`: what it
+/// took the functions it calls to do.
 Breaks analyze(uint64_t entry, const BinaryImage &image, Convention conv,
-               MLIRContext *ctx, unsigned depth) {
+               MLIRContext *ctx, unsigned levels,
+               std::map<uint64_t, Breaks> &callees) {
   ScopedDiagnosticHandler silence(ctx, [](Diagnostic &) { return success(); });
   OwningOpRef<ModuleOp> mod = ModuleOp::create(UnknownLoc::get(ctx));
   LiftOptions lopts;
@@ -205,7 +209,12 @@ Breaks analyze(uint64_t entry, const BinaryImage &image, Convention conv,
   common::ConventionInfo ci = common::conventionInfo(conv, arch->arch);
   auto calleeOf = [&](Operation *op, Value target) {
     auto to = localTarget(op, target);
-    return to ? breaksOf(*to, image, conv, ctx, depth + 1) : Breaks();
+    if (!to)
+      return Breaks();
+    auto it = callees.find(*to);
+    if (it == callees.end())
+      it = callees.emplace(*to, breaksOf(*to, image, conv, ctx, levels - 1)).first;
+    return it->second;
   };
   // Its own calls take the return address off the stack, and keep to the
   // convention as far as the same analysis of them says.
@@ -326,40 +335,58 @@ Breaks analyze(uint64_t entry, const BinaryImage &image, Convention conv,
 
 thread_local bool analyzing = false; // no marks inside the analysis itself
 
-/// What the cache says about `entry`, analyzing it first if needed. A
-/// function being analyzed counts as keeping everything (recursion).
+/// What `entry` does against its convention, following `levels` levels of
+/// calls (a function calling itself is followed that far, too). It depends on
+/// nothing else: not on the lifts before, nor on other threads.
 Breaks breaksOf(uint64_t entry, const BinaryImage &image, Convention conv,
-                MLIRContext *ctx, unsigned depth) {
-  constexpr unsigned kMaxDepth = 4;
-  if (depth > kMaxDepth || !image.isExecutable(entry) ||
-      image.importAt(entry) || image.importThunks().count(entry))
+                MLIRContext *ctx, unsigned levels) {
+  if (!levels || !image.isExecutable(entry) || image.importAt(entry) ||
+      image.importThunks().count(entry))
     return {};
   auto &facts = image.calleeFacts();
-  const auto key = std::make_pair(entry, int(conv));
+  const auto key = std::make_tuple(entry, int(conv), levels);
+  std::vector<BinaryImage::CalleeFacts::Analysis> known;
   {
     std::lock_guard<std::mutex> g(facts.mu);
     if (auto it = facts.breaks.find(key); it != facts.breaks.end())
       return it->second;
-    if (depth > 0)
-      facts.breaks[key] = {}; // until known
+    if (auto it = facts.analyses.find({entry, int(conv)}); it != facts.analyses.end())
+      known = it->second;
   }
+  // Analyzed with another number of levels: the same if its callees are.
+  for (const auto &a : known)
+    if (llvm::all_of(a.callees, [&](const auto &c) {
+          return breaksOf(c.first, image, conv, ctx, levels - 1) == c.second;
+        })) {
+      std::lock_guard<std::mutex> g(facts.mu);
+      return facts.breaks[key] = a.result;
+    }
+  BinaryImage::CalleeFacts::Analysis a;
   const bool was = analyzing;
   analyzing = true;
-  Breaks breaks = analyze(entry, image, conv, ctx, depth);
+  a.result = analyze(entry, image, conv, ctx, levels, a.callees);
   analyzing = was;
   std::lock_guard<std::mutex> g(facts.mu);
-  facts.breaks[key] = breaks;
-  return breaks;
+  facts.breaks[key] = a.result;
+  Breaks result = a.result;
+  facts.analyses[{entry, int(conv)}].push_back(std::move(a));
+  return result;
+}
+
+constexpr unsigned kLevels = 5;
+
+/// The analysis lifts with the x86 front end.
+bool analyzes(Convention conv) {
+  auto arch = common::conventionArch(conv);
+  return conv != Convention::None && arch &&
+         (*arch == common::Arch::X86_64 || *arch == common::Arch::X86_32);
 }
 
 } // namespace
 
 void kraftwerk::x86::markSavedChanges(Operation *root, const BinaryImage &image,
                                       Convention conv) {
-  // x86 only: the analysis lifts with the x86 front end.
-  auto archOfConv = common::conventionArch(conv);
-  if (conv == Convention::None || analyzing || !archOfConv ||
-      (*archOfConv != common::Arch::X86_64 && *archOfConv != common::Arch::X86_32))
+  if (analyzing || !analyzes(conv))
     return;
   root->walk([&](Operation *op) {
     auto call = dyn_cast<mach::CallOp>(op);
@@ -371,7 +398,7 @@ void kraftwerk::x86::markSavedChanges(Operation *root, const BinaryImage &image,
     auto to = localTarget(op, call ? call.getTarget() : jump.getTarget());
     if (!to)
       return;
-    const Breaks breaks = breaksOf(*to, image, conv, op->getContext(), 0);
+    const Breaks breaks = breaksOf(*to, image, conv, op->getContext(), kLevels);
     auto mark = [&](StringRef name, const SmallVector<int32_t> &regs) {
       if (!regs.empty())
         op->setAttr(name, DenseI32ArrayAttr::get(op->getContext(), regs));
@@ -410,7 +437,15 @@ kraftwerk::x86::createMarkSavedChangesPass(const BinaryImage &image,
 Breaks kraftwerk::x86::conventionBreaksOf(const BinaryImage &image,
                                           uint64_t entry, Convention conv) {
   auto &facts = image.calleeFacts();
-  std::lock_guard<std::mutex> g(facts.mu);
-  auto it = facts.breaks.find({entry, int(conv)});
-  return it == facts.breaks.end() ? Breaks() : it->second;
+  {
+    std::lock_guard<std::mutex> g(facts.mu);
+    if (auto it = facts.breaks.find({entry, int(conv), kLevels}); it != facts.breaks.end())
+      return it->second;
+  }
+  if (!analyzes(conv))
+    return {};
+  MLIRContext ctx(MLIRContext::Threading::DISABLED);
+  ctx.loadDialect<mach::MachDialect, arith::ArithDialect, math::MathDialect,
+                  cf::ControlFlowDialect, func::FuncDialect>();
+  return breaksOf(entry, image, conv, &ctx, kLevels);
 }

@@ -1465,3 +1465,28 @@ stay unfound; Mach-O `__unwind_info` and PE32 have no seeds of their own beyond 
   `listingBefore` falls back to the best decode and `db` bytes when no
   decode ends exactly at the address (filler before a function decoding
   across its start made scrolling up return nothing after seconds).
+
+## Lifts that varied (2026-12-28)
+
+Two caches answered with whatever had been computed first:
+
+- Callee summaries: a lift's two-level analysis left summaries behind that
+  later lifts took as final. Now each lift has its own (`LiftSummaries`,
+  Analysis.h) and the session's are `provisional` unless they come from the
+  whole-binary analysis. Test: `test/Service/order-stable.test`.
+- `BinaryImage::CalleeFacts` (SavedChanges.cpp): a function being analyzed was
+  entered as "keeps to the convention" for other threads to see, and results
+  cut off at the depth limit were kept. One lift in a fresh project gave two
+  results (4 of 18 runs on a stripped libcurl). Now by address and levels
+  followed. No lit test (a race; found by repeating a lift and comparing the
+  `summaries` tables).
+
+To reproduce such things turn debug info off (`DEBUGINFOD_URLS=` and an empty
+`DEBUGINFOD_CACHE_PATH`): with prototypes nothing is inferred.
+
+Cost: separate `--tool=lift` processes no longer build on each other's
+summaries (four libcurl lifts: 20 s before, 50 s now).
+
+Open: a lift without the whole-binary analysis still drops arguments handed on
+untouched to a function beyond the two levels (`top` in order-stable.c prints
+`l1()`), and the summary says `complete`.

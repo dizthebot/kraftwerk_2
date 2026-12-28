@@ -18,11 +18,28 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace kraftwerk::service {
+
+/// The summaries one lift relies on: those of its own analysis and, before
+/// them, those of the whole-binary analysis. What other lifts looked at does
+/// not count, so a lift does not depend on what was lifted before it.
+class LiftSummaries {
+public:
+  LiftSummaries(Session &session, x86::Convention conv) : session(session), conv(conv) {}
+  std::optional<CallSummary> operator()(uint64_t addr) const;
+  void add(std::vector<std::pair<uint64_t, CallSummary>> list);
+
+private:
+  Session &session;
+  x86::Convention conv;
+  mutable std::mutex mu;
+  std::map<uint64_t, CallSummary> own;
+};
 
 struct AnalysisOptions {
   x86::Convention convention = x86::Convention::Win64;
@@ -33,6 +50,9 @@ struct AnalysisOptions {
   /// Do not summarize the roots themselves (lifting them is the caller's
   /// job).
   bool skipRoots = false;
+  /// For one lift (`depth` limited): the results go here, and into the session
+  /// only as provisional ones.
+  std::shared_ptr<LiftSummaries> lift;
   /// Keep summaries already in the session.
   bool reuse = true;
   bool resolve = true;

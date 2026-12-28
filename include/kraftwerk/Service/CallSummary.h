@@ -19,6 +19,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <tuple>
 
 namespace kraftwerk::service {
 
@@ -57,7 +58,18 @@ struct CallSummary {
   unsigned winFloatPositions = 0;
   int formatArg = -1;
   bool formatScanf = false, formatWide = false;
+  /// From the analysis before one lift, which stops a few levels down: its own
+  /// callees may have been unknown. Shown, but no other lift relies on it.
+  bool provisional = false;
   std::string source;     // "lifted", "import", or why it is unknown
+  bool operator==(const CallSummary &o) const {
+    auto all = [](const CallSummary &s) {
+      return std::tie(s.intArgs, s.fpArgs, s.stackArgs, s.returnsRax, s.returnsPair, s.returnsFP, s.fpRegs,
+                      s.complete, s.alsoReads, s.variadic, s.winFloatPositions, s.formatArg, s.formatScanf,
+                      s.formatWide, s.provisional, s.source);
+    };
+    return all(*this) == all(o);
+  }
   /// "i64 (rcx, rdx, xmm0, stack+1)" style prototype.
   std::string prototype(x86::Convention conv) const;
 };

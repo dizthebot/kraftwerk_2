@@ -2379,7 +2379,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
   }
   // Signatures first: they make the code the model sees much clearer
   // (not for a single function: that would analyze the whole binary).
-  if (no.only.empty() && s->summaries(conv).empty()) {
+  if (no.only.empty() && llvm::all_of(s->summaries(conv), [](auto &e) { return e.second.provisional; })) {
     setPhase("analyzing signatures");
     AnalysisOptions ao;
     ao.convention = conv;
@@ -5431,6 +5431,7 @@ void addRoutes(httplib::Server &svr) {
         ao.convention = *conv;
         ao.roots = {lr.addr};
         ao.depth = calleeDepth;
+        ao.lift = std::make_shared<LiftSummaries>(*s, *conv);
         ao.skipRoots = true;
         ao.snapshot = lr.snapshot;
         // The lift's cancel flag stops the callee analysis too.
@@ -5444,8 +5445,7 @@ void addRoutes(httplib::Server &svr) {
         runAnalysis(*s, ao, job->callees);
         job->callees.cancel = true; // ends the watcher
         watch.join();
-        x86::Convention c = *conv;
-        lr.callees = [s, c](uint64_t t) { return s->summary(c, t); };
+        lr.callees = [known = ao.lift](uint64_t t) { return (*known)(t); };
       }
       job->result = runLift(*img, lr);
       if (job->result.ok && !job->cancel) {

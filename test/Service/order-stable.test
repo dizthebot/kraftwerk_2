@@ -1,18 +1,23 @@
-# Lifting a function gives the same C no matter what was lifted before it in
-# the same project. A lift stores a summary (argument counts, return value)
-# for each callee it reaches within a two-level window; a later lift reuses
-# those. The summary a callee gets must not depend on which function was
-# lifted first (whether the callee sat at the edge of an earlier lift's
-# window, with its own callees still unknown), or the same function would
-# read differently from one session to the next. order-stable.py lifts `g`
-# in a project warmed by lifting `h f deep` and again warmed in the reverse
-# order; both must match.
-# Limit: the calls in this input read the same with and without summaries, so
-# this does not catch a wrong summary that is reused, only output that
-# depends on the order in other ways.
+# What was lifted before in a project does not change a lift. A lift
+# summarizes its callees two levels deep; the summaries at the edge know
+# nothing of their own callees, and a later lift took them as final: `l1` was
+# `void l1()` calling `l2()` after a lift of `top`, and `l1(rdi, rsi)` before.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/order-stable.c -o %t.elf
-# RUN: %python %S/../Inputs/order-stable.py kraftwerk-server %t.elf g h f deep | FileCheck %s
-# CHECK: 2 orders, 1 output
-# CHECK: uint64_t g(
-# CHECK: h((rdi << 1)
-# CHECK: f(rdi
+# RUN: %python %S/../Inputs/order-stable.py kraftwerk-server %t.elf top l1 l2 | FileCheck %s
+# CHECK: top: 6 orders, 1 output{{$}}
+# CHECK: l1: 6 orders, 1 output{{$}}
+# CHECK: void l1(uint64_t rdi, uint64_t rsi)
+# CHECK: l2(rdi, rsi);
+# CHECK: l2: 6 orders, 1 output{{$}}
+# CHECK: l3(rdi, rsi);
+
+# The whole-binary analysis knows every callee: lifts use its summaries, and
+# a lift before it leaves none behind that it would keep.
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"top","abi":"sysv","view":"c"}' > /dev/null
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=analyze_all --tool-args='{"abi":"sysv"}'
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"l1","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ALL
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"_start","abi":"sysv","view":"c"}' > /dev/null
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"top","abi":"sysv","view":"c","eval_loops":false}' | FileCheck %s --check-prefix=TOP
+# ALL: l2(rdi, rsi);
+# TOP: l1(rdi, rsi);

@@ -1029,7 +1029,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 55; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits; 19: calls through a choice of two code addresses split into an if, field-named variables are identifiers; 20: lane-wise selects and int/float conversions of vectors; 21: typed indirect calls, half, literal structs, reductions, wider intrinsics, lane-truncated narrow arithmetic; 22: named data (RTTI vftables) stored, returned or passed as values; 23: virtual calls RTTI resolves, `this` of C++ classes with fields; 24: code addresses stored, passed or returned print as functions; 25: zero writable globals dereferenced as pointers are not folded in snapshots; 26: strings at named data addresses print as literals; 27: calls with a pushed return address, unflattening, image base from the PEB; 28: devirtualization through calls that never return, unused rdtsc dropped; 29: devirtualization through virtual branches on merged flags, bits of stack addresses; 30: virtual loops and recursion, virtual flags kept in memory, pop to an address based on rsp; 31: returns shared by jumps and calls, registers read after a call keep their value before it; 32: virtual machines with their context in a global, overwritten context stores dropped; 33: callee-saved registers a local callee changes are not carried across its calls; 34: devirtualization: stack addresses exact by the alignment at entry, stores to one of a few image addresses; 35: devirtualization: branches the path decides, junk under the branches taken; 36: devirtualization: store addresses with many inputs proven before globals are forgotten; 37: devirtualization: overlapping branches joined, known bits of a part read at its own offset, values by two conditions; 38: devirtualization: virtual loops that go on at one of two merged addresses; 39: devirtualization: limits that grow, bytecode told apart by its whole address; 40: devirtualization: flags of the stack pointer; 41: devirtualization: store addresses that many nested decisions choose; 42: registers a callee reads against its convention are passed to it; 43: devirtualization: stores into arrays on the stack, indexed by a counter; 44: devirtualization: machines that read their code with wide loads, stack addresses as control values, calls that keep the caller's stack; 45: devirtualization: ways told apart until they are needed, stack addresses by a condition in memory; 46: AArch64 literal pools and jump tables in writable code, privileged system registers; 47: AArch64 strings kept with the code print as literals, unaligned addresses are no functions; 48: ELF files packed in firmware mapped at addresses of their own; 49: the optimized IR's own stack cut to what is used, its slots named; 50: registers an unknown callee leaves behind are no arguments of the next call; 51: results in two registers (rax:rdx, x0:x1); 52: tail calls get no registers an earlier call left behind; 53: floating-point results from the machine code, structs in several registers, arguments passed on, classes of objects; 54: classes of objects in fields and returned by calls; 55: classes returned through memory where the name does not tell (System V)
+  constexpr int kLiftFormat = 56; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits; 19: calls through a choice of two code addresses split into an if, field-named variables are identifiers; 20: lane-wise selects and int/float conversions of vectors; 21: typed indirect calls, half, literal structs, reductions, wider intrinsics, lane-truncated narrow arithmetic; 22: named data (RTTI vftables) stored, returned or passed as values; 23: virtual calls RTTI resolves, `this` of C++ classes with fields; 24: code addresses stored, passed or returned print as functions; 25: zero writable globals dereferenced as pointers are not folded in snapshots; 26: strings at named data addresses print as literals; 27: calls with a pushed return address, unflattening, image base from the PEB; 28: devirtualization through calls that never return, unused rdtsc dropped; 29: devirtualization through virtual branches on merged flags, bits of stack addresses; 30: virtual loops and recursion, virtual flags kept in memory, pop to an address based on rsp; 31: returns shared by jumps and calls, registers read after a call keep their value before it; 32: virtual machines with their context in a global, overwritten context stores dropped; 33: callee-saved registers a local callee changes are not carried across its calls; 34: devirtualization: stack addresses exact by the alignment at entry, stores to one of a few image addresses; 35: devirtualization: branches the path decides, junk under the branches taken; 36: devirtualization: store addresses with many inputs proven before globals are forgotten; 37: devirtualization: overlapping branches joined, known bits of a part read at its own offset, values by two conditions; 38: devirtualization: virtual loops that go on at one of two merged addresses; 39: devirtualization: limits that grow, bytecode told apart by its whole address; 40: devirtualization: flags of the stack pointer; 41: devirtualization: store addresses that many nested decisions choose; 42: registers a callee reads against its convention are passed to it; 43: devirtualization: stores into arrays on the stack, indexed by a counter; 44: devirtualization: machines that read their code with wide loads, stack addresses as control values, calls that keep the caller's stack; 45: devirtualization: ways told apart until they are needed, stack addresses by a condition in memory; 46: AArch64 literal pools and jump tables in writable code, privileged system registers; 47: AArch64 strings kept with the code print as literals, unaligned addresses are no functions; 48: ELF files packed in firmware mapped at addresses of their own; 49: the optimized IR's own stack cut to what is used, its slots named; 50: registers an unknown callee leaves behind are no arguments of the next call; 51: results in two registers (rax:rdx, x0:x1); 52: tail calls get no registers an earlier call left behind; 53: floating-point results from the machine code, structs in several registers, arguments passed on, classes of objects; 54: classes of objects in fields and returned by calls; 55: classes returned through memory where the name does not tell (System V); 56: a lift does not depend on lifts before it or on threads (provisional summaries, registers callees use against the convention)
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -1117,9 +1117,10 @@ void Session::openDatabase() {
       c.fpRegs = 1 + unsigned(ret >> 1 & 3);
       c.returnsFP = unsigned(ret) & ~7u;
     }
-    int flags = sqlite3_column_int(st, 7); // 1 complete, 2 variadic, bits 8-11 Win64 float positions, 12-27 alsoReads
+    int flags = sqlite3_column_int(st, 7); // 1 complete, 2 variadic, 4 provisional, bits 8-11 Win64 float positions, 12-27 alsoReads
     c.complete = flags & 1;
     c.variadic = flags & 2;
+    c.provisional = flags & 4;
     c.winFloatPositions = unsigned(flags >> 8) & 0xf;
     c.alsoReads = unsigned(flags >> 12) & 0xffff;
     c.source = text(st, 8);
@@ -1177,7 +1178,7 @@ std::optional<CallSummary> Session::summary(x86::Convention conv,
   if (it == sums.end())
     return std::nullopt;
   auto s = it->second.find(addr);
-  if (s == it->second.end())
+  if (s == it->second.end() || s->second.provisional)
     return std::nullopt;
   return s->second;
 }
@@ -1190,14 +1191,20 @@ std::map<uint64_t, CallSummary> Session::summaries(x86::Convention conv) const {
 
 void Session::setSummaries(
     x86::Convention conv,
-    const std::vector<std::pair<uint64_t, CallSummary>> &list) {
+    const std::vector<std::pair<uint64_t, CallSummary>> &given) {
+  std::vector<std::pair<uint64_t, CallSummary>> list;
   int64_t state;
   {
     std::lock_guard<std::mutex> g(mu);
     state = imageState;
     auto &m = sums[{int(conv), state}];
-    for (auto &[a, c] : list)
+    for (auto &[a, c] : given) {
+      auto old = m.find(a);
+      if (c.provisional && old != m.end() && (!old->second.provisional || old->second == c))
+        continue;
       m[a] = c;
+      list.push_back({a, c});
+    }
   }
   std::lock_guard<std::mutex> g(dbMu);
   if (!db || list.empty())
@@ -1217,7 +1224,7 @@ void Session::setSummaries(
     sqlite3_bind_int(st, 7, c.returnsFP    ? int(c.returnsFP | (c.returnsRax ? 1 : 0) | (c.fpRegs - 1) << 1)
                             : c.returnsRax ? (c.returnsPair ? 2 : 1)
                                            : 0);
-    sqlite3_bind_int(st, 8, (c.complete ? 1 : 0) | (c.variadic ? 2 : 0) |
+    sqlite3_bind_int(st, 8, (c.complete ? 1 : 0) | (c.variadic ? 2 : 0) | (c.provisional ? 4 : 0) |
                                 int((c.winFloatPositions & 0xf) << 8) |
                                 int((c.alsoReads & 0xffff) << 12));
     sqlite3_bind_text(st, 9, c.source.c_str(), -1, SQLITE_TRANSIENT);
@@ -1228,12 +1235,46 @@ void Session::setSummaries(
   dbExec("COMMIT;");
 }
 
+std::optional<CallSummary> Session::rememberedSummary(const SummaryKey &key,
+                                                      const SummaryLookup &lookup) const {
+  std::vector<SummaryTrace> traces;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    auto it = summaryTraces.find({imageState, key});
+    if (it == summaryTraces.end())
+      return std::nullopt;
+    traces = it->second;
+  }
+  for (const SummaryTrace &t : traces)
+    if (llvm::all_of(t.seen, [&](auto &s) { return lookup(s.first) == s.second; }))
+      return t.result;
+  return std::nullopt;
+}
+
+void Session::rememberSummary(const SummaryKey &key, SummaryTrace trace, uint64_t generation) {
+  std::lock_guard<std::mutex> g(mu);
+  if (generation != summaryGen)
+    return; // types changed meanwhile
+  constexpr size_t kMaxTraces = 4;
+  auto &v = summaryTraces[{imageState, key}];
+  if (v.size() >= kMaxTraces)
+    v.erase(v.begin());
+  v.push_back(std::move(trace));
+}
+
+uint64_t Session::summaryGeneration() const {
+  std::lock_guard<std::mutex> g(mu);
+  return summaryGen;
+}
+
 void Session::clearSummaries() {
   {
     std::lock_guard<std::mutex> g(mu);
     sums.erase({0, imageState});
     sums.erase({1, imageState});
     sums.erase({2, imageState});
+    summaryTraces.clear();
+    ++summaryGen;
   }
   std::lock_guard<std::mutex> g(dbMu);
   if (db)

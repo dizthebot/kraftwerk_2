@@ -1,36 +1,35 @@
 #!/usr/bin/env python3
-"""order-stable.py SERVER BIN TARGET WARM...: lifts TARGET twice, each time
-in a shared project directory that was first warmed by lifting the WARM
-functions -- once in the given order, once reversed. A summary a warm-up
-lift stored must not change TARGET's output, so both runs must match. Prints
-how many different TARGET outputs there were, then the first. The elapsed
-time at the end of a lift's summary line ("; 0.05s") does not count."""
+"""order-stable.py SERVER BIN FUNCTION...: lifts the functions in every order,
+each order in a project directory of its own, and compares each function's text
+with the one it gets as the first lift of a project. Prints that text and
+`FUNCTION: N orders, M outputs`. The elapsed time at the end of a lift's
+summary line ("; 0.05s") does not count."""
 
+import itertools
+import json
 import re
 import subprocess
 import sys
 import tempfile
 
-server, binary, target = sys.argv[1], sys.argv[2], sys.argv[3]
-warm = sys.argv[4:]
+server, binary, *functions = sys.argv[1:]
 
 
-def lift(addr, project):
-    args = '{"addr":"%s","abi":"sysv","view":"c"}' % addr
-    return subprocess.run(
-        [server, binary, "--tool=lift", "--tool-args=" + args,
-         "--project-dir=" + project],
-        stdout=subprocess.PIPE, check=True).stdout.decode()
+def lift(function, project):
+    args = json.dumps({"addr": function, "abi": "sysv", "view": "c"})
+    out = subprocess.run([server, binary, "--tool=lift", "--tool-args=" + args, "--project-dir=" + project],
+                         stdout=subprocess.PIPE, check=True).stdout.decode()
+    return re.sub(r"; \d+\.\d+s$", "", out, flags=re.M)
 
 
-outputs = []
-for order in (warm, list(reversed(warm))):
-    with tempfile.TemporaryDirectory() as d:
-        for a in order:
-            lift(a, d)
-        outputs.append(lift(target, d))
-
-n = len({re.sub(r"; \d+\.\d+s$", "", o, flags=re.M) for o in outputs})
-print(f"{len(outputs)} orders, {n} output{'s' if n > 1 else ''}")
-sys.stdout.write(outputs[0])
-sys.exit(n != 1)
+texts = {f: [] for f in functions}
+for order in itertools.permutations(functions):
+    with tempfile.TemporaryDirectory() as project:
+        for i, f in enumerate(order):
+            text = lift(f, project)
+            texts[f].insert(0 if i == 0 else len(texts[f]), text)
+for f in functions:
+    n = len(set(texts[f]))
+    print(f"{f}: {len(texts[f])} orders, {n} output{'s' if n > 1 else ''}")
+    sys.stdout.write(texts[f][0])
+sys.exit(any(len(set(t)) != 1 for t in texts.values()))

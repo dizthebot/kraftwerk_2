@@ -145,6 +145,25 @@ std::vector<uint64_t> service::bottomUpOrder(Session &session,
   return out;
 }
 
+std::optional<CallSummary> LiftSummaries::operator()(uint64_t addr) const {
+  if (auto s = session.summary(conv, addr))
+    return s;
+  std::lock_guard<std::mutex> g(mu);
+  auto it = own.find(addr);
+  return it == own.end() ? std::nullopt : std::optional(it->second);
+}
+
+void LiftSummaries::add(std::vector<std::pair<uint64_t, CallSummary>> list) {
+  for (auto &[a, s] : list)
+    s.provisional = true;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    for (auto &[a, s] : list)
+      own[a] = s;
+  }
+  session.setSummaries(conv, list);
+}
+
 void service::runAnalysis(Session &session, const AnalysisOptions &opts,
                           AnalysisProgress &progress) {
   progress.running = true;
@@ -240,11 +259,39 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
     for (unsigned d : deps)
       dependents[d].push_back(c);
   }
+  SummaryLookup lookup = [&](uint64_t t) {
+    return opts.lift ? (*opts.lift)(t) : session.summary(opts.convention, t);
+  };
+  auto store = [&](const std::vector<std::pair<uint64_t, CallSummary>> &list) {
+    if (opts.lift)
+      opts.lift->add(list);
+    else
+      session.setSummaries(opts.convention, list);
+  };
+  auto summarize = [&](uint64_t addr, bool vtableUnion) {
+    setVtableUnion(vtableUnion);
+    unsigned snapshot = opts.snapshot ? 1 + unsigned(*opts.snapshot) : 0;
+    Session::SummaryKey key{opts.convention, addr,
+                            unsigned(opts.resolve) | unsigned(vtableUnion) << 1 | snapshot << 2};
+    if (opts.reuse)
+      if (auto s = session.rememberedSummary(key, lookup))
+        return *s;
+    uint64_t generation = session.summaryGeneration();
+    Session::SummaryTrace trace;
+    SummaryLookup traced = [&](uint64_t t) {
+      return trace.seen.try_emplace(t, lookup(t)).first->second;
+    };
+    trace.result = summarizeFunction(*img, addr, opts.convention, traced, opts.resolve, &progress.cancel);
+    CallSummary s = trace.result;
+    if (!progress.cancel)
+      session.rememberSummary(key, std::move(trace), generation);
+    return s;
+  };
   auto needed = [&](unsigned v) {
     uint64_t a = g.nodes[v];
     if (opts.skipRoots && rootSet.count(a))
       return false;
-    return !(opts.reuse && session.summary(opts.convention, a));
+    return !(opts.reuse && lookup(a));
   };
   unsigned total = 0;
   for (unsigned v = 0; v < g.nodes.size(); ++v)
@@ -260,20 +307,14 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
     if (!pending[c])
       ready.push_back(c);
 
-  SummaryLookup lookup = [&](uint64_t t) {
-    return session.summary(opts.convention, t);
-  };
   std::vector<std::thread> pool;
   for (unsigned t = 0; t < threads; ++t)
     pool.emplace_back([&] {
       BinaryImage::ScopedSnapshot snap(opts.snapshot);
-      // Bottom-up along direct calls only: vtable slot functions are not
-      // ordered before their callers, so their unions wait for step 3.
-      setVtableUnion(false);
       std::vector<std::pair<uint64_t, CallSummary>> batch;
       auto flush = [&] {
         if (!batch.empty())
-          session.setSummaries(opts.convention, batch);
+          store(batch);
         batch.clear();
       };
       for (;;) {
@@ -293,9 +334,9 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
             break;
           if (!needed(v))
             continue;
-          CallSummary s = summarizeFunction(*img, g.nodes[v], opts.convention,
-                                            lookup, opts.resolve,
-                                            &progress.cancel);
+          // Bottom-up along direct calls only: vtable slot functions are not
+          // ordered before their callers, so their unions wait for step 3.
+          CallSummary s = summarize(g.nodes[v], /*vtableUnion=*/false);
           if (!s.complete)
             ++progress.incomplete;
           if (s.source.rfind("lift failed", 0) == 0)
@@ -340,7 +381,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
         preds[w].push_back(v);
     std::vector<unsigned> todo;
     for (unsigned v = 0; v < g.nodes.size(); ++v)
-      if (auto cs = session.summary(opts.convention, g.nodes[v]);
+      if (auto cs = lookup(g.nodes[v]);
           cs && allRegs(*cs))
         todo.push_back(v);
     auto same = [](const CallSummary &a, const CallSummary &b) {
@@ -355,14 +396,12 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       std::vector<CallSummary> results(todo.size());
       parallelFor(todo.size(), threads, progress.cancel, [&](unsigned k) {
         BinaryImage::ScopedSnapshot snap(opts.snapshot);
-        setVtableUnion(true);
-        results[k] = summarizeFunction(*img, g.nodes[todo[k]], opts.convention,
-                                       lookup, opts.resolve, &progress.cancel);
+        results[k] = summarize(g.nodes[todo[k]], /*vtableUnion=*/true);
       });
       std::vector<std::pair<uint64_t, CallSummary>> batch;
       std::set<unsigned> next;
       for (unsigned k = 0; k < todo.size(); ++k) {
-        auto old = session.summary(opts.convention, g.nodes[todo[k]]);
+        auto old = lookup(g.nodes[todo[k]]);
         if (old && same(*old, results[k]))
           continue;
         batch.push_back({g.nodes[todo[k]], results[k]});
@@ -371,7 +410,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       }
       if (progress.cancel)
         break;
-      session.setSummaries(opts.convention, batch);
+      store(batch);
       todo.assign(next.begin(), next.end());
     }
   }

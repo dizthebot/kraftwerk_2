@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 struct sqlite3;
@@ -147,11 +148,33 @@ public:
   const std::string &databasePath() const { return dbPath; }
 
   //===--- Function summaries (per convention; see CallSummary.h) -------===//
+  /// What the whole-binary analysis found (no provisional ones: a lift sees
+  /// those of its own analysis, LiftSummaries in Analysis.h).
   std::optional<CallSummary> summary(x86::Convention conv, uint64_t addr) const;
+  /// All of them, provisional ones too (to show).
   std::map<uint64_t, CallSummary> summaries(x86::Convention conv) const;
+  /// (A provisional one does not replace one that is not.)
   void setSummaries(x86::Convention conv,
                     const std::vector<std::pair<uint64_t, CallSummary>> &s);
   void clearSummaries();
+  /// Summaries computed in this process, with what each lookup of a callee
+  /// said: good again where every lookup still says the same.
+  struct SummaryKey {
+    x86::Convention conv;
+    uint64_t addr;
+    unsigned options;
+    bool operator<(const SummaryKey &o) const {
+      return std::tie(conv, addr, options) < std::tie(o.conv, o.addr, o.options);
+    }
+  };
+  struct SummaryTrace {
+    std::map<uint64_t, std::optional<CallSummary>> seen;
+    CallSummary result;
+  };
+  std::optional<CallSummary> rememberedSummary(const SummaryKey &key, const SummaryLookup &lookup) const;
+  /// `generation`: summaryGeneration() from before it was computed.
+  void rememberSummary(const SummaryKey &key, SummaryTrace trace, uint64_t generation);
+  uint64_t summaryGeneration() const;
 
   //===--- Names and comments -----------------------------------------===//
   std::string nameAt(uint64_t addr) const; // empty if none
@@ -490,6 +513,8 @@ private:
   std::map<std::string, std::string> extras;
   /// Summaries by (convention, imageState) -> address.
   std::map<std::pair<int, int64_t>, std::map<uint64_t, CallSummary>> sums;
+  std::map<std::pair<int64_t, SummaryKey>, std::vector<SummaryTrace>> summaryTraces;
+  uint64_t summaryGen = 0;
   /// stateOfImage() without what it adds: the lowest three bits are 0 (as
   /// loaded, or a dump) or 1 (after the loader emulation).
   int64_t imageState = 0;

@@ -16,6 +16,7 @@
 #include <set>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace llvm::object {
@@ -397,9 +398,21 @@ public:
       std::vector<unsigned> reads;   // passes no argument, but used (sorted)
       /// Volatile registers after it, and what of the entry they come from.
       std::vector<std::pair<unsigned, unsigned>> carries;
+      bool operator==(const Breaks &o) const {
+        return changed == o.changed && reads == o.reads && carries == o.carries;
+      }
+    };
+    /// A result, and what it took its own callees to do: the same wherever
+    /// they do the same.
+    struct Analysis {
+      std::map<uint64_t, Breaks> callees;
+      Breaks result;
     };
     std::mutex mu;
-    std::map<std::pair<uint64_t, int>, Breaks> breaks;
+    /// By address, convention and how many levels of calls were followed: what
+    /// is known of a function must not depend on who asked first.
+    std::map<std::tuple<uint64_t, int, unsigned>, Breaks> breaks;
+    std::map<std::pair<uint64_t, int>, std::vector<Analysis>> analyses;
   };
   CalleeFacts &calleeFacts() const { return *facts; }
 
