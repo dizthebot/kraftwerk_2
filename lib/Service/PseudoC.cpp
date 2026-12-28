@@ -316,7 +316,7 @@ class Printer {
   void TypeObjects() {
     for (auto &[v, o] : objects) {
       auto *i = llvm::dyn_cast<llvm::Instruction>(v);
-      if (!i || var_types.count(i) || folded.count(i))
+      if (!i || i->use_empty() || var_types.count(i) || folded.count(i))
         continue;
       std::function<bool(const llvm::Value *)> fits = [&](const llvm::Value *x) {
         for (const llvm::User *u : x->users()) {

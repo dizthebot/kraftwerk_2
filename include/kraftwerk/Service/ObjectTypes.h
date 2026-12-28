@@ -6,7 +6,7 @@
 // virtual calls go. A class is known from a declared parameter type, from the
 // methods and constructors an object is passed to and from the vftables stored
 // into it; the most derived of them counts, classes that do not fit together
-// give none. A virtual call reaches the slot's function in that class or in
+// give none. What a field points to or a call returns: ObjectFlow.h. A virtual call reaches the slot's function in that class or in
 // one derived from it; an object made here and never shown to unknown code
 // before has exactly its class.
 //
@@ -37,6 +37,9 @@ std::optional<size_t> classOfType(const RttiInfo &rtti, llvm::StringRef type);
 /// be a static member function (an Itanium mangling does not tell).
 std::optional<size_t> classOfThis(const BinaryImage &image, const RttiInfo &rtti, uint64_t addr,
                                   bool sure);
+
+/// Whether a mangled name is that of a constructor or destructor.
+bool isConstructor(llvm::StringRef symbol);
 
 /// The parameter of the C view `f` of a method that is `this`: the one with
 /// that name, else the first (ecx on i386: thiscall).

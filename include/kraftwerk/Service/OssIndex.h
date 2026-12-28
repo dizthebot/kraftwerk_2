@@ -60,6 +60,20 @@ struct OssBinaryReport {
   std::vector<OssLibraryMatch> libraries;
   std::vector<OssFunctionMatch> functions;
   unsigned scannedFunctions = 0;
+  /// True when the matches look like noise against an out-of-distribution
+  /// image: many unrelated projects, none forming a real cluster (e.g. a
+  /// whole hypervisor "matching" curl + sqlite + libpng at a few functions
+  /// each). `apply_names` refuses in this state unless forced.
+  bool outOfDistribution = false;
+  /// One line explaining `outOfDistribution`, empty when the report is clean.
+  std::string qualityNote;
+};
+
+struct OssApplyResult {
+  unsigned renamed = 0;
+  bool refused = false;      // out-of-distribution and not forced
+  std::string reason;        // why refused
+  std::vector<uint64_t> addrs; // addresses actually renamed
 };
 
 struct OssMatchOptions {
@@ -136,6 +150,15 @@ public:
   /// Formats `report` as concise human-readable text and optional JSON.
   static std::string formatReport(const OssBinaryReport &report,
                                   llvm::json::Object *out = nullptr);
+
+  /// Renames the high-confidence (score >= 0.85) matches of `report` that are
+  /// still `sub_*` in `session`, tagging them with provenance "oss_identify"
+  /// so `reset_names` can undo the batch. Refuses without renaming when the
+  /// report is out-of-distribution unless `force` is true. The threshold 0.85
+  /// is the minimum score to apply.
+  static OssApplyResult applyNames(Session &session,
+                                   const OssBinaryReport &report,
+                                   bool force = false);
 
 private:
   struct Project {

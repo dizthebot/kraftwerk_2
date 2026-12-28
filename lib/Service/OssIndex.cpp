@@ -1010,7 +1010,57 @@ OssBinaryReport OssIndex::matchBinary(Session &session,
               return a.score > b.score;
             });
 
+  // Out-of-distribution guard: a real statically-linked library shows up as
+  // one dominant cluster of matched functions. When instead several unrelated
+  // projects each match only a handful, the matches are almost certainly
+  // fuzzy noise against an image the index never saw (e.g. a hypervisor
+  // "matching" curl, sqlite and libpng at once). Flag that so a caller does
+  // not silently stamp dozens of bogus names.
+  unsigned clustered = 0, strong = 0;
+  for (const OssLibraryMatch &lm : report.libraries) {
+    if (lm.matchedFunctions >= 8)
+      ++clustered;
+    if (lm.matchedFunctions >= 8 && lm.confidence >= 0.80)
+      ++strong;
+  }
+  if (strong == 0 && report.libraries.size() >= 3) {
+    report.outOfDistribution = true;
+    report.qualityNote =
+        formatv("{0} projects matched but none forms a cluster (>=8 functions "
+                "at high confidence); the matches are likely noise against an "
+                "image the index does not cover. Names were not applied; pass "
+                "force to override.",
+                report.libraries.size());
+  } else if (clustered == 0 && !report.functions.empty() &&
+             report.functions.front().score < 0.95) {
+    report.outOfDistribution = true;
+    report.qualityNote =
+        "no library formed a cluster of matched functions; treat individual "
+        "matches as weak hints, not identifications.";
+  }
+
   return report;
+}
+
+OssApplyResult OssIndex::applyNames(Session &session,
+                                    const OssBinaryReport &report, bool force) {
+  OssApplyResult r;
+  if (report.outOfDistribution && !force) {
+    r.refused = true;
+    r.reason = report.qualityNote;
+    return r;
+  }
+  for (const OssFunctionMatch &fm : report.functions) {
+    if (fm.score < 0.85)
+      continue;
+    if (!llvm::StringRef(session.displayName(fm.addr)).starts_with("sub_"))
+      continue;
+    session.setName(fm.addr, fm.funcName);
+    r.addrs.push_back(fm.addr);
+    ++r.renamed;
+  }
+  session.tagAutoNames(r.addrs, "oss_identify");
+  return r;
 }
 
 std::vector<OssFunctionMatch> OssIndex::findFunctionCandidates(
@@ -1135,6 +1185,8 @@ std::string OssIndex::formatReport(const OssBinaryReport &report,
 
   os << "OSS library identification (scanned " << report.scannedFunctions
      << " functions, " << report.functions.size() << " matched):\n";
+  if (report.outOfDistribution)
+    os << "  WARNING: " << report.qualityNote << "\n";
   json::Array jLibs;
   if (report.libraries.empty()) {
     os << "  no indexed OSS libraries matched\n";
@@ -1196,6 +1248,9 @@ std::string OssIndex::formatReport(const OssBinaryReport &report,
     (*out)["scanned_functions"] = int64_t(report.scannedFunctions);
     (*out)["libraries"] = std::move(jLibs);
     (*out)["functions"] = std::move(jFuncs);
+    (*out)["out_of_distribution"] = report.outOfDistribution;
+    if (!report.qualityNote.empty())
+      (*out)["quality_note"] = report.qualityNote;
   }
   return text;
 }

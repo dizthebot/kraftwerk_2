@@ -483,6 +483,61 @@ void Session::setName(uint64_t addr, const std::string &name) {
   renameInLifts(addr, oldName, name.empty() ? displayName(addr) : name);
 }
 
+// Provenance of auto-applied names is kept in the `extra` store, one JSON
+// array of hex addresses per source (key "autoname:<source>").
+void Session::tagAutoNames(const std::vector<uint64_t> &addrs,
+                           const std::string &source) {
+  if (addrs.empty())
+    return;
+  std::string key = "autoname:" + source;
+  std::set<uint64_t> all;
+  for (uint64_t a : autoNamed(source))
+    all.insert(a);
+  for (uint64_t a : addrs)
+    all.insert(a);
+  llvm::json::Array arr;
+  for (uint64_t a : all)
+    arr.push_back("0x" + llvm::utohexstr(a, true));
+  std::string t;
+  llvm::raw_string_ostream os(t);
+  os << llvm::json::Value(std::move(arr));
+  setExtra(key, os.str());
+}
+
+std::vector<uint64_t> Session::autoNamed(const std::string &source) const {
+  std::vector<uint64_t> out;
+  std::string cur = extra("autoname:" + source);
+  if (cur.empty())
+    return out;
+  auto v = llvm::json::parse(cur);
+  if (!v) {
+    llvm::consumeError(v.takeError());
+    return out;
+  }
+  if (const llvm::json::Array *arr = v->getAsArray())
+    for (const llvm::json::Value &e : *arr)
+      if (auto s = e.getAsString()) {
+        llvm::StringRef r = *s;
+        r.consume_front("0x");
+        uint64_t a;
+        if (!r.getAsInteger(16, a))
+          out.push_back(a);
+      }
+  return out;
+}
+
+unsigned Session::resetAutoNames(const std::string &source) {
+  unsigned cleared = 0;
+  for (uint64_t a : autoNamed(source)) {
+    if (!shownNameAt(a).empty()) {
+      setName(a, "");
+      ++cleared;
+    }
+  }
+  setExtra("autoname:" + source, "");
+  return cleared;
+}
+
 std::map<std::string, std::string> Session::varNames(uint64_t func) const {
   std::lock_guard<std::mutex> g(mu);
   auto it = userVarNames.find(func);
@@ -974,7 +1029,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 53; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits; 19: calls through a choice of two code addresses split into an if, field-named variables are identifiers; 20: lane-wise selects and int/float conversions of vectors; 21: typed indirect calls, half, literal structs, reductions, wider intrinsics, lane-truncated narrow arithmetic; 22: named data (RTTI vftables) stored, returned or passed as values; 23: virtual calls RTTI resolves, `this` of C++ classes with fields; 24: code addresses stored, passed or returned print as functions; 25: zero writable globals dereferenced as pointers are not folded in snapshots; 26: strings at named data addresses print as literals; 27: calls with a pushed return address, unflattening, image base from the PEB; 28: devirtualization through calls that never return, unused rdtsc dropped; 29: devirtualization through virtual branches on merged flags, bits of stack addresses; 30: virtual loops and recursion, virtual flags kept in memory, pop to an address based on rsp; 31: returns shared by jumps and calls, registers read after a call keep their value before it; 32: virtual machines with their context in a global, overwritten context stores dropped; 33: callee-saved registers a local callee changes are not carried across its calls; 34: devirtualization: stack addresses exact by the alignment at entry, stores to one of a few image addresses; 35: devirtualization: branches the path decides, junk under the branches taken; 36: devirtualization: store addresses with many inputs proven before globals are forgotten; 37: devirtualization: overlapping branches joined, known bits of a part read at its own offset, values by two conditions; 38: devirtualization: virtual loops that go on at one of two merged addresses; 39: devirtualization: limits that grow, bytecode told apart by its whole address; 40: devirtualization: flags of the stack pointer; 41: devirtualization: store addresses that many nested decisions choose; 42: registers a callee reads against its convention are passed to it; 43: devirtualization: stores into arrays on the stack, indexed by a counter; 44: devirtualization: machines that read their code with wide loads, stack addresses as control values, calls that keep the caller's stack; 45: devirtualization: ways told apart until they are needed, stack addresses by a condition in memory; 46: AArch64 literal pools and jump tables in writable code, privileged system registers; 47: AArch64 strings kept with the code print as literals, unaligned addresses are no functions; 48: ELF files packed in firmware mapped at addresses of their own; 49: the optimized IR's own stack cut to what is used, its slots named; 50: registers an unknown callee leaves behind are no arguments of the next call; 51: results in two registers (rax:rdx, x0:x1); 52: tail calls get no registers an earlier call left behind; 53: floating-point results from the machine code, structs in several registers, arguments passed on, classes of objects
+  constexpr int kLiftFormat = 55; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors; 9: types of temporaries, parameter and return types from library calls; 10: the optimized IR names values after the C variables; 11: copy-only variable keys, own parameters passed on, variadic -mno-sse, Win64, Apple arm64; 12: variadic import arguments from formats, Win64 positions, call stack reads include the return address; 13: KUSER_SHARED_DATA (SharedUserData->Field), union members by access width; 14: loops computed at lift time, registers read after calls as opaque values, TEB/PEB fields; 15: code addresses chosen as call targets print as functions; 16: returning blocks copied per call target (direct calls); 17: sums whose stack-pointer terms cancel fold (table loads); 18: switch defaults are exits when nothing else exits; 19: calls through a choice of two code addresses split into an if, field-named variables are identifiers; 20: lane-wise selects and int/float conversions of vectors; 21: typed indirect calls, half, literal structs, reductions, wider intrinsics, lane-truncated narrow arithmetic; 22: named data (RTTI vftables) stored, returned or passed as values; 23: virtual calls RTTI resolves, `this` of C++ classes with fields; 24: code addresses stored, passed or returned print as functions; 25: zero writable globals dereferenced as pointers are not folded in snapshots; 26: strings at named data addresses print as literals; 27: calls with a pushed return address, unflattening, image base from the PEB; 28: devirtualization through calls that never return, unused rdtsc dropped; 29: devirtualization through virtual branches on merged flags, bits of stack addresses; 30: virtual loops and recursion, virtual flags kept in memory, pop to an address based on rsp; 31: returns shared by jumps and calls, registers read after a call keep their value before it; 32: virtual machines with their context in a global, overwritten context stores dropped; 33: callee-saved registers a local callee changes are not carried across its calls; 34: devirtualization: stack addresses exact by the alignment at entry, stores to one of a few image addresses; 35: devirtualization: branches the path decides, junk under the branches taken; 36: devirtualization: store addresses with many inputs proven before globals are forgotten; 37: devirtualization: overlapping branches joined, known bits of a part read at its own offset, values by two conditions; 38: devirtualization: virtual loops that go on at one of two merged addresses; 39: devirtualization: limits that grow, bytecode told apart by its whole address; 40: devirtualization: flags of the stack pointer; 41: devirtualization: store addresses that many nested decisions choose; 42: registers a callee reads against its convention are passed to it; 43: devirtualization: stores into arrays on the stack, indexed by a counter; 44: devirtualization: machines that read their code with wide loads, stack addresses as control values, calls that keep the caller's stack; 45: devirtualization: ways told apart until they are needed, stack addresses by a condition in memory; 46: AArch64 literal pools and jump tables in writable code, privileged system registers; 47: AArch64 strings kept with the code print as literals, unaligned addresses are no functions; 48: ELF files packed in firmware mapped at addresses of their own; 49: the optimized IR's own stack cut to what is used, its slots named; 50: registers an unknown callee leaves behind are no arguments of the next call; 51: results in two registers (rax:rdx, x0:x1); 52: tail calls get no registers an earlier call left behind; 53: floating-point results from the machine code, structs in several registers, arguments passed on, classes of objects; 54: classes of objects in fields and returned by calls; 55: classes returned through memory where the name does not tell (System V)
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -2007,6 +2062,21 @@ std::vector<Insn> Session::listingBefore(uint64_t addr, unsigned count) {
       return {};
     addr = seg->addr + seg->bytes.size();
   }
+  // Anchor at the enclosing function start when there is one: decoding
+  // forward from it is correctly aligned, so `before` works at a branch-table
+  // / BTI landing pad where linear back-decode cannot resynchronize.
+  if (seg->executable)
+    if (auto fs = functionContaining(addr); fs && *fs < addr && *fs >= seg->addr) {
+      auto items = listing(*fs, 1u << 20, addr);
+      if (!items.empty()) {
+        const Insn &last = items.back();
+        if (last.addr + last.length == addr) {
+          if (items.size() > count)
+            items.erase(items.begin(), items.end() - count);
+          return items;
+        }
+      }
+    }
   uint64_t span = std::max<uint64_t>(64, uint64_t(count) * (seg->executable ? 6 : 8));
   // The first decode tried, for when none ends exactly at addr (bytes
   // before a function that decode across its start: filler, an XFG hash).

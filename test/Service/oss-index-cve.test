@@ -34,6 +34,14 @@
 # IDENT142: version-discriminating
 # IDENT142: minilib::minilib_parse_header
 #
+# 1b. apply_names tags the applied names with provenance; reset_names undoes
+# the batch in one call (shared project dir keeps the DB across invocations).
+# RUN: kraftwerk-server %t/vuln-stripped --project-dir=%t/apply --tool=oss_identify --tool-args='{"index_path":"%t/oss.db","min_score":0.65,"apply_names":true}' | FileCheck %s --check-prefix=APPLY
+# APPLY: applied {{[0-9]+}} high-confidence function names
+# APPLY-SAME: reset_names
+# RUN: kraftwerk-server %t/vuln-stripped --project-dir=%t/apply --tool=reset_names --tool-args='{"provenance":"oss_identify"}' | FileCheck %s --check-prefix=RESET
+# RESET: reset {{[0-9]+}} name
+#
 # 2. Baseline CVE-2099-0002 on stripped binary WITHOUT oss_index: cannot locate stringless function.
 # RUN: kraftwerk-server %t/vuln-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch"}' | FileCheck %s --check-prefix=NOINDEX
 # NOINDEX: not found in the binary (no symbol; none of its strings is referenced)

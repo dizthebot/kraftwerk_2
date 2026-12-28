@@ -1,0 +1,26 @@
+# grep_ir follows callees and reports matching lines of the lifted output;
+# reset_names clears names (a batch by provenance, or explicit addresses), and
+# an empty rename resets to the default sub_<addr>.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O0 -fno-pie -nostdlib -static -Wl,-e,_start -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/reachable.c -o %t/r.elf
+
+# grep_ir from root finds the marker constant 172, which lives only in leaf
+# (one level down): the reachable set is lifted and searched.
+# RUN: kraftwerk-server %t/r.elf --project-dir=%t --tool=grep_ir --tool-args='{"root":"root","pattern":"172","depth":2,"abi":"sysv"}' | FileCheck %s --check-prefix=GREP
+# GREP: leaf (0x
+# GREP: 172
+# GREP: ; {{[0-9]+}} match{{e?s?}} in {{[0-9]+}} of {{[0-9]+}} functions reachable from root (depth 2)
+
+# A bad regex is reported, not thrown opaquely.
+# RUN: kraftwerk-server %t/r.elf --project-dir=%t --tool=grep_ir --tool-args='{"root":"root","pattern":"(unterminated"}' 2>&1 | FileCheck %s --check-prefix=BADRE
+# BADRE: bad pattern:
+
+# rename then reset by explicit address, and an empty rename resets too.
+# RUN: kraftwerk-server %t/r.elf --project-dir=%t --tool=rename --tool-args='{"addr":"mid","name":"my_mid"}' | FileCheck %s --check-prefix=REN
+# REN: renamed {{0x[0-9a-f]+}} to my_mid
+# An empty rename clears the user name: here it falls back to the ELF symbol
+# `mid` (a stripped function would fall back to sub_<addr>), proving my_mid is
+# gone.
+# RUN: kraftwerk-server %t/r.elf --project-dir=%t --tool=rename --tool-args='{"addr":"mid","name":""}' | FileCheck %s --check-prefix=EMPTY
+# EMPTY: reset {{0x[0-9a-f]+}} to mid
+# EMPTY-NOT: my_mid

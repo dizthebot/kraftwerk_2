@@ -430,6 +430,31 @@ std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
                  if (view == "c")
                    text += varKeysLine(stableVarKeys(r.pseudoC.text, r.pseudoC.lineAddrs));
                  text += liftSummary(r);
+                 // Trust guard: a large function whose body did not recover
+                 // (an unresolved dispatch cut it short) can still look
+                 // complete and end in `ret`. Warn when far fewer instructions
+                 // were lifted than the discovered extent holds. Only for a
+                 // whole-function lift from its start (a region or mid-function
+                 // lift is expected to be partial).
+                 if (argAddr(ctx, a, "end", 0) <= addr) {
+                   auto img = ctx.session.image();
+                   uint64_t start = ctx.session.functionContaining(addr).value_or(addr);
+                   if (start == addr) {
+                     FunctionExtent ext = ctx.session.disassembler().walk(*img, start);
+                     unsigned extent = unsigned(ext.instructions.size());
+                     if (extent >= 40 && r.instructions * 2 < extent) {
+                       std::string where;
+                       for (auto &d : r.diagnostics)
+                         if (d.kind == "unresolved" && d.addr) {
+                           where = " (unresolved dispatch at " + hex(d.addr) + ")";
+                           break;
+                         }
+                       text += formatv("; WARNING: lifted {0} of ~{1} instructions "
+                                       "in the extent; body not fully recovered{2}\n",
+                                       r.instructions, extent, where).str();
+                     }
+                   }
+                 }
                  if (!(ctx.cancel && ctx.cancel->load()))
                    ctx.session.storeLift(key, addr, deps, text);
                  return text;
@@ -885,6 +910,112 @@ std::vector<Tool> makeTools() {
                  if (capped)
                    os << "; stopped at " << limit
                       << " nodes (raise limit or lower depth)\n";
+                 return out;
+               }});
+
+  t.push_back({"grep_ir",
+               "Lift every function reachable from `root` (following callees "
+               "up to `depth`) and report lines of the decompiled output that "
+               "match `pattern`. Answers \"is field X / offset +N ever "
+               "touched anywhere under this entry point?\" without a hand-rolled "
+               "walk. Lifts are cached, so a repeated grep is cheap.",
+               schema({{"root", prop("string", kAddrDesc)},
+                       {"pattern", prop("string", "regular expression (LLVM/POSIX extended), matched per line")},
+                       {"depth", prop("integer", "callee levels to follow, default 3, at most 6")},
+                       {"view", prop("string", "which lift to search: c (default if abi known) or llvm_o2")},
+                       {"abi", prop("string", "calling convention for the c view")},
+                       {"max_functions", prop("integer", "most functions to lift, default 80, at most 400")},
+                       {"case_sensitive", prop("boolean", "match case exactly (default false)")}},
+                      {"root", "pattern"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 uint64_t root = argAddr(ctx, a, "root");
+                 std::string pattern = argStr(a, "pattern");
+                 if (pattern.empty())
+                   throw ToolError{"a regular expression is required (arg 'pattern')"};
+                 llvm::Regex re(pattern, argBool(a, "case_sensitive", false)
+                                             ? llvm::Regex::NoFlags
+                                             : llvm::Regex::IgnoreCase);
+                 std::string err;
+                 if (!re.isValid(err))
+                   throw ToolError{"bad pattern: " + err +
+                                   " (LLVM/POSIX-extended regex, no look-around "
+                                   "or inline flags)"};
+                 unsigned depth = unsigned(std::clamp<int64_t>(argInt(a, "depth", 3), 1, 6));
+                 unsigned maxFns = unsigned(std::clamp<int64_t>(argInt(a, "max_functions", 80), 1, 400));
+                 std::string abi = defaultAbi(ctx, a);
+                 std::string view = argStr(a, "view", abi.empty() ? "llvm_o2" : "c");
+                 auto img = ctx.session.image();
+                 uint64_t start = ctx.session.functionContaining(root).value_or(root);
+
+                 // Breadth-first over callees, so the nearest functions are
+                 // searched first when the cap is hit.
+                 std::vector<uint64_t> order;
+                 std::set<uint64_t> seen{start};
+                 std::vector<std::pair<uint64_t, unsigned>> q{{start, 0}};
+                 bool capped = false;
+                 for (size_t head = 0; head < q.size(); ++head) {
+                   auto [fn, d] = q[head];
+                   order.push_back(fn);
+                   if (order.size() >= maxFns) {
+                     capped = head + 1 < q.size() || d < depth;
+                     break;
+                   }
+                   if (d >= depth)
+                     continue;
+                   FunctionExtent ext = ctx.session.disassembler().walk(*img, fn);
+                   for (uint64_t c : ext.calls)
+                     if (img->isExecutable(c) && seen.insert(c).second)
+                       q.push_back({c, d + 1});
+                 }
+
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 unsigned hitFns = 0, hitLines = 0;
+                 for (uint64_t fn : order) {
+                   if (ctx.cancel && ctx.cancel->load())
+                     break;
+                   json::Object la{{"addr", hex(fn)}, {"view", view},
+                                   {"callee_arity", false}};
+                   if (!abi.empty())
+                     la["abi"] = abi;
+                   std::string text;
+                   try {
+                     text = liftToolTextImpl(ctx, withLiftDefaults(ctx, la));
+                   } catch (const ToolError &) {
+                     continue; // a function that does not lift: skip it
+                   }
+                   bool named = false;
+                   llvm::StringRef rest = text;
+                   while (!rest.empty()) {
+                     auto [line, tail] = rest.split('\n');
+                     rest = tail;
+                     if (line.starts_with(";") || line.empty())
+                       continue; // lift footer / signature lines
+                     if (re.match(line)) {
+                       if (!named) {
+                         os << ctx.session.displayName(fn) << " (" << hex(fn) << "):\n";
+                         named = true;
+                         ++hitFns;
+                       }
+                       os << "    " << line.trim() << "\n";
+                       if (++hitLines >= 400) {
+                         os << "; stopped at 400 matching lines\n";
+                         rest = "";
+                         q.clear();
+                         capped = true;
+                         goto done;
+                       }
+                     }
+                   }
+                 }
+               done:
+                 os << formatv("; {0} match{1} in {2} of {3} function{4} reachable "
+                               "from {5} (depth {6}){7}\n",
+                               hitLines, hitLines == 1 ? "" : "es", hitFns,
+                               order.size(), order.size() == 1 ? "" : "s",
+                               ctx.session.displayName(start), depth,
+                               capped ? "; raise max_functions/depth for more" : "")
+                           .str();
                  return out;
                }});
 
@@ -2811,7 +2942,8 @@ std::vector<Tool> makeTools() {
                        {"max_functions", prop("integer", "maximum functions to scan (default 2000)")},
                        {"embedding_endpoint", prop("string", "optional /v1/embeddings endpoint URL for Model B")},
                        {"embedding_model", prop("string", "optional model name for /v1/embeddings")},
-                       {"apply_names", prop("boolean", "if true, rename matched sub_* functions in the session (score >= 0.85)")}}),
+                       {"apply_names", prop("boolean", "if true, rename matched sub_* functions in the session (score >= 0.85); tagged for reset_names. Refused on an out-of-distribution match unless force is set")},
+                       {"force", prop("boolean", "apply names even when the match looks out-of-distribution (default false)")}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string path = resolveOssIndexPath(argStr(a, "index_path"));
                  if (path.empty())
@@ -2837,23 +2969,22 @@ std::vector<Tool> makeTools() {
                  opts.embeddingModel = argStr(a, "embedding_model");
 
                  OssBinaryReport rep = (*idx)->matchBinary(ctx.session, opts, ctx.cancel);
-                 unsigned renamed = 0;
+                 std::string out = OssIndex::formatReport(rep);
                  if (a.getBoolean("apply_names").value_or(false)) {
-                   for (const OssFunctionMatch &fm : rep.functions) {
-                     if (fm.score < 0.85)
-                       continue;
-                     std::string cur = ctx.session.displayName(fm.addr);
-                     if (!llvm::StringRef(cur).starts_with("sub_"))
-                       continue;
-                     ctx.session.setName(fm.addr, fm.funcName);
+                   OssApplyResult ar = OssIndex::applyNames(
+                       ctx.session, rep, a.getBoolean("force").value_or(false));
+                   if (ar.refused)
+                     out += "\nnot applied: " + ar.reason +
+                            " (pass force:true to apply anyway)\n";
+                   else {
                      if (ctx.emit)
-                       ctx.emit("annotate", json::Object{{"addr", hex(fm.addr)}, {"name", fm.funcName}});
-                     ++renamed;
+                       for (uint64_t addr : ar.addrs)
+                         ctx.emit("annotate", json::Object{{"addr", hex(addr)}});
+                     out += "\napplied " + std::to_string(ar.renamed) +
+                            " high-confidence function names (reset with "
+                            "reset_names provenance:oss_identify).\n";
                    }
                  }
-                 std::string out = OssIndex::formatReport(rep);
-                 if (renamed > 0)
-                   out += "\napplied " + std::to_string(renamed) + " high-confidence function names.\n";
                  return out;
                }});
 
@@ -2873,7 +3004,37 @@ std::vector<Tool> makeTools() {
                  ctx.session.setName(addr, name);
                  if (ctx.emit)
                    ctx.emit("annotate", json::Object{{"addr", hex(addr)}, {"name", name}});
-                 return "renamed " + hex(addr) + " to " + name + "\n";
+                 return name.empty() ? "reset " + hex(addr) + " to " + ctx.session.displayName(addr) + "\n"
+                                     : "renamed " + hex(addr) + " to " + name + "\n";
+               }});
+
+  t.push_back({"reset_names",
+               "Clear names back to the default sub_<addr>. Give `provenance` "
+               "to undo a batch applied automatically (currently "
+               "\"oss_identify\"), or `addrs` to reset specific addresses. "
+               "With neither, nothing is cleared.",
+               schema({{"provenance", prop("string", "undo auto-applied names from this source, e.g. oss_identify")},
+                       {"addrs", json::Object{{"type", "array"},
+                                              {"items", json::Object{{"type", "string"}}},
+                                              {"description", "addresses to reset"}}}},
+                      {}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 unsigned cleared = 0;
+                 if (std::string src = argStr(a, "provenance"); !src.empty())
+                   cleared += ctx.session.resetAutoNames(src);
+                 if (const json::Array *list = a.getArray("addrs"))
+                   for (const json::Value &v : *list)
+                     if (auto s = v.getAsString())
+                       if (auto addr = ctx.session.addressOf(s->str())) {
+                         if (!llvm::StringRef(ctx.session.displayName(*addr)).starts_with("sub_")) {
+                           ctx.session.setName(*addr, "");
+                           ++cleared;
+                         }
+                       }
+                 if (cleared && ctx.emit)
+                   ctx.emit("annotate", json::Object{});
+                 return "reset " + std::to_string(cleared) + " name" +
+                        (cleared == 1 ? "" : "s") + "\n";
                }});
 
   t.push_back({"rename_variables",

@@ -192,8 +192,18 @@ Expected<CveAdvisory> service::fetchAdvisory(StringRef id) {
       !llvm::all_of(id, [](char c) { return isAlnum(c) || c == '-' || c == '_' || c == '.'; }))
     return createStringError("not an advisory id: '" + id.str() + "'");
   auto text = fetchUrl("https://api.osv.dev/v1/vulns/" + id.str(), 2u << 20);
-  if (!text)
-    return text.takeError();
+  if (!text) {
+    // curl exit 22 = HTTP >= 400 (OSV returns 404 for an id it does not
+    // have). OSV indexes package ecosystems (npm, PyPI, Go, Debian...), not
+    // kernel/vendor advisories, so this is the common case for Android,
+    // Qualcomm and other firmware CVEs. Point at the local-source path.
+    llvm::consumeError(text.takeError());
+    return createStringError(
+        id.str() +
+        " not found in OSV. OSV covers package ecosystems, not kernel or "
+        "vendor advisories; for those pass a local advisory_file and/or "
+        "patch_file (or source_dir) instead of a bare CVE id.");
+  }
   return parseOsv(*text);
 }
 

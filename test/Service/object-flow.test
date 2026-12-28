@@ -1,0 +1,99 @@
+# Classes of objects that fields point to and functions return: from what the
+# code stores and returns, or from declared types. "likely": other code may
+# store something else into the field; no single function is named then.
+
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_flow.cpp -o %t/x.so
+# RUN: %clang --target=aarch64-linux-gnu -O2 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_flow.cpp -o %t/a.so
+# RUN: %clang --target=x86_64-linux-gnu -O0 -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_flow.cpp -o %t/o0.so
+# RUN: %clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_flow.cpp -o %t/g.so
+# RUN: %clang --target=x86_64-linux-gnu -O2 -s -fvisibility=hidden -shared -fPIC -Bsymbolic -nostdlib -fno-exceptions -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/rtti/object_flow.cpp -o %t/s.so
+
+# A field null or a File; one with a File or a Gz.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader3runEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=IN
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader3runEPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=IN
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader3runEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=IN
+# IN: struct File *[[S:[a-z0-9]+]] = this->field_10;
+# IN: = /* virtual File[0], likely */ [[S]]->read({{[a-z0-9]+}}, 3);
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader4bothEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=EITHER
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader4bothEPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=EITHER
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader4bothEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=EITHER
+# EITHER: = /* virtual File[0], likely */ {{[a-z0-9]+}}->read({{[a-z0-9]+}}, 4);
+
+# From a function nothing is known of; of two unrelated classes: no class.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader7unknownEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader7unknownEPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=NONE
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader7unknownEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+# NONE-NOT: virtual
+# NONE: return
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader5clashEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader5clashEPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=NONE
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader5clashEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+
+# A result: every return makes a File; a File, a Gz or null; or anything.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_call","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CALL
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_call","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=CALL
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_call","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CALL
+# CALL: struct File *[[S:[a-z0-9]+]] = open_file();
+# CALL: = /* virtual File[0] */ File::read([[S]], {{[a-z0-9]+}}, 7);
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_any","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ANY
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_any","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=ANY
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_any","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ANY
+# ANY: struct File *[[S:[a-z0-9]+]] = open_any(
+# ANY: = /* virtual File[0] */ [[S]]->read({{[a-z0-9]+}}, 8);
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_unknown","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_unknown","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=NONE
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_unknown","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+
+# Getters, also virtual ones; fields of a parameter's object.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z11from_getterP6ReaderPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=GET
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z11from_getterP6ReaderPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=GET
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z11from_getterP6ReaderPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=GET
+# GET: struct File *[[S:[a-z0-9]+]] = Reader::get(
+# GET: = /* virtual File[0], likely */ [[S]]->read(
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z12from_virtualP6ReaderPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=VGET
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z12from_virtualP6ReaderPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=VGET
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z12from_virtualP6ReaderPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=VGET
+# VGET: struct File *[[S:[a-z0-9]+]] = /* virtual Reader[1] */ Reader::stream(
+# VGET: = /* virtual File[0], likely */ [[S]]->read(
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z10from_chainP6ReaderPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CHAIN
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z10from_chainP6ReaderPc","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=CHAIN
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z10from_chainP6ReaderPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CHAIN
+# CHAIN: = /* virtual File[0], likely */ {{[a-z0-9]+}}->read({{[a-z0-9]+}}, {{12|0xc}});
+# CHAIN: = /* virtual File[0], likely */ {{[a-z0-9]+}}->read({{[a-z0-9]+}}, {{13|0xd}});
+
+# A result nothing uses is no variable.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"unused","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=UNUSED
+# RUN: kraftwerk-server %t/a.so --project-dir=%t --tool=lift --tool-args='{"addr":"unused","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=UNUSED
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"unused","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=UNUSED
+# UNUSED-NOT: struct File
+# UNUSED: open_file();
+
+# Debug info declares the types: they are sure, and those of the code do not count.
+# RUN: kraftwerk-server %t/g.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN6Reader7unknownEPc","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=DEBUG
+# DEBUG: struct Stream *given = this->given;
+# DEBUG: = /* virtual Stream[0] */ given->read(
+
+# RUN: kraftwerk-server %t/g.so --project-dir=%t --tool=lift --tool-args='{"addr":"from_any","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=DANY
+# DANY: struct Stream *[[S:[a-z0-9]+]] = open_any(k);
+# DANY: = /* virtual Stream[0] */ [[S]]->read(
+
+# Stripped: the constructor is known by the vftable it stores.
+# RUN: kraftwerk-server %t/s.so --project-dir=%t --tool=lift --tool-args='{"addr":"keep","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=STRIPPED
+# STRIPPED: struct File *[[G:[a-z0-9_]+]] = /* virtual Reader[1] */ Reader_M1(
+# STRIPPED: = /* virtual File[0], likely */ [[G]]->M0(
+# STRIPPED: struct File *[[E:[a-z0-9_]+]] = {{[a-z0-9]+}}->field_18;
+# STRIPPED: = /* virtual File[0], likely */ [[E]]->M0(
+
+# Windows: the mangled name declares the result.
+# RUN: %clang --target=x86_64-pc-windows-msvc -O2 -fno-exceptions -c %S/../Inputs/rtti/object_flow.cpp -o %t/w.obj
+# RUN: lld-link /nologo /dll /noentry /nodefaultlib /force:unresolved /export:keep /export:from_any /export:?from_getter@@YAJPEAUReader@@PEAD@Z /export:?both@Reader@@QEAAJPEAD@Z /export:?get@Reader@@QEBAPEAUStream@@XZ %t/w.obj /out:%t/w.dll
+# RUN: kraftwerk-server %t/w.dll --project-dir=%t --tool=lift --tool-args='{"addr":"?from_getter@@YAJPEAUReader@@PEAD@Z","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=WGET
+# WGET: struct Stream *[[S:[a-z0-9]+]] = Reader::get(
+# WGET: = /* virtual Stream[0] */ [[S]]->M0(
+# RUN: kraftwerk-server %t/w.dll --project-dir=%t --tool=lift --tool-args='{"addr":"?both@Reader@@QEAAJPEAD@Z","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=WIN
+# WIN: = /* virtual File[0], likely */ {{[a-z0-9]+}}->M0(

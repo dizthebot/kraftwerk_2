@@ -6,7 +6,7 @@
 
 #include "kraftwerk/Service/ObjectTypes.h"
 
-#include "kraftwerk/Service/Disassembler.h"
+#include "kraftwerk/Service/ObjectFlow.h"
 #include "kraftwerk/Service/Prototypes.h"
 
 #include "llvm/ADT/MapVector.h"
@@ -30,26 +30,7 @@ struct SlotUnion {
 /// Whether an Itanium mangling is of a function that has a `this` for sure:
 /// constructors, destructors, const and volatile methods.
 bool surelyMember(llvm::StringRef sym) {
-  if (sym.starts_with("_ZNK") || sym.starts_with("_ZNV"))
-    return true;
-  auto p = prototypeFromMangledName(sym);
-  if (!p || !p->hasThis || p->params.empty())
-    return false;
-  llvm::StringRef cls = llvm::StringRef(p->params[0].second.spelling).drop_back(2);
-  llvm::StringRef own = llvm::StringRef(p->name).drop_front(std::min(p->name.size(), cls.size()));
-  own.consume_front("::");
-  // "Foo", "~Foo" in class "ns::Foo<int>"
-  std::string last = cls.str();
-  int depth = 0;
-  size_t from = 0;
-  for (size_t i = 0; i < last.size(); ++i) {
-    depth += last[i] == '<' ? 1 : last[i] == '>' ? -1 : 0;
-    if (!depth && last[i] == ':')
-      from = i + 1;
-  }
-  llvm::StringRef base = llvm::StringRef(last).drop_front(from).split('<').first;
-  own.consume_front("~");
-  return own.split('<').first == base;
+  return sym.starts_with("_ZNK") || sym.starts_with("_ZNV") || isConstructor(sym);
 }
 
 /// The symbol of the function a thunk of a second base goes to
@@ -126,9 +107,31 @@ struct Object {
   bool shown = false;          // passed to code of this image nothing is known of
   std::optional<size_t> cls;
   bool exact = false;
+  bool likely = false; // the class is what the image's code stores there
 };
 
 } // namespace
+
+bool service::isConstructor(llvm::StringRef sym) {
+  auto p = prototypeFromMangledName(sym);
+  if (!p || !p->hasThis || p->params.empty())
+    return false;
+  llvm::StringRef cls = llvm::StringRef(p->params[0].second.spelling).drop_back(2);
+  llvm::StringRef own = llvm::StringRef(p->name).drop_front(std::min(p->name.size(), cls.size()));
+  own.consume_front("::");
+  // "Foo", "~Foo" in class "ns::Foo<int>"
+  std::string last = cls.str();
+  int depth = 0;
+  size_t from = 0;
+  for (size_t i = 0; i < last.size(); ++i) {
+    depth += last[i] == '<' ? 1 : last[i] == '>' ? -1 : 0;
+    if (!depth && last[i] == ':')
+      from = i + 1;
+  }
+  llvm::StringRef base = llvm::StringRef(last).drop_front(from).split('<').first;
+  own.consume_front("~");
+  return own.split('<').first == base;
+}
 
 const std::vector<std::vector<uint64_t>> &service::virtualSlots(const BinaryImage &image) {
   return image
@@ -285,38 +288,10 @@ unsigned service::markObjects(llvm::Function &f, uint64_t entry, const BinaryIma
         return fn;
     return std::nullopt;
   };
-  // A function without a name that puts a vftable's address somewhere: as the
-  // first to get a new object, its constructor.
-  auto constructs = [&](uint64_t a) -> std::optional<size_t> {
-    static thread_local Disassembler dis;
-    std::optional<size_t> best;
-    for (unsigned k = 0; k < 64; ++k) {
-      Insn in = dis.decode(image, a);
-      if (in.kind == Insn::Kind::Invalid || in.endsFlow())
-        break;
-      for (std::optional<uint64_t> r : {in.memRef, in.absRef})
-        if (r)
-          if (auto t = rtti.tableAt.find(*r); t != rtti.tableAt.end()) {
-            const auto [c, vi] = t->second;
-            if (rtti.classes[c].vtables[vi].offset)
-              continue;
-            if (best && !rtti.isA(c, *best) && !rtti.isA(*best, c))
-              return std::nullopt;
-            if (!best || rtti.isA(c, *best))
-              best = c;
-          }
-      a += in.length;
-    }
-    return best;
-  };
   auto isNew = [](const llvm::Value *v) {
     auto *c = llvm::dyn_cast<llvm::CallInst>(v);
     const llvm::Function *callee = c ? c->getCalledFunction() : nullptr;
-    if (!callee)
-      return false;
-    llvm::StringRef n = callee->getName();
-    return n.starts_with("operator new") || n.starts_with("_Znw") || n.starts_with("??2@") ||
-           n.contains("!??2@") || n == "malloc" || n.ends_with("!malloc");
+    return callee && isAllocator(callee->getName());
   };
 
   for (llvm::Instruction &i : llvm::instructions(f)) {
@@ -377,7 +352,9 @@ unsigned service::markObjects(llvm::Function &f, uint64_t entry, const BinaryIma
     Object &o = objects[{root, off}];
     if (o.made || o.shown)
       continue;
-    if (auto cls = constructs(*at)) {
+    // A function without a name that puts a vftable's address somewhere: as the
+    // first to get a new object, its constructor.
+    if (auto cls = constructedClass(image, rtti, *at)) {
       o.classes.push_back(*cls);
       o.made = true;
     } else {
@@ -387,13 +364,121 @@ unsigned service::markObjects(llvm::Function &f, uint64_t entry, const BinaryIma
 
   llvm::LLVMContext &ctx = f.getContext();
   for (auto &[place, o] : objects) {
-    llvm::Value *v = place.first;
     for (size_t c : o.classes)
       if (llvm::all_of(o.classes, [&](size_t b) { return rtti.isA(c, b); }))
         o.cls = c;
+    o.exact = o.cls && o.made && !o.shown &&
+              (llvm::isa<llvm::AllocaInst>(place.first) || isNew(place.first));
+  }
+
+  // The object at an address, and how far in it is. In a stack allocation:
+  // the last one before it that `fits`.
+  auto objectAt = [&](llvm::Value *root, int64_t at,
+                      llvm::function_ref<bool(const Object &, int64_t)> fits)
+      -> std::pair<const Object *, int64_t> {
+    if (!llvm::isa<llvm::AllocaInst>(root)) {
+      auto it = objects.find({root, 0});
+      return {it != objects.end() && it->second.cls ? &it->second : nullptr, at};
+    }
+    const Object *best = nullptr;
+    int64_t start = 0;
+    for (auto &[place, o] : objects)
+      if (place.first == root && o.cls && place.second <= at && (!best || place.second > start) &&
+          fits(o, at - place.second))
+        best = &o, start = place.second;
+    return {best, at - start};
+  };
+  // load(load(object + subobject) + slot)(object + subobject)
+  struct VirtualCall {
+    Object object;
+    int64_t sub = 0;
+    unsigned slot = 0;
+    std::vector<uint64_t> fns;
+  };
+  auto virtualCall = [&](llvm::CallInst *c) -> std::optional<VirtualCall> {
+    if (c->getCalledFunction() || c->arg_empty())
+      return std::nullopt;
+    auto *slotLoad = llvm::dyn_cast<llvm::LoadInst>(split(c->getCalledOperand()).first);
+    if (!slotLoad)
+      return std::nullopt;
+    auto [table, off] = split(slotLoad->getPointerOperand());
+    auto *vptr = llvm::dyn_cast<llvm::LoadInst>(table);
+    if (!vptr || off < 0 || off % pb)
+      return std::nullopt;
+    auto [obj, at] = split(vptr->getPointerOperand());
+    if (split(c->getArgOperand(0)) != std::make_pair(obj, at))
+      return std::nullopt;
+    auto [o, sub] = objectAt(obj, at, [&](const Object &o, int64_t k) {
+      return llvm::any_of(rtti.classes[*o.cls].vtables,
+                          [&](const RttiVtable &v) { return int64_t(v.offset) == k; });
+    });
+    if (!o || sub < 0)
+      return std::nullopt;
+    VirtualCall v{*o, sub, unsigned(off / pb), {}};
+    v.fns = rtti.targets(*o->cls, uint32_t(sub), v.slot, o->exact);
+    if (v.fns.empty())
+      return std::nullopt;
+    return v;
+  };
+
+  // Objects that fields point to and calls return, and what is reached
+  // through those.
+  ObjectFlow flow(image);
+  for (unsigned round = 0; round < 8; ++round) {
+    bool changed = false;
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      if (!i.getType()->isPointerTy() && !i.getType()->isIntegerTy(pb * 8))
+        continue;
+      std::optional<KnownClass> k;
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i)) {
+        auto [root, off] = split(ld->getPointerOperand());
+        auto [o, at] = objectAt(root, off, [](const Object &, int64_t) { return true; });
+        if (o && at > 0) {
+          const bool likely = o->likely;
+          if ((k = flow.field(*o->cls, at)))
+            k->sure &= !likely;
+        }
+      } else if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i); c && !isNew(c)) {
+        if (llvm::Function *callee = c->getCalledFunction()) {
+          if (callee->isIntrinsic())
+            continue;
+          std::optional<uint64_t> at;
+          if (callee->hasFnAttribute("kraftwerk.proto")) {
+            auto v = llvm::json::parse(callee->getFnAttribute("kraftwerk.proto").getValueAsString());
+            if (!v)
+              llvm::consumeError(v.takeError());
+            else if (auto *o = v->getAsObject())
+              if (auto s = o->getString("symbol"))
+                at = image.symbolAddress(*s);
+          }
+          if (!at)
+            at = addressOf(*callee);
+          if (at)
+            k = flow.returned(*at);
+        } else if (auto v = virtualCall(c)) {
+          if ((k = flow.returned(v->fns)))
+            k->sure &= !v->object.likely;
+        }
+      }
+      if (!k)
+        continue;
+      Object &o = objects[{&i, 0}];
+      // What the function itself shows goes first, unless this is more exact.
+      if (o.cls ? (*o.cls == k->cls || !k->sure || !rtti.isA(k->cls, *o.cls)) : !o.classes.empty())
+        continue;
+      o.cls = k->cls;
+      o.exact = k->exact && k->sure;
+      o.likely = !k->sure;
+      changed = true;
+    }
+    if (!changed)
+      break;
+  }
+
+  for (auto &[place, o] : objects) {
+    llvm::Value *v = place.first;
     if (!o.cls)
       continue;
-    o.exact = o.made && !o.shown && (llvm::isa<llvm::AllocaInst>(v) || isNew(v));
     const std::string id = rttiIdentifier(rtti.classes[*o.cls].name);
     const bool poly = rtti.polymorphic(*o.cls);
     if (auto *a = llvm::dyn_cast<llvm::Argument>(v))
@@ -404,44 +489,18 @@ unsigned service::markObjects(llvm::Function &f, uint64_t entry, const BinaryIma
                                              llvm::MDString::get(ctx, poly ? "poly" : "")}));
   }
 
-  // Virtual calls: load(load(object + subobject) + slot)(object + subobject).
   unsigned marked = 0;
   for (llvm::Instruction &i : llvm::instructions(f)) {
     auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
-    if (!c || c->getCalledFunction() || c->arg_empty() || c->getMetadata("kraftwerk.vcall"))
+    if (!c || c->getMetadata("kraftwerk.vcall"))
       continue;
-    auto *slotLoad = llvm::dyn_cast<llvm::LoadInst>(split(c->getCalledOperand()).first);
-    if (!slotLoad)
+    auto call = virtualCall(c);
+    if (!call)
       continue;
-    auto [table, off] = split(slotLoad->getPointerOperand());
-    auto *vptr = llvm::dyn_cast<llvm::LoadInst>(table);
-    if (!vptr || off < 0 || off % pb)
-      continue;
-    auto [obj, at] = split(vptr->getPointerOperand());
-    if (split(c->getArgOperand(0)) != std::make_pair(obj, at))
-      continue;
-    // The object, or one with a base's subobject there.
-    int64_t sub = at;
-    auto it = objects.find({obj, 0});
-    if (llvm::isa<llvm::AllocaInst>(obj)) {
-      it = objects.end();
-      for (auto o = objects.begin(); o != objects.end(); ++o)
-        if (o->first.first == obj && o->second.cls && o->first.second <= at &&
-            (it == objects.end() || o->first.second > it->first.second) &&
-            llvm::any_of(rtti.classes[*o->second.cls].vtables, [&](const RttiVtable &v) {
-              return int64_t(v.offset) == at - o->first.second;
-            }))
-          it = o;
-      if (it != objects.end())
-        sub = at - it->first.second;
-    }
-    if (it == objects.end() || !it->second.cls || sub < 0)
-      continue;
-    const size_t cls = *it->second.cls;
-    const unsigned slot = unsigned(off / pb);
-    std::vector<uint64_t> fns = rtti.targets(cls, uint32_t(sub), slot, it->second.exact);
-    if (fns.empty())
-      continue;
+    const size_t cls = *call->object.cls;
+    const int64_t sub = call->sub;
+    const unsigned slot = call->slot;
+    const std::vector<uint64_t> &fns = call->fns;
     // The class's own method names the call, unless it is pure there.
     const uint64_t shown = fns.front();
     std::string method = methodName(image, rtti, shown, nameOf);
@@ -464,8 +523,11 @@ unsigned service::markObjects(llvm::Function &f, uint64_t entry, const BinaryIma
                                   llvm::StringRef(sym).starts_with("??_G") ||
                                   llvm::StringRef(sym).starts_with("??_E")))
       label += ", deleting";
+    if (call->object.likely)
+      label += ", likely";
+    // (Another class may be there: no function is named then.)
     std::string only;
-    if (fns.size() == 1) {
+    if (fns.size() == 1 && !call->object.likely) {
       if (auto p = prototypeFromMangledName(sym); p && !p->name.empty())
         only = p->name;
       else if (std::string n = nameOf ? nameOf(shown) : std::string(); !n.empty())

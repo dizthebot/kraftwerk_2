@@ -4040,21 +4040,18 @@ void addRoutes(httplib::Server &svr) {
 
     OssBinaryReport rep = (*idx)->matchBinary(*s, opts, nullptr);
     unsigned renamed = 0;
+    bool refused = false;
     if (body->getBoolean("apply_names").value_or(false)) {
-      for (const OssFunctionMatch &fm : rep.functions) {
-        if (fm.score < 0.85)
-          continue;
-        std::string cur = s->displayName(fm.addr);
-        if (!llvm::StringRef(cur).starts_with("sub_"))
-          continue;
-        s->setName(fm.addr, fm.funcName);
-        ++renamed;
-      }
+      OssApplyResult ar = OssIndex::applyNames(
+          *s, rep, body->getBoolean("force").value_or(false));
+      renamed = ar.renamed;
+      refused = ar.refused;
     }
     json::Object out;
     std::string text = OssIndex::formatReport(rep, &out);
     out["text"] = text;
     out["renamed"] = int64_t(renamed);
+    out["apply_refused"] = refused;
     out["index_path"] = idxPath;
     out["used_embeddings"] = !opts.embeddingEndpoint.empty() && (*idx)->embeddingDim() > 0;
     sendJson(res, std::move(out));

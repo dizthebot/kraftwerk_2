@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/ObjectFlow.h"
 #include "kraftwerk/Service/ObjectTypes.h"
 #include "kraftwerk/Service/Rtti.h"
 #include "kraftwerk/Service/LoopEvaluation.h"
@@ -870,6 +871,36 @@ std::vector<ProtoParam> protoParams(const Prototype &p, x86::Convention conv) {
   return out;
 }
 
+/// Puts the address a class is returned to in front of the parameters, if
+/// the code says that there is one (an Itanium mangling does not).
+std::optional<Prototype> withResultAddress(const BinaryImage &image, std::optional<Prototype> p,
+                                           llvm::StringRef symbol, std::optional<uint64_t> addr,
+                                           x86::Convention conv) {
+  if (!p || conv != x86::Convention::SysV || !returnsClassByAddress(image, *p, symbol, addr))
+    return p;
+  p->params.insert(p->params.begin(), {"__return", CType{"void *", CType::Int, 8, true}});
+  p->hiddenReturn = true;
+  p->retUnknown = false;
+  p->ret = CType{"void *", CType::Int, 8, true};
+  return p;
+}
+
+/// The prototype of an import.
+std::optional<Prototype> prototypeOfImport(const BinaryImage &image, llvm::StringRef name,
+                                           x86::Convention conv) {
+  return withResultAddress(image, PrototypeDB::forImage(image).function(name), name, std::nullopt,
+                           conv);
+}
+
+/// Its summary.
+std::optional<CallSummary> summaryOfImport(const BinaryImage &image, llvm::StringRef name,
+                                           x86::Convention conv) {
+  if (conv == x86::Convention::SysV && name.starts_with("_Z"))
+    if (auto p = prototypeOfImport(image, name, conv); p && p->hiddenReturn)
+      return summaryFromPrototype(*p, conv);
+  return importSummary(name, conv, &PrototypeDB::forImage(image));
+}
+
 /// The prototype of the function at `addr` from its own symbol: a C++
 /// mangling, or a C name the platform headers declare.
 std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
@@ -903,9 +934,9 @@ std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
       return std::nullopt;
     p->name = *sym;
     p->params[0].second.spelling = "void *";
-    return p;
+    return withResultAddress(image, p, *sym, addr, conv);
   }
-  return PrototypeDB::forImage(image).function(*sym);
+  return withResultAddress(image, PrototypeDB::forImage(image).function(*sym), *sym, addr, conv);
 }
 
 /// Apple arm64's variadic convention (arguments past the named ones on the
@@ -1054,7 +1085,7 @@ std::map<unsigned, size_t> argumentClasses(const BinaryImage &image, uint64_t ad
           out[pp.reg] = *c;
     // (`this` of a mangled name may have no type there.)
     ConventionInfo ci = conventionInfo(conv);
-    if (!ci.intArgs.empty() && !out.count(ci.intArgs[0]))
+    if (!ci.intArgs.empty() && !out.count(ci.intArgs[0]) && !own->hiddenReturn)
       if (auto c = classOfThis(image, *rtti, addr, true))
         out[ci.intArgs[0]] = *c;
     return out;
@@ -1091,7 +1122,7 @@ std::optional<CallSummary> slotSummary(const BinaryImage &image, x86::Convention
     return std::nullopt;
   auto summary = [&](uint64_t f) -> std::optional<CallSummary> {
     if (auto th = image.importThunks().find(f); th != image.importThunks().end())
-      return importSummary(th->second, conv, &PrototypeDB::forImage(image));
+      return summaryOfImport(image, th->second, conv);
     return callees ? callees(f) : std::nullopt;
   };
   if (declared)
@@ -1171,7 +1202,7 @@ std::optional<ResultSources> resultSourcesOf(const BinaryImage &image, uint64_t 
   ResultSources out = resultSources(image, addr, blocks, [&](uint64_t a) {
     std::optional<CallSummary> s;
     if (auto t = image.importThunks().find(a); t != image.importThunks().end()) {
-      s = importSummary(t->second, conv, &PrototypeDB::forImage(image));
+      s = summaryOfImport(image, t->second, conv);
     } else if (callees) {
       if (auto al = image.pltAliasMap().find(a); al != image.pltAliasMap().end())
         a = al->second;
@@ -1362,14 +1393,14 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     IntegerAttr k;
     if (importAttr) {
       label = importAttr.getValue().str();
-      s = importSummary(label, conv, &PrototypeDB::forImage(image));
+      s = summaryOfImport(image, label, conv);
     } else if (matchPattern(target, m_Constant(&k))) {
       key = k.getValue().getZExtValue();
       // An import thunk (PLT entry): the import's prototype.
       if (auto t = image.importThunks().find(key);
           t != image.importThunks().end()) {
         label = t->second;
-        s = importSummary(label, conv, &PrototypeDB::forImage(image));
+        s = summaryOfImport(image, label, conv);
       } else if (callees) {
         // A PLT entry of a function the image defines: that function.
         if (auto al = image.pltAliasMap().find(key); al != image.pltAliasMap().end())
@@ -1381,7 +1412,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       key = k.getValue().getZExtValue();
       if (auto imp = image.importAt(key)) {
         label = *imp;
-        s = importSummary(*imp, conv, &PrototypeDB::forImage(image));
+        s = summaryOfImport(image, *imp, conv);
       }
     }
     // A virtual call on `this` in a method of class C: `call [[this] + N]`
@@ -5772,7 +5803,7 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
     } else if (ownFn) {
       if (auto own = conv != x86::Convention::None ? ownPrototype(image, *ownFn, conv) : std::nullopt)
         nc = typedImportCall(c, *own, conv, own->name.empty() ? *imp : own->name, nullptr, *imp, shape);
-    } else if (auto proto = PrototypeDB::forImage(image).function(*imp)) {
+    } else if (auto proto = prototypeOfImport(image, *imp, conv)) {
       std::string targetImp = *imp;
       std::string shortName = llvm::StringRef(*imp).rsplit('!').second.str();
       if (shortName.empty())
@@ -6016,7 +6047,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
             ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
           if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
             if (auto imp = image.importAt(k->getZExtValue()))
-              s = importSummary(*imp, conv, &PrototypeDB::forImage(image));
+              s = summaryOfImport(image, *imp, conv);
     }
     if (s && !s->argumentsKnown())
       s.reset();
@@ -6151,8 +6182,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     uint32_t offset = 0;
     std::optional<size_t> cls;
   };
-  auto virtualSlotOf = [&](llvm::CallInst *c) -> std::optional<VirtualSlot> {
-    auto split = [](llvm::Value *v) {
+  std::optional<ObjectFlow> objectFlow;
+  auto splitAddress = [](llvm::Value *v) {
       int64_t off = 0;
       for (unsigned k = 0; k < 8; ++k) {
         if (auto *ci = llvm::dyn_cast<llvm::CastInst>(v)) {
@@ -6169,7 +6200,50 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         v = add->getOperand(0);
       }
       return std::make_pair(v, off);
-    };
+  };
+  // The class of the object a value points to: a parameter, a field, a result.
+  std::function<std::optional<size_t>(llvm::Value *, unsigned)> classOfValue =
+      [&](llvm::Value *v, unsigned depth) -> std::optional<size_t> {
+    if (auto *a = llvm::dyn_cast<llvm::Argument>(v)) {
+      unsigned cls = 0;
+      if (auto at = a->getParent()->getAttributes().getParamAttr(a->getArgNo(), "kraftwerk.class");
+          at.isValid() && !at.getValueAsString().getAsInteger(10, cls))
+        return cls;
+      return std::nullopt;
+    }
+    if (depth > 6 || ci.intRets.empty())
+      return std::nullopt;
+    std::optional<KnownClass> k;
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+      auto [base, off] = splitAddress(ld->getPointerOperand());
+      auto cls = off > 0 ? classOfValue(base, depth + 1) : std::nullopt;
+      if (!cls)
+        return std::nullopt;
+      if (!objectFlow)
+        objectFlow.emplace(image);
+      k = objectFlow->field(*cls, off);
+    } else if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(v);
+               ev && ev->getNumIndices() == 1 && ev->getIndices()[0] == ci.intRets[0]) {
+      auto *c = llvm::dyn_cast<llvm::CallInst>(ev->getAggregateOperand());
+      auto at = c && isStateCall(c) ? calleeAddress(c) : std::nullopt;
+      if (!at || !image.isExecutable(*at))
+        return std::nullopt;
+      if (!objectFlow)
+        objectFlow.emplace(image);
+      k = objectFlow->returned(*at);
+    } else if (auto *c = llvm::dyn_cast<llvm::CallInst>(v)) { // rewritten already
+      auto *callee = c->getCalledFunction();
+      auto at = callee ? image.symbolAddress(callee->getName()) : std::nullopt;
+      if (!at)
+        return std::nullopt;
+      if (!objectFlow)
+        objectFlow.emplace(image);
+      k = objectFlow->returned(*at);
+    }
+    return k ? std::optional<size_t>(k->cls) : std::nullopt;
+  };
+  auto virtualSlotOf = [&](llvm::CallInst *c) -> std::optional<VirtualSlot> {
+    const auto &split = splitAddress;
     if (intArgs.empty())
       return std::nullopt;
     auto *ld = llvm::dyn_cast<llvm::LoadInst>(split(c->getArgOperand(0)).first);
@@ -6184,12 +6258,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     if (sub < 0 || split(c->getArgOperand(1 + intArgs[0])) != std::make_pair(obj, sub))
       return std::nullopt;
     VirtualSlot v{unsigned(off / pb), uint32_t(sub), std::nullopt};
-    if (auto *a = llvm::dyn_cast<llvm::Argument>(obj)) {
-      unsigned cls = 0;
-      if (auto at = a->getParent()->getAttributes().getParamAttr(a->getArgNo(), "kraftwerk.class");
-          at.isValid() && !at.getValueAsString().getAsInteger(10, cls))
-        v.cls = cls;
-    }
+    v.cls = classOfValue(obj, 0);
     return v;
   };
   if (kRet2 != ~0u) {
@@ -6429,9 +6498,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
             if (auto imp = image.importAt(k->getZExtValue())) {
               name = sanitize(*imp);
-              s = importSummary(*imp, conv, &PrototypeDB::forImage(image));
+              s = summaryOfImport(image, *imp, conv);
               if (conv != Convention::None)
-                if (auto proto = PrototypeDB::forImage(image).function(*imp))
+                if (auto proto = prototypeOfImport(image, *imp, conv))
                   if (typedImportCall(c, *proto, conv,
                                       proto->source.find("mangling") != std::string::npos
                                           ? proto->name
@@ -7400,7 +7469,27 @@ unsigned retypeFPParams(llvm::Module &m, const std::string &name) {
   return changed;
 }
 
+/// The convention of the image's own functions.
+x86::Convention platformConvention(const BinaryImage &image) {
+  if (image.arch() == BinaryImage::Arch::AArch64)
+    return x86::Convention::AAPCS64;
+  return image.isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+}
+
 } // namespace
+
+std::optional<Prototype> service::declaredPrototype(const BinaryImage &image, uint64_t addr) {
+  return ownPrototype(image, addr, platformConvention(image));
+}
+
+std::optional<Prototype> service::importPrototype(const BinaryImage &image, llvm::StringRef name) {
+  return prototypeOfImport(image, name, platformConvention(image));
+}
+
+std::map<unsigned, size_t> service::declaredArgumentClasses(const BinaryImage &image,
+                                                            uint64_t addr) {
+  return argumentClasses(image, addr, platformConvention(image));
+}
 
 void service::initializeLiftPipeline() {
   static std::once_flag once;

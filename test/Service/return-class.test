@@ -1,0 +1,63 @@
+# System V x86-64: a class returned through memory. The Itanium name does not
+# tell; the code uses one argument register more than declared and returns the
+# first (the parameters were off by one: lost stores, an unreachable body).
+
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fno-exceptions -fno-rtti -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_class.cpp -o %t/x.so
+# RUN: %clang --target=x86_64-linux-gnu -O0 -shared -fPIC -nostdlib -fno-exceptions -fno-rtti -fno-stack-protector -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/return_class.cpp -o %t/o0.so
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc4textEv","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TEXT
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc4textEv","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TEXT
+# TEXT: Doc::text(void *__return, Doc *this) {
+# TEXT: *(uint64_t *)__return = *(uint64_t *)this;
+# TEXT: return (uintptr_t)__return;
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc6scaledEld","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SCALED
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc6scaledEld","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SCALED
+# SCALED: Doc::scaled(void *__return, Doc *this, long rdx, double xmm0) {
+
+# Passed on to another one, on every way or on one.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc4passEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PASS
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc4passEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PASS
+# PASS: Doc::pass(void *__return, Doc *this, long rdx) {
+# PASS: Doc::scaled(__return, this, rdx, 2.0);
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc5maybeEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=MAYBE
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc5maybeEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=MAYBE
+# MAYBE: if ((int64_t)rdx > (int64_t)*(uint64_t *)this) {
+# MAYBE: Doc::text(__return, this);
+
+# A small class with a destructor; a plain function.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc4nameEv","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NAME
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZNK3Doc4nameEv","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NAME
+# NAME: Name::Name(__return, (uintptr_t)this + 0x10);
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z4makell","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=MAKE
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_Z4makell","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=MAKE
+# MAKE: make(void *__return, long rsi, long rdx) {
+
+# Methods that return *this, one with a class in two registers.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN3Doc3addEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ADD
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN3Doc3addEl","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ADD
+# ADD: Doc::add(Doc *this, long rsi) {
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN3Doc4selfEv","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SELF
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN3Doc4selfEv","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SELF
+# SELF: Doc::self(Doc *this) {
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN3Doc4bothE4Pair","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=BOTH
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"_ZN3Doc4bothE4Pair","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=BOTH
+# BOTH: Doc::both(Doc *this, Pair rsi) {
+
+# Callers; functions of another module by what is passed to them.
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"calls","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CALLS
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"calls","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CALLS
+# CALLS: Doc::text([[T:buf_[0-9a-f]+]], [[D:[a-z0-9]+]]);
+# CALLS: make([[U:buf_[0-9a-f]+]], {{[a-z0-9]+}}, 7);
+# CALLS: Doc::maybe([[V:buf_[0-9a-f]+]], {{[a-z0-9]+}}, {{[a-z0-9]+}});
+# CALLS: Doc::name({{buf_[0-9a-f]+}}, {{[a-z0-9_]+}});
+
+# RUN: kraftwerk-server %t/x.so --project-dir=%t --tool=lift --tool-args='{"addr":"far","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FAR
+# RUN: kraftwerk-server %t/o0.so --project-dir=%t --tool=lift --tool-args='{"addr":"far","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FAR
+# FAR: Far::text([[T:buf_[0-9a-f]+]], rdi, rsi);
+# FAR: Far::chain({{[a-z0-9]+}}, {{[a-z0-9]+}});

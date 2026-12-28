@@ -186,6 +186,14 @@ public:
   std::string displayName(uint64_t addr) const; // name or sub_ADDR
   std::optional<uint64_t> addressOf(const std::string &nameOrHex) const;
   void setName(uint64_t addr, const std::string &name);
+  /// Records that the names at `addrs` were applied automatically by `source`
+  /// (e.g. "oss_identify"), so they can be reverted as a batch. Persisted.
+  void tagAutoNames(const std::vector<uint64_t> &addrs, const std::string &source);
+  /// Addresses tagged with `source` that still carry a user name.
+  std::vector<uint64_t> autoNamed(const std::string &source) const;
+  /// Resets every address tagged with `source` to its default sub_ADDR name
+  /// and forgets the tags. Returns how many names were cleared.
+  unsigned resetAutoNames(const std::string &source);
   void setComment(uint64_t addr, const std::string &text);
   /// Names of a function's pseudo C variables, keyed by the printer's name
   /// ("rdi", "local_18", "t3"); see VarNames.h. An empty name removes one.
