@@ -2046,6 +2046,9 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
             for (unsigned k = 0; k < 8; ++k)
               bytes[k] = uint8_t(*sv >> (8 * k));
             img.writeBytes(r.getOffset(), ArrayRef<uint8_t>(bytes, pb));
+            // `call [rip + slot]` (-fno-plt) calls it.
+            if (img.archKind == Arch::X86_64 && img.isExecutable(*sv))
+              img.pltSlots[r.getOffset()] = *sv;
             continue;
           }
         }

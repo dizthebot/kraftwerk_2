@@ -277,6 +277,9 @@ common::FrontEnd::Decoded X86FrontEnd::decode(uint64_t addr,
   info.isCall = in.insn.meta.category == ZYDIS_CATEGORY_CALL;
   if (auto c = in.callTarget())
     info.target = c;
+  if (const ZydisDecodedOperand &o = in.ops[0];
+      info.isCall && o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP)
+    info.callSlot = in.next() + uint64_t(o.mem.disp.value);
   // `call $+5` pushes the address of the next instruction and falls through
   // to it (see lift): no call, and no function starts there.
   if (info.isCall && info.target && *info.target == in.next()) {

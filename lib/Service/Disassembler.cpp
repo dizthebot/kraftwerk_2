@@ -1690,6 +1690,10 @@ FunctionExtent Disassembler::walk(const BinaryImage &image, uint64_t entry,
         detector->observe(in);
       if (in.kind == Insn::Kind::Call && in.target)
         ext.calls.insert(*in.target);
+      // Through a GOT slot that holds a function of the image (-fno-plt).
+      if ((in.kind == Insn::Kind::IndirectCall || in.kind == Insn::Kind::IndirectJump) && in.memRef)
+        if (auto t = image.pltSlotTarget(*in.memRef); t && *t != entry)
+          (in.kind == Insn::Kind::IndirectCall ? ext.calls : ext.tailCalls).insert(*t);
       if ((in.kind == Insn::Kind::Jump || in.kind == Insn::Kind::CondJump) &&
           in.target) {
         if (*in.target != entry &&

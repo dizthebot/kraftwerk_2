@@ -238,7 +238,8 @@ public:
   const std::map<uint64_t, uint64_t> &pltAliasMap() const {
     return pltAliases;
   }
-  /// The function a PLT entry's GOT slot holds (see pltAliasMap).
+  /// The function of the image a GOT slot holds: that of a PLT entry (see
+  /// pltAliasMap), or one code calls through directly (-fno-plt, x86-64).
   std::optional<uint64_t> pltSlotTarget(uint64_t slot) const {
     auto it = pltSlots.find(slot);
     if (it == pltSlots.end())

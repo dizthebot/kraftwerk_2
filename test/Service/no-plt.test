@@ -1,0 +1,25 @@
+# Calls through GOT slots (-fno-plt). Those of a function the library defines
+# were missing in the call graph, so `middle` was summarized without `leaf`.
+# RUN: clang --target=x86_64-linux-gnu -shared -nostdlib -fuse-ld=lld %S/../Inputs/no-plt.s -o %t.so
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=callgraph --tool-args='{"addr":"outer","direction":"down"}' | FileCheck %s --check-prefix=GRAPH
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"outer","abi":"sysv","view":"c"}' | FileCheck %s
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"checked","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CHECKED
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"twice","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TWICE
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=analyze_all --tool-args='{"abi":"sysv"}'
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=function_signature --tool-args='{"addr":"outer","abi":"sysv"}' | FileCheck %s --check-prefix=SIG
+# GRAPH: outer
+# GRAPH-NEXT: middle
+# GRAPH-NEXT: leaf
+# CHECK: void outer(uint64_t rdi, uint64_t rsi)
+# CHECK: middle(rdi, rsi);
+# SIG: (rdi, rsi)
+
+# __stack_chk_fail does not return through a slot either: the code behind it
+# is not part of `checked`, which so keeps rbx, and its second call the
+# argument.
+# CHECKED: C signature: void checked(rdi)
+# CHECKED: __stack_chk_fail
+# CHECKED-NOT: after___stack_chk_fail
+# TWICE: checked(rdi);
+# TWICE: checked(rdi);

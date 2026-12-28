@@ -54,6 +54,8 @@ private:
   LogicalResult discoverPiece(uint64_t entry);
   unsigned blockLimit = 0;        // 0: none
   std::optional<uint64_t> cutAt;  // not followed
+  /// Whether the call `in` comes back.
+  bool callReturns(const InsnInfo &in, unsigned depth);
   /// False if no return is reachable from `entry` (following direct
   /// branches, and calls that return). Indirect jumps count as returning.
   bool returns(uint64_t entry, unsigned depth = 0);
@@ -147,6 +149,20 @@ FrontEnd::Decoded FunctionLifter::decodeAt(uint64_t addr, InsnInfo &info,
   return fe.decode(addr, info, keep);
 }
 
+bool FunctionLifter::callReturns(const InsnInfo &in, unsigned depth) {
+  if (auto c = in.callTarget())
+    return returns(*c, depth);
+  // Through a GOT slot (-fno-plt). Not for PE: every import is called this
+  // way there, and TerminateProcess returns for another process.
+  if (!in.callSlot || image.isPE())
+    return true;
+  if (auto imp = image.importAt(*in.callSlot))
+    return !isNoReturnImport(*imp);
+  if (auto own = image.pltSlotTarget(*in.callSlot))
+    return returns(*own, depth);
+  return true;
+}
+
 bool FunctionLifter::returns(uint64_t entry, unsigned depth) {
   if (auto it = returnsCache.find(entry); it != returnsCache.end())
     return it->second;
@@ -179,7 +195,7 @@ bool FunctionLifter::returns(uint64_t entry, unsigned depth) {
         result = true;
         break;
       }
-      if (auto c = in.callTarget(); c && !returns(*c, depth + 1))
+      if (!callReturns(in, depth + 1))
         break;
       if (auto t = in.directTarget())
         work.push_back(*t);
@@ -388,7 +404,7 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
           addLeader(in.next(), work);
         break;
       }
-      if (auto c = in.callTarget(); c && !opts.maxBlocks && !returns(*c)) {
+      if (!opts.maxBlocks && !callReturns(in, 0)) {
         noReturnCalls.insert(addr);
         break;
       }

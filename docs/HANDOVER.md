@@ -1490,3 +1490,25 @@ summaries (four libcurl lifts: 20 s before, 50 s now).
 Open: a lift without the whole-binary analysis still drops arguments handed on
 untouched to a function beyond the two levels (`top` in order-stable.c prints
 `l1()`), and the summary says `complete`.
+Following such functions further down was tried and dropped: it put one call
+right and 22 wrong over eight libraries, and libcurl took longer. (Measured
+before the second fix below, so with foreign code in many lifts.)
+
+What did drop arguments in real libraries: calls through GOT slots
+(`call [rip + slot]`, -fno-plt, x86-64). Test: `test/Service/no-plt.test`.
+- Those of the library's own exported functions were missing in the call graph
+  and among the call sites, so callees were summarized after their callers or
+  not at all, also by `analyze_all`. `Disassembler::walk` and CallSites.cpp
+  follow the slots now (`BinaryImage::pltSlotTarget`).
+- Those of imports that do not return (`__stack_chk_fail`, `abort`) were lifted
+  as if they did: the code behind them, often another function, became part of
+  the caller, which then seemed to change callee-saved registers. See
+  `FunctionLifter::callReturns`. Not for PE: `isNoReturnImport` has
+  TerminateProcess, which can return.
+
+192 functions of eight libraries, calls printed unlike in a lift after
+`analyze_all`: 733 of 2842 before, 49 now (the rest: calls beyond the two
+levels). Lifts take the same time or less (libcurl: 15 s before, 3 s now).
+
+Not done: AArch64 -fno-plt (`adrp; ldr; blr`); `callgraph` with `up` and the
+xrefs do not list calls through these slots.

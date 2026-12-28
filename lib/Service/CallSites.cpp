@@ -271,6 +271,8 @@ std::shared_ptr<CallSites> findSites(const BinaryImage &image) {
           uint64_t t = sg.addr + i + 6 + int64_t(int32_t(read32le(b + i + 2)));
           if (image.importAt(t))
             c.sites.push_back({t, sg.addr + i});
+          else if (auto own = image.pltSlotTarget(t)) // (-fno-plt)
+            c.sites.push_back({*own, sg.addr + i});
         }
       }
     }

@@ -176,6 +176,8 @@ struct InsnInfo {
   /// Direct target of a Jump/CondJump, or of a direct call.
   std::optional<uint64_t> target;
   bool isCall = false;
+  /// The slot a call loads its target from (x86-64 `call [rip + slot]`).
+  std::optional<uint64_t> callSlot;
   /// The instruction is a block of its own (x86 rep loops branch back to
   /// themselves).
   bool ownBlock = false;
