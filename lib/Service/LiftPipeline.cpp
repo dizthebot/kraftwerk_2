@@ -652,6 +652,9 @@ struct CSignature {
   uint32_t alsoReads = 0; // see CallSummary
   std::set<std::pair<uint64_t, unsigned>> passedOnTo; // see CallSummary
   bool guessed = false; // see CallSummary
+  /// By address, the argument registers (integer, vector) the calls of unknown
+  /// functions may be given.
+  std::map<uint64_t, std::pair<unsigned, unsigned>> given;
   /// The function's own prototype, if it has one (mangling, headers).
   std::string prototype;
   /// With a prototype: name and C type per parameter (parallel to params;
@@ -2770,6 +2773,27 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     auto table = a.getDefiningOp<mach::LoadOp>();
     return table ? table.getAddr() : Value();
   };
+  // How many integer arguments the calls of this function pass, or it reads
+  // itself: nothing where too few calls tell.
+  std::optional<std::optional<unsigned>> ownParametersOnce;
+  auto ownParameters = [&]() -> std::optional<unsigned> {
+    if (ownParametersOnce)
+      return *ownParametersOnce;
+    ownParametersOnce.emplace();
+    auto own = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry");
+    if (!own || !sig.vaRegs.empty())
+      return std::nullopt;
+    const uint64_t at = own.getValue().getZExtValue();
+    const SiteArguments s = callSiteArguments(image, at, conv);
+    auto read = argumentRegistersRead(image, at);
+    if (s.calls < 2 || !read)
+      return std::nullopt;
+    unsigned n = s.intArgs;
+    for (unsigned j = 0; j < intArgs.size(); ++j)
+      if (intArgs[j] < 32 && (*read >> intArgs[j] & 1))
+        n = std::max(n, j + 1);
+    return *ownParametersOnce = n;
+  };
   auto pushCallInputs = [&](Operation *callOp, Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
     // A virtual call: its class's functions may all leave arguments unused
@@ -3038,11 +3062,51 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           return ownArgRegs.test(reg) || clobberedBefore(callOp, reg);
         return true;
       };
+      // On some way to the call the register holds what no C code passes: what
+      // an earlier call left, a register no caller of this function sets, or
+      // either with only a part written (setcc). So it is no argument, and none
+      // comes after it.
+      const std::optional<unsigned> own = ownParameters();
+      auto junk = [&](unsigned reg) {
+        const size_t position = llvm::find(intArgs, reg) - intArgs.begin();
+        const bool vector = position == intArgs.size();
+        if (ownArgRegs.test(reg))
+          return false;
+        llvm::SmallVector<Value> work{state[reg]};
+        llvm::DenseSet<Value> seen;
+        while (!work.empty()) {
+          Value v = work.pop_back_val();
+          if (!seen.insert(v).second)
+            continue;
+          if (seen.size() > 64)
+            return false;
+          if (leftover(v, reg))
+            return true;
+          if (auto in = v.getDefiningOp<mach::InsertOp>()) {
+            work.push_back(in.getDest());
+            continue;
+          }
+          auto a = dyn_cast<BlockArgument>(v);
+          if (!a)
+            continue;
+          if (a.getOwner() == &entry) {
+            if (a.getArgNumber() == reg && own && !vector && position >= *own)
+              return true;
+            continue;
+          }
+          for (auto it = a.getOwner()->pred_begin(); it != a.getOwner()->pred_end(); ++it)
+            if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+              if (Value in = br.getSuccessorOperands(it.getSuccessorIndex())[a.getArgNumber()])
+                work.push_back(in);
+        }
+        return false;
+      };
       // `atLeast`: arguments it takes for another reason, passed on as they
       // came in.
+      unsigned last = 0;
       auto prefix = [&](const std::vector<unsigned> &regs, unsigned atLeast) {
-        unsigned last = 0;
-        for (unsigned j = 0; j < regs.size() && !garbage(regs[j]); ++j)
+        last = 0;
+        for (unsigned j = 0; j < regs.size() && !garbage(regs[j]) && (j < atLeast || !junk(regs[j])); ++j)
           if (set(regs[j]) || j < atLeast)
             last = j + 1;
         for (unsigned j = 0; j < last; ++j)
@@ -3065,7 +3129,19 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         if (auto own = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"); own && sig.vaRegs.empty())
           atLeastInt = std::max(atLeastInt, callSiteArguments(image, own.getValue().getZExtValue(), conv).intArgs);
       const std::optional<unsigned> moreInt = prefix(intArgs, atLeastInt);
+      const unsigned lastInt = last;
       const std::optional<unsigned> moreFp = prefix(fpArgs, slotOfAny ? std::max(other.fpArgs, s->fpArgs) : other.fpArgs);
+      if (auto at = callOp && conv != x86::Convention::Win64 ? addrOfLoc(callOp->getLoc()) : std::nullopt) {
+        // Up to the first that is none; the C view leaves those out that are
+        // no parameters of this function either. (Copies of a call: the most.)
+        auto upTo = [&](const std::vector<unsigned> &regs, unsigned from) {
+          while (from < regs.size() && !garbage(regs[from]) && !junk(regs[from]))
+            ++from;
+          return from;
+        };
+        auto &g = sig.given[*at];
+        g = {std::max(g.first, upTo(intArgs, lastInt)), std::max(g.second, upTo(fpArgs, last))};
+      }
       if (auto to = !s ? calleeOf(target) : std::nullopt) {
         for (unsigned j = 0; j < other.intArgs && j < intArgs.size(); ++j)
           if (auto a = dyn_cast<BlockArgument>(state[intArgs[j]]);
@@ -6020,7 +6096,8 @@ bool scratchVector(llvm::Value *v, unsigned reg, x86::Convention conv, const llv
 /// the C function becomes a typed call of the import and a return of its
 /// result (rax; an unspecified value if the import returns nothing in rax).
 unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
-                                const BinaryImage &image, const SummaryLookup &callees) {
+                                const BinaryImage &image, const SummaryLookup &callees,
+                                const std::map<uint64_t, std::pair<unsigned, unsigned>> &given, uint64_t base) {
   struct AppleVa {
     bool saved = tlAppleVariadic;
     const BinaryImage *savedImage = tlImage;
@@ -6129,6 +6206,9 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
         size_t end = 0;
         while (end < regs.size() && !unset(regs[end]))
           ++end;
+        if (const llvm::DebugLoc &dl = c->getDebugLoc(); dl && dl.getLine())
+          if (auto g = given.find(base + dl.getLine() - 1); g != given.end())
+            end = std::min<size_t>(end, &regs == &fpArgs ? g->second.second : g->second.first);
         // The register the target was loaded into is no argument.
         while (end > 0 && state(regs[end - 1]) == c->getArgOperand(0))
           --end;
@@ -6236,7 +6316,8 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
 unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                            const BinaryImage &image,
                            const SummaryLookup &callees,
-                           const std::function<std::string(uint64_t)> &nameOf) {
+                           const std::function<std::string(uint64_t)> &nameOf,
+                           const std::map<uint64_t, std::pair<unsigned, unsigned>> &given, uint64_t base) {
   struct AppleVa {
     bool saved = tlAppleVariadic;
     const BinaryImage *savedImage = tlImage;
@@ -7190,6 +7271,13 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
             break;
         }
       }
+      // What the signature found (LLVM folds what is junk on some way).
+      if (const llvm::DebugLoc &dl = c->getDebugLoc(); dl && dl.getLine())
+        if (auto g = given.find(base + dl.getLine() - 1); g != given.end()) {
+          intEnd = std::min<size_t>(intEnd, g->second.first);
+          if (liveFp.size() > g->second.second)
+            liveFp.resize(g->second.second);
+        }
       for (size_t j = 0; j < intEnd; ++j)
         add(state(intArgs[j]));
       for (llvm::Value *v : liveFp)
@@ -8305,8 +8393,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
           tlOwnArgRegs.insert(ir[j]);
       }
       bool again =
-          rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf);
-      again |= rewriteImportTailJumps(*optMod, *conv, image, req.callees) > 0;
+          rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf, csig->given, base);
+      again |= rewriteImportTailJumps(*optMod, *conv, image, req.callees, csig->given, base) > 0;
       again |= fixStackProvenance(*optMod) > 0;
       if (again)
         optimizeModule(*optMod, *tm, req.llvmOptLevel);

@@ -307,11 +307,12 @@ SiteArguments count(const BinaryImage &image, llvm::ArrayRef<uint64_t> targets) 
   // Spread over all of them.
   const size_t step = std::max<size_t>(1, (at.size() + kMaxSites - 1) / kMaxSites);
   std::vector<unsigned> ints, fps;
-  unsigned al = 0;
+  unsigned al = 0, calls = 0;
   for (size_t i = 0; i < at.size(); i += step) {
     Pending p;
     if (!(a64 ? a64Site(image, at[i], p) : x86Site(image, at[i], p)))
       continue;
+    ++calls;
     uint32_t ip = p.set & 0xff, fp = p.set >> 8 & 0xff;
     if (!ip && !fp)
       continue;
@@ -320,6 +321,7 @@ SiteArguments count(const BinaryImage &image, llvm::ArrayRef<uint64_t> targets) 
     al += !a64 && (p.set & Pending::kRax) && p.alCount;
   }
   SiteArguments out;
+  out.calls = calls;
   if (ints.empty() || 2 * al > ints.size())
     return out; // (al: the vector registers of a variadic call)
   llvm::sort(ints, std::greater<>());

@@ -1,0 +1,16 @@
+# A call through a pointer: registers that hold junk on some way to it are no
+# arguments, and nothing after them is.
+# RUN: clang --target=x86_64-linux-gnu -fuse-ld=lld -nostdlib -static %S/../Inputs/call-junk.s -o %t.elf
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"left_behind","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LEFT
+# LEFT: left_behind(uint64_t rdi)
+# LEFT: (uint64_t (*)(uint64_t)){{.*}})(rdi);
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"partly_written","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PART
+# PART: partly_written(uint64_t rdi, uint64_t rsi)
+# PART: (uint64_t (*)(uint64_t, uint64_t)){{.*}})(rdi, rsi);
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"not_a_parameter","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NOT
+# NOT: not_a_parameter(uint64_t rdi)
+# NOT: (uint64_t (*)(uint64_t)){{.*}})(rdi);
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"own_parameter","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=OWN
+# OWN: own_parameter(uint64_t rdi, uint64_t rsi)
+# OWN: (uint64_t (*)(uint64_t, uint64_t, uint64_t)){{.*}})(rdi, rsi, 7);

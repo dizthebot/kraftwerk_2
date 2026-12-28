@@ -23,6 +23,7 @@ namespace kraftwerk::service {
 
 struct SiteArguments {
   unsigned sites = 0;   // calls that set an argument register
+  unsigned calls = 0;   // calls looked at, with those that set none
   unsigned intArgs = 0; // integer argument registers, as a prefix
   unsigned fpArgs = 0;  // vector argument registers, as a prefix
   bool known() const { return sites != 0; }

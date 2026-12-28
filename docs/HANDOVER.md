@@ -1552,9 +1552,32 @@ nobody calls directly still shows only what it uses. AArch64 seemed to work
 where the compiler had loaded the target into a later argument register (x4).
 Test: `test/Service/pointer-handed-on.test`.
 
-`analyze_all` is no ground truth. Against the prototypes of an sqlite built
-with -g (x86-64 -O2, stripped for the lift): of 575 functions 387 have the
-right number of integer arguments, 11 too few, 177 too many. Not looked into.
+## Too many arguments (2026-12-29)
+
+`analyze_all` is no ground truth: a call through a pointer was given every
+register that held something, and the function (then its callers) took the
+registers in between for parameters. No argument, and none after it (`junk` in
+`computeCSignature`), is a register that on some way to the call holds
+
+- what an earlier call left there,
+- its value at entry, where no caller of the function sets it (two calls at
+  least must tell, and the function does not read it itself),
+- one of these with only a part written (`setbe %dl`).
+
+`CSignature::given` hands the count per call to the C view: LLVM folds a merge
+with junk to the other value.
+
+Right number of integer arguments after `analyze_all`, against the prototypes
+of builds with -g (stripped for the lift):
+
+    sqlite, clang x86-64    386 -> 500 of 575
+    sqlite, gcc x86-64      686 -> 779 of 869
+    zydis, clang x86-64      89 ->  92 of 93
+    zydis, clang AArch64     92 ->  94 of 94
+    jimtcl, gcc x86-64      197 -> 199 of 203
+
+Open: vector registers (sqlite, clang: 192 of 575 functions have too many).
+Test: `test/Service/call-junk.test`.
 
 ## AArch64: made-up arguments (2026-12-28)
 
