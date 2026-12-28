@@ -1487,12 +1487,8 @@ To reproduce such things turn debug info off (`DEBUGINFOD_URLS=` and an empty
 Cost: separate `--tool=lift` processes no longer build on each other's
 summaries (four libcurl lifts: 20 s before, 50 s now).
 
-Open: a lift without the whole-binary analysis still drops arguments handed on
-untouched to a function beyond the two levels (`top` in order-stable.c prints
-`l1()`), and the summary says `complete`.
-Following such functions further down was tried and dropped: it put one call
-right and 22 wrong over eight libraries, and libcurl took longer. (Measured
-before the second fix below, so with foreign code in many lifts.)
+Arguments handed on untouched beyond the two levels: see "Arguments handed on
+through many calls".
 
 What did drop arguments in real libraries: calls through GOT slots
 (-fno-plt; x86-64 `call [rip + slot]`, AArch64 `adrp; ldr; blr`). Tests:
@@ -1522,7 +1518,31 @@ Android libraries at hand have no such calls. Windows is covered by small
 test files only; 64-bit compilers put a trap behind such calls anyway, 32-bit
 clang does not.
 
-### AArch64: made-up arguments (2026-12-28)
+### Arguments handed on through many calls (2026-12-28)
+
+A lift looks two calls down. Where a function hands a register on as it came
+in to a callee without a summary, only that callee tells whether it is an
+argument: `CallSummary::passedOnTo` (callee, register). `runAnalysis` then looks
+at these callees too (at most 32 rounds, 100 functions) and computes anew only
+the functions whose callee takes more or fewer arguments than assumed, and the
+callers of what changed. Functions that call each other are computed anew
+together. What stays open is said: "C signature uncertain: ..." in a lift,
+"(uncertain: ...)" in `function_signature`. Summaries still say `complete`.
+Test: `test/Service/handed-on.test`.
+
+- A followed function is at the edge itself. Where its arguments are only a
+  guess (`CallSummary::guessed`: registers handed on because other calls set as
+  many), its callers do not take them over and say so.
+- Tried and dropped: following every such guess. It put a few calls right, but
+  sqlite went from 47 to 58 wrong calls and took 70% longer.
+- Against `analyze_all`, 190 functions each: libarchive 49 -> 19 wrong calls;
+  curl, sqlite (AArch64), libpcap, libmagic, libssh2 unchanged. Lifts take
+  about a tenth longer (libarchive a fifth), single ones more: sqlite 0xbffd4
+  12 s -> 18 s (not looked into).
+- When measuring, take functions that were not used while changing the rules:
+  one that got worse was not in the first sample.
+
+## AArch64: made-up arguments (2026-12-28)
 
 Up to 16 arguments at calls, and `v0`... as parameters. Four causes:
 

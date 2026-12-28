@@ -5,6 +5,8 @@
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/order-stable.c -o %t.elf
 # RUN: %python %S/../Inputs/order-stable.py kraftwerk-server %t.elf top l1 l2 | FileCheck %s
 # CHECK: top: 6 orders, 1 output{{$}}
+# CHECK: void top(uint64_t rdi, uint64_t rsi)
+# CHECK: l1(rdi, rsi);
 # CHECK: l1: 6 orders, 1 output{{$}}
 # CHECK: void l1(uint64_t rdi, uint64_t rsi)
 # CHECK: l2(rdi, rsi);

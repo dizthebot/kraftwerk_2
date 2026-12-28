@@ -786,6 +786,10 @@ std::vector<Tool> makeTools() {
                  return ctx.session.displayName(addr) + ": " +
                         s->prototype(*conv) +
                         (s->complete ? "" : "  (incomplete: " + s->source + ")") +
+                        (s->passedOnTo.empty()
+                             ? ""
+                             : "  (uncertain: " +
+                                   passedOnNote(s->passedOnTo) + ")") +
                         "\n";
                }});
 

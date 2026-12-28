@@ -1,0 +1,35 @@
+# Arguments handed on untouched: a lift looks two calls down, and further where
+# a function hands on a register it got. Beyond the limit it says so.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/handed-on.c -o %t.elf
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"a9","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=A9
+# A9-NOT: uncertain
+# A9: void a9(uint64_t rdi, uint64_t rsi)
+# A9: a8(rdi, rsi);
+
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"calls_again","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=AGAIN
+# AGAIN-NOT: uncertain
+# AGAIN: void calls_again(uint64_t rdi, uint64_t rsi)
+# AGAIN: again(rdi, rsi);
+
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"d9","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=FAR
+# FAR: C signature uncertain: registers are handed on to 0x{{[0-9a-f]+}}, not followed to the end (analyze_all does)
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=function_signature --tool-args='{"addr":"d9","abi":"sysv"}' | FileCheck %s --check-prefix=SIG
+# SIG: d9: {{.*}}(uncertain: registers are handed on to
+
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=analyze_all --tool-args='{"abi":"sysv"}'
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"d9","abi":"sysv","view":"c","eval_loops":false}' | FileCheck %s --check-prefix=ALL
+# ALL-NOT: uncertain
+# ALL: d8(rdi, rsi);
+
+# RUN: clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/handed-on.c -o %t.a64
+# RUN: kraftwerk-server %t.a64 --project-dir=%t.p --tool=lift --tool-args='{"addr":"a9","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=A64
+# A64: void a9(uint64_t x0, uint64_t x1)
+# A64: a8(x0, x1);
+
+# Fewer than the edge made of it: `report` hands on a register it only saves
+# for va_arg, as other calls of `level1` set it. So `mid` seemed to take four.
+# RUN: clang --target=x86_64-linux-gnu -fuse-ld=lld -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/handed-on-variadic.c -o %t.va
+# RUN: kraftwerk-server %t.va --project-dir=%t.p --tool=lift --tool-args='{"addr":"outer","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=VA
+# VA: void outer(uint64_t rdi, uint64_t rsi, uint64_t rdx)
+# VA: mid(rdi, rsi, rdx);

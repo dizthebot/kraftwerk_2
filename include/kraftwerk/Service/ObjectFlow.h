@@ -71,6 +71,11 @@ bool isAllocator(llvm::StringRef name);
 bool returnsClassByAddress(const BinaryImage &image, const Prototype &proto,
                            llvm::StringRef symbol, std::optional<uint64_t> addr);
 
+/// The argument registers (bits: state indices) the function at `addr` reads
+/// itself as they came in; nullopt where that is not clear, and on other
+/// architectures than x86-64 and AArch64.
+std::optional<uint32_t> argumentRegistersRead(const BinaryImage &image, uint64_t addr);
+
 // Defined in LiftPipeline.cpp:
 
 /// The prototype of an import by name, as declaredPrototype.

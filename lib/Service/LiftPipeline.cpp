@@ -650,6 +650,8 @@ struct CSignature {
   bool complete = true;
   std::string reason;
   uint32_t alsoReads = 0; // see CallSummary
+  std::set<std::pair<uint64_t, unsigned>> passedOnTo; // see CallSummary
+  bool guessed = false; // see CallSummary
   /// The function's own prototype, if it has one (mangling, headers).
   std::string prototype;
   /// With a prototype: name and C type per parameter (parallel to params;
@@ -2747,6 +2749,16 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         return importSiteArguments(image, *imp, conv);
     return {};
   };
+  // The function of the image a call goes to, if that is certain.
+  auto calleeOf = [&](Value target) -> std::optional<uint64_t> {
+    IntegerAttr at;
+    if (!matchPattern(target, m_Constant(&at)))
+      return std::nullopt;
+    uint64_t to = at.getValue().getZExtValue();
+    if (auto al = image.pltAliasMap().find(to); al != image.pltAliasMap().end())
+      to = al->second;
+    return image.isExecutable(to) && !image.importThunks().count(to) ? std::optional(to) : std::nullopt;
+  };
   // target = load(load(obj) + N): obj.
   auto virtualObject = [&](Value target) -> Value {
     auto ld = target.getDefiningOp<mach::LoadOp>();
@@ -2857,6 +2869,13 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       for (unsigned j = 0; j < nFp && j < fpArgs.size(); ++j)
         if (!win || (s->winFloatPositions >> j & 1) || !s->winFloatPositions)
           push(state[fpArgs[j]]);
+      // It may take more, handed on to functions nobody looked at: so may this
+      // one, if the register is as it came in.
+      for (auto &[to, reg] : s->passedOnTo)
+        if (auto a = dyn_cast<BlockArgument>(state[reg]);
+            a && a.getOwner() == &entry && a.getArgNumber() == reg)
+          if (auto at = calleeOf(target))
+            sig.passedOnTo.insert({*at, reg});
       // A variadic callee: the extra arguments this caller sets (not the
       // registers it leaves as they came in), as many vector registers as
       // al says.
@@ -3028,6 +3047,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
             last = j + 1;
         for (unsigned j = 0; j < last; ++j)
           push(state[regs[j]]);
+        // The next one as it came in: only the callee tells.
+        return last < regs.size() && !garbage(regs[last]) ? std::optional(regs[last]) : std::nullopt;
       };
       const SiteArguments other = otherSites(target, callOp);
       unsigned atLeastInt = other.intArgs;
@@ -3037,8 +3058,46 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           atLeastInt = 1;
       if (slotOfAny)
         atLeastInt = std::max(atLeastInt, s->intArgs);
-      prefix(intArgs, atLeastInt);
-      prefix(fpArgs, slotOfAny ? std::max(other.fpArgs, s->fpArgs) : other.fpArgs);
+      const std::optional<unsigned> moreInt = prefix(intArgs, atLeastInt);
+      const std::optional<unsigned> moreFp = prefix(fpArgs, slotOfAny ? std::max(other.fpArgs, s->fpArgs) : other.fpArgs);
+      if (auto to = !s ? calleeOf(target) : std::nullopt) {
+        for (unsigned j = 0; j < other.intArgs && j < intArgs.size(); ++j)
+          if (auto a = dyn_cast<BlockArgument>(state[intArgs[j]]);
+              a && a.getOwner() == &entry && a.getArgNumber() == intArgs[j] && !set(intArgs[j]))
+            sig.guessed = true;
+        // Not where several calls agree on less and its own code does not
+        // read the register, and not what is saved for va_arg, unless the
+        // call was given such a register already (other calls set as many).
+        auto given = [&](const std::vector<unsigned> &regs, unsigned reg) {
+          for (unsigned r : regs) {
+            if (r == reg)
+              break;
+            auto a = dyn_cast<BlockArgument>(state[r]);
+            if (llvm::is_contained(sig.vaRegs, r) && a && a.getOwner() == &entry && a.getArgNumber() == r)
+              return true;
+          }
+          return false;
+        };
+        auto open = [&](unsigned reg) {
+          if (llvm::is_contained(sig.vaRegs, reg))
+            return given(llvm::is_contained(intArgs, reg) ? intArgs : fpArgs, reg);
+          if (other.sites < 2)
+            return true;
+          auto read = argumentRegistersRead(image, *to);
+          return !read || (reg < 32 && (*read >> reg & 1));
+        };
+        // (A vector register is hardly ever set, so that says little: only
+        // where a caller of this function passes one.)
+        auto takesFp = [&](unsigned reg) {
+          auto own = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry");
+          unsigned n = own ? callSiteArguments(image, own.getValue().getZExtValue(), conv).fpArgs : 0;
+          return llvm::is_contained(llvm::ArrayRef<unsigned>(fpArgs).take_front(n), reg);
+        };
+        if (moreInt && open(*moreInt))
+          sig.passedOnTo.insert({*to, *moreInt});
+        if (moreFp && takesFp(*moreFp) && open(*moreFp))
+          sig.passedOnTo.insert({*to, *moreFp});
+      }
       // Win64: an incomplete callee that is already proven to read stack
       // arguments occupies all four positional register slots (rcx..r9 /
       // xmm0..xmm3) before stack slot 0.
@@ -8212,6 +8271,9 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
             {0, "note", "declared prototype: " + csig->prototype});
       for (auto &[t, how] : csig->callees)
         res.diagnostics.push_back({t, "callee", how});
+      if (!csig->passedOnTo.empty() && csig->prototype.empty())
+        res.diagnostics.push_back({0, "note", "C signature uncertain: " +
+                                                  passedOnNote(csig->passedOnTo)});
       if (!csig->complete)
         res.diagnostics.push_back(
             {0, "note", "callers cannot rely on this signature: " + csig->reason});
@@ -8547,6 +8609,8 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   setShape(out, shapeOf(*sig));
   out.complete = sig->complete;
   out.alsoReads = sig->complete ? 0 : sig->alsoReads;
+  out.passedOnTo = sig->passedOnTo;
+  out.guessed = sig->guessed;
   out.variadic = sig->variadic;
   if (conv == x86::Convention::Win64) {
     std::vector<unsigned> ir, fr;
@@ -8558,6 +8622,22 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   if (!sig->complete)
     out.source = sig->reason;
   return out;
+}
+
+std::string service::passedOnNote(const std::set<std::pair<uint64_t, unsigned>> &to) {
+  std::set<uint64_t> fns;
+  for (auto &[f, reg] : to)
+    fns.insert(f);
+  std::string t = "registers are handed on to ";
+  unsigned n = 0;
+  for (uint64_t f : fns) {
+    if (n == 3) {
+      t += " and " + std::to_string(fns.size() - n) + " more";
+      break;
+    }
+    t += (n++ ? ", 0x" : "0x") + llvm::utohexstr(f, true);
+  }
+  return t + ", not followed to the end (analyze_all does)";
 }
 
 std::string CallSummary::prototype(x86::Convention conv) const {

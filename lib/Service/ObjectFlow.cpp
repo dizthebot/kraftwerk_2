@@ -946,6 +946,14 @@ bool service::returnsClassByAddress(const BinaryImage &image, const Prototype &p
   return out;
 }
 
+std::optional<uint32_t> service::argumentRegistersRead(const BinaryImage &image, uint64_t addr) {
+  if ((image.arch() != BinaryImage::Arch::X86_64 && image.arch() != BinaryImage::Arch::AArch64) ||
+      !image.isExecutable(addr))
+    return std::nullopt;
+  auto f = factsOf(image, addr);
+  return f->complete ? std::optional(f->read) : std::nullopt;
+}
+
 //===--- Classes -----------------------------------------------------------===//
 
 namespace {

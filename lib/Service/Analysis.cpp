@@ -14,6 +14,7 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <tuple>
 
 using namespace kraftwerk;
 using namespace kraftwerk::service;
@@ -164,10 +165,19 @@ void LiftSummaries::add(std::vector<std::pair<uint64_t, CallSummary>> list) {
   session.setSummaries(conv, list);
 }
 
-void service::runAnalysis(Session &session, const AnalysisOptions &opts,
-                          AnalysisProgress &progress) {
-  progress.running = true;
-  progress.started = std::chrono::steady_clock::now();
+void LiftSummaries::drop(const std::vector<uint64_t> &addrs) {
+  std::lock_guard<std::mutex> g(mu);
+  for (uint64_t a : addrs)
+    own.erase(a);
+}
+
+/// One pass over the call graph. `further`: functions beyond opts.depth to
+/// look at as well. Of what opts.lift has only `anew` is computed again, and the
+/// callers of what changed. Returns the functions it looked at.
+static std::vector<uint64_t> analyzeGraph(Session &session, const AnalysisOptions &opts,
+                                          AnalysisProgress &progress,
+                                          const std::set<uint64_t> &further,
+                                          const std::vector<uint64_t> &anew) {
   auto setPhase = [&](const char *p) {
     std::lock_guard<std::mutex> g(progress.mu);
     progress.phase = p;
@@ -224,7 +234,7 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       bool expand = depthOf[v] < opts.depth;
       for (uint64_t c : callees[k]) {
         bool known = g.index.count(c);
-        if (!known && !expand)
+        if (!known && !expand && !further.count(c))
           continue;
         unsigned w = g.add(c);
         if (!known) {
@@ -239,6 +249,15 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
   for (auto &s : g.succ) {
     llvm::sort(s);
     s.erase(std::unique(s.begin(), s.end()), s.end());
+  }
+
+  std::vector<std::optional<CallSummary>> before(g.nodes.size());
+  std::vector<std::atomic<bool>> changed(g.nodes.size());
+  if (!further.empty()) {
+    for (unsigned v = 0; v < g.nodes.size(); ++v)
+      if (auto s = (*opts.lift)(g.nodes[v]); s && s->provisional)
+        before[v] = std::move(s);
+    opts.lift->drop(anew);
   }
 
   // 2. Components, scheduled bottom-up.
@@ -291,6 +310,8 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
     uint64_t a = g.nodes[v];
     if (opts.skipRoots && rootSet.count(a))
       return false;
+    if (before[v] && llvm::any_of(g.succ[v], [&](unsigned w) { return bool(changed[w]); }))
+      return true;
     return !(opts.reuse && lookup(a));
   };
   unsigned total = 0;
@@ -329,6 +350,15 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
           c = ready.front();
           ready.pop_front();
         }
+        // Functions that call each other are computed anew together: one would
+        // take what the pass before made of the other for a fact.
+        if (!further.empty() && llvm::any_of(comps[c], needed)) {
+          std::vector<uint64_t> group;
+          for (unsigned v : comps[c])
+            if (before[v])
+              group.push_back(g.nodes[v]);
+          opts.lift->drop(group);
+        }
         for (unsigned v : comps[c]) {
           if (progress.cancel)
             break;
@@ -343,6 +373,13 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
             ++progress.failed;
           // Members of a recursive component must see each other's
           // results only once they exist: publish right away.
+          if (before[v]) {
+            CallSummary was = *before[v], is = s;
+            was.passedOnTo.clear();
+            is.passedOnTo.clear();
+            was.provisional = is.provisional;
+            changed[v] = !(was == is);
+          }
           batch.push_back({g.nodes[v], s});
           if (comps[c].size() > 1 || batch.size() >= 64)
             flush();
@@ -414,9 +451,84 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
       todo.assign(next.begin(), next.end());
     }
   }
+  return g.nodes;
+}
+
+void service::runAnalysis(Session &session, const AnalysisOptions &opts,
+                          AnalysisProgress &progress) {
+  progress.running = true;
+  progress.started = std::chrono::steady_clock::now();
+  std::set<uint64_t> further;
+  std::vector<uint64_t> anew;
+  std::vector<uint64_t> looked = analyzeGraph(session, opts, progress, further, anew);
+  // For one lift: further down where a function hands on a register it got, as
+  // only the callee tells whether that is an argument.
+  constexpr unsigned kMaxRounds = 32, kMaxFurther = 100;
+  const common::ConventionInfo ci = common::conventionInfo(opts.convention);
+  // What a function was computed anew for, once each: one that calls itself
+  // goes on handing the register to itself.
+  std::set<std::tuple<uint64_t, uint64_t, unsigned>> tried;
+  for (unsigned round = 0; opts.lift && !progress.cancel; ++round) {
+    std::map<uint64_t, CallSummary> handing;
+    for (uint64_t f : looked)
+      if (auto s = (*opts.lift)(f); s && s->provisional && !s->passedOnTo.empty())
+        handing.emplace(f, std::move(*s));
+    // Open: handed on to a function without a summary, maybe through others.
+    std::set<uint64_t> asked;
+    std::set<std::pair<uint64_t, unsigned>> open;
+    // One followed that takes more only by a guess tells nothing.
+    auto onlyGuessed = [&](const CallSummary &c, uint64_t to, unsigned reg) {
+      return c.guessed && further.count(to) &&
+             llvm::is_contained(llvm::ArrayRef<unsigned>(ci.intArgs).take_front(c.intArgs), reg);
+    };
+    for (bool more = true; more;) {
+      more = false;
+      for (auto &[f, s] : handing)
+        for (auto &[to, reg] : s.passedOnTo) {
+          auto c = (*opts.lift)(to);
+          const bool known = c && !onlyGuessed(*c, to, reg);
+          if (!known && !further.count(to))
+            asked.insert(to);
+          if (!known || open.count({to, reg}))
+            more |= open.insert({f, reg}).second;
+        }
+    }
+    anew.clear();
+    std::vector<std::pair<uint64_t, CallSummary>> settled;
+    for (auto &[f, s] : handing) {
+      bool differs = false;
+      const size_t n = s.passedOnTo.size();
+      for (auto it = s.passedOnTo.begin(); it != s.passedOnTo.end();) {
+        const auto [to, reg] = *it;
+        auto c = (*opts.lift)(to);
+        // The call was given the arguments before `reg`: more or fewer?
+        if (c && c->argumentsKnown() && !onlyGuessed(*c, to, reg)) {
+          const size_t i = llvm::find(ci.intArgs, reg) - ci.intArgs.begin();
+          const size_t x = llvm::find(ci.fpArgs, reg) - ci.fpArgs.begin();
+          if (i < ci.intArgs.size() ? c->intArgs != i : c->fpArgs != x)
+            differs |= tried.insert({f, to, reg}).second;
+        }
+        it = c && !open.count({to, reg}) ? s.passedOnTo.erase(it) : std::next(it);
+      }
+      if (differs)
+        anew.push_back(f);
+      else if (s.passedOnTo.size() != n)
+        settled.push_back({f, std::move(s)});
+    }
+    opts.lift->add(std::move(settled));
+    if (round == kMaxRounds || further.size() + asked.size() > kMaxFurther)
+      asked.clear(); // (what stays open is said: passedOnTo)
+    if ((asked.empty() && anew.empty()) || round > 2 * kMaxRounds)
+      break;
+    further.insert(asked.begin(), asked.end());
+    looked = analyzeGraph(session, opts, progress, further, anew);
+  }
   progress.seconds = std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - progress.started)
                          .count();
-  setPhase(progress.cancel ? "cancelled" : "done");
+  {
+    std::lock_guard<std::mutex> g(progress.mu);
+    progress.phase = progress.cancel ? "cancelled" : "done";
+  }
   progress.running = false;
 }

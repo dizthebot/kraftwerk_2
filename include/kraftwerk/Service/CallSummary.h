@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 
 namespace kraftwerk::service {
 
@@ -62,17 +64,27 @@ struct CallSummary {
   /// callees may have been unknown. Shown, but no other lift relies on it.
   bool provisional = false;
   std::string source;     // "lifted", "import", or why it is unknown
+  /// Callees that got an argument register (state value) as it came in and may
+  /// take it, as they or what they call had no summary: only they tell whether
+  /// it is an argument here (not stored).
+  std::set<std::pair<uint64_t, unsigned>> passedOnTo;
+  /// Some arguments are only registers handed on to an unknown callee because
+  /// other calls set as many (not stored).
+  bool guessed = false;
   bool operator==(const CallSummary &o) const {
     auto all = [](const CallSummary &s) {
       return std::tie(s.intArgs, s.fpArgs, s.stackArgs, s.returnsRax, s.returnsPair, s.returnsFP, s.fpRegs,
                       s.complete, s.alsoReads, s.variadic, s.winFloatPositions, s.formatArg, s.formatScanf,
-                      s.formatWide, s.provisional, s.source);
+                      s.formatWide, s.provisional, s.source, s.passedOnTo, s.guessed);
     };
     return all(*this) == all(o);
   }
   /// "i64 (rcx, rdx, xmm0, stack+1)" style prototype.
   std::string prototype(x86::Convention conv) const;
 };
+
+/// What is open where a function hands argument registers on (`passedOnTo`).
+std::string passedOnNote(const std::set<std::pair<uint64_t, unsigned>> &to);
 
 /// Summary of the function at a call target (nullopt: unknown).
 using SummaryLookup = std::function<std::optional<CallSummary>(uint64_t)>;

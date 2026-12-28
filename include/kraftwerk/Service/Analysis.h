@@ -33,6 +33,8 @@ public:
   LiftSummaries(Session &session, x86::Convention conv) : session(session), conv(conv) {}
   std::optional<CallSummary> operator()(uint64_t addr) const;
   void add(std::vector<std::pair<uint64_t, CallSummary>> list);
+  /// Forgets what this lift's analysis found of them.
+  void drop(const std::vector<uint64_t> &addrs);
 
 private:
   Session &session;
