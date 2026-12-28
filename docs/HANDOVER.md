@@ -1542,6 +1542,20 @@ Test: `test/Service/handed-on.test`.
 - When measuring, take functions that were not used while changing the rules:
   one that got worse was not in the first sample.
 
+## Arguments handed on through function pointers (2026-12-28)
+
+`return o->table->invoke(o, op, args, n)` printed `(...)(rdi)`: `op`, `args`,
+`n` are as they came in, and an unknown callee does not tell that they are
+arguments. Now the direct calls of the function itself do
+(`callSiteArguments` in `computeCSignature`; System V and AAPCS64). A function
+nobody calls directly still shows only what it uses. AArch64 seemed to work
+where the compiler had loaded the target into a later argument register (x4).
+Test: `test/Service/pointer-handed-on.test`.
+
+`analyze_all` is no ground truth. Against the prototypes of an sqlite built
+with -g (x86-64 -O2, stripped for the lift): of 575 functions 387 have the
+right number of integer arguments, 11 too few, 177 too many. Not looked into.
+
 ## AArch64: made-up arguments (2026-12-28)
 
 Up to 16 arguments at calls, and `v0`... as parameters. Four causes:

@@ -1,0 +1,15 @@
+# Arguments handed on through a function pointer (`o->table->invoke(o, op, args,
+# n)`) were dropped unless something was loaded into a later register.
+# RUN: clang --target=x86_64-linux-gnu -fuse-ld=lld -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/pointer-handed-on.c -o %t.elf
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"invoke","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TAIL
+# TAIL: uint64_t invoke(uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx)
+# TAIL: rdi)(rdi, rsi, rdx, rcx);
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"invoke_then","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CALL
+# CALL: rdi)(rdi, rsi, rdx, rcx)
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"not_called","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NONE
+# NONE: not_called(uint64_t rdi)
+
+# RUN: clang --target=aarch64-linux-gnu -fuse-ld=lld -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/pointer-handed-on.c -o %t.a64
+# RUN: kraftwerk-server %t.a64 --project-dir=%t.p --tool=lift --tool-args='{"addr":"invoke_then","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=A64
+# A64: x0)(x0, x1, x2, x3)

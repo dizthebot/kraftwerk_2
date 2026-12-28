@@ -3058,6 +3058,12 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           atLeastInt = 1;
       if (slotOfAny)
         atLeastInt = std::max(atLeastInt, s->intArgs);
+      // Through a function pointer, no callee tells whether a register that
+      // is handed on as it came in is an argument (`return o->f(o, a, b)`):
+      // the calls of this function do.
+      if (IntegerAttr k; !s && !other.sites && !matchPattern(target, m_Constant(&k)))
+        if (auto own = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"); own && sig.vaRegs.empty())
+          atLeastInt = std::max(atLeastInt, callSiteArguments(image, own.getValue().getZExtValue(), conv).intArgs);
       const std::optional<unsigned> moreInt = prefix(intArgs, atLeastInt);
       const std::optional<unsigned> moreFp = prefix(fpArgs, slotOfAny ? std::max(other.fpArgs, s->fpArgs) : other.fpArgs);
       if (auto to = !s ? calleeOf(target) : std::nullopt) {
