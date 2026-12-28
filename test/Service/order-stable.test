@@ -1,0 +1,18 @@
+# Lifting a function gives the same C no matter what was lifted before it in
+# the same project. A lift stores a summary (argument counts, return value)
+# for each callee it reaches within a two-level window; a later lift reuses
+# those. The summary a callee gets must not depend on which function was
+# lifted first (whether the callee sat at the edge of an earlier lift's
+# window, with its own callees still unknown), or the same function would
+# read differently from one session to the next. order-stable.py lifts `g`
+# in a project warmed by lifting `h f deep` and again warmed in the reverse
+# order; both must match.
+# Limit: the calls in this input read the same with and without summaries, so
+# this does not catch a wrong summary that is reused, only output that
+# depends on the order in other ways.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/order-stable.c -o %t.elf
+# RUN: %python %S/../Inputs/order-stable.py kraftwerk-server %t.elf g h f deep | FileCheck %s
+# CHECK: 2 orders, 1 output
+# CHECK: uint64_t g(
+# CHECK: h((rdi << 1)
+# CHECK: f(rdi
