@@ -23,6 +23,10 @@ namespace llvm {
 class MCInstrDesc;
 }
 
+namespace kraftwerk {
+class BinaryImage;
+}
+
 namespace kraftwerk::a64 {
 
 /// What an MC register is in the machine state.
@@ -77,6 +81,11 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl;
 };
+
+/// The import or GOT slot the register of the `blr` or `br` at `addr` was
+/// loaded from (`adrp xm, page; ldr xn, [xm, #offset]; ...; blr xn`: imports
+/// of a PE file, -fno-plt), if every way there from the adrp is that one.
+std::optional<uint64_t> callSlot(const BinaryImage &image, uint64_t addr);
 
 } // namespace kraftwerk::a64
 

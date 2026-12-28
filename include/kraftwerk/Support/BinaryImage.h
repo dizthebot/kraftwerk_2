@@ -239,7 +239,8 @@ public:
     return pltAliases;
   }
   /// The function of the image a GOT slot holds: that of a PLT entry (see
-  /// pltAliasMap), or one code calls through directly (-fno-plt, x86-64).
+  /// pltAliasMap), or one code calls through directly (-fno-plt, x86-64 and
+  /// AArch64).
   std::optional<uint64_t> pltSlotTarget(uint64_t slot) const {
     auto it = pltSlots.find(slot);
     if (it == pltSlots.end())

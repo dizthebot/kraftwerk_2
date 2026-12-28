@@ -176,7 +176,8 @@ struct InsnInfo {
   /// Direct target of a Jump/CondJump, or of a direct call.
   std::optional<uint64_t> target;
   bool isCall = false;
-  /// The slot a call loads its target from (x86-64 `call [rip + slot]`).
+  /// The slot a call loads its target from (x86 `call [slot]`, AArch64
+  /// `adrp; ldr; blr`).
   std::optional<uint64_t> callSlot;
   /// The instruction is a block of its own (x86 rep loops branch back to
   /// themselves).
@@ -245,6 +246,7 @@ liftFunction(FrontEnd &fe, mlir::ModuleOp module, const BinaryImage &image,
 /// Library functions that never return, by name ("abort", "libc.so!exit"): a
 /// call to an import thunk for one ends its block (on ARM, literal pools
 /// follow such calls).
+/// Decorated names (`dll!name`, `name@version`) as well.
 bool isNoReturnImport(llvm::StringRef name);
 
 } // namespace kraftwerk::common

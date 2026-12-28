@@ -89,6 +89,9 @@ static Insn decodeA64(const BinaryImage &image, uint64_t addr) {
                                        : Insn::Kind::IndirectJump;
   else if (name == "BRK" || name == "UDF" || name == "HLT")
     out.kind = Insn::Kind::Trap;
+  // (As the operand of x86's `call [rip + slot]`.)
+  if (out.kind == Insn::Kind::IndirectCall || out.kind == Insn::Kind::IndirectJump)
+    out.memRef = a64::callSlot(image, addr);
   return out;
 }
 

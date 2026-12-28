@@ -31,7 +31,9 @@ struct Insn {
   std::string text;           // full Intel syntax, e.g. "mov rax, [rip+0x10]"
   std::vector<uint8_t> bytes;
   std::optional<uint64_t> target; // direct branch or call target
-  std::optional<uint64_t> memRef; // absolute address of a RIP-relative operand
+  /// Absolute address of a RIP-relative operand; AArch64 also: the slot a
+  /// blr or br goes through (a64::callSlot).
+  std::optional<uint64_t> memRef;
   /// x86: an absolute address in an immediate or a base-less memory operand
   /// (non-PIE code loads string addresses this way); a reference only if it
   /// points into the image (the caller checks).

@@ -17,6 +17,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FormatVariadic.h"
 
 using namespace mlir;
@@ -152,9 +153,8 @@ FrontEnd::Decoded FunctionLifter::decodeAt(uint64_t addr, InsnInfo &info,
 bool FunctionLifter::callReturns(const InsnInfo &in, unsigned depth) {
   if (auto c = in.callTarget())
     return returns(*c, depth);
-  // Through a GOT slot (-fno-plt). Not for PE: every import is called this
-  // way there, and TerminateProcess returns for another process.
-  if (!in.callSlot || image.isPE())
+  // Through an import slot (PE) or a GOT slot (-fno-plt).
+  if (!in.callSlot)
     return true;
   if (auto imp = image.importAt(*in.callSlot))
     return !isNoReturnImport(*imp);
@@ -938,23 +938,48 @@ FailureOr<func::FuncOp> common::liftFunction(FrontEnd &fe, ModuleOp module,
 }
 
 bool kraftwerk::common::isNoReturnImport(llvm::StringRef name) {
-  name = name.rsplit('!').second.empty() ? name : name.rsplit('!').second;
-  name = name.split('@').first;
-  static const char *const kNames[] = {
-      "abort", "exit", "_exit", "_Exit", "quick_exit", "__stack_chk_fail",
-      "__stack_chk_fail_local", "__assert_fail", "__assert2",
-      "__assert_rtn", "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume",
-      "__cxa_end_cleanup", "longjmp", "siglongjmp", "_longjmp",
-      "pthread_exit", "__cxa_bad_cast", "__cxa_bad_typeid",
-      "__cxa_pure_virtual", "__cxa_deleted_virtual",
-      "__cxa_call_unexpected", "_ZSt9terminatev", "__fortify_fail",
-      "__fortify_chk_fail", "__android_log_assert", "abort_message",
-      "__libc_fatal", "err", "errx", "verr", "verrx", "ExitProcess",
-      "TerminateProcess", "RaiseFailFastException", "__chk_fail",
-      "_invalid_parameter_noinfo_noreturn", "__std_terminate", "dispatch_main"};
-  for (const char *n : kNames)
-    if (name == n)
+  // "KERNEL32.dll!ExitProcess", "exit@GLIBC_2.2.5", "__imp_exit"
+  if (size_t bang = name.rfind('!'); bang != llvm::StringRef::npos) {
+    name = name.drop_front(bang + 1);
+    if (name == "terminate") // the UCRT's
       return true;
-  // libc++ / libstdc++ throw helpers (std::__throw_length_error, ...).
-  return name.starts_with("_Z") && name.contains("__throw_");
+  }
+  name.consume_front("__imp_");
+  name.consume_front("j_");
+  // MSVC's std::_Xlength_error(const char *) and the like.
+  if (name.starts_with("?_X") && name.contains("@std@@YAX"))
+    return true;
+  name = name.split('@').first;
+  // Not those that end another process or thread as well (TerminateProcess,
+  // NtTerminateProcess), and so may return.
+  static const llvm::StringSet<> names{
+      "exit", "_exit", "_Exit", "quick_exit", "abort", "err", "errx", "verr",
+      "verrx", "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk",
+      "pthread_exit", "dispatch_main", "abort_message",
+      // C libraries
+      "__assert_fail", "__assert2", "__assert_rtn", "__assert_perror_fail",
+      "_assert", "_wassert", "__stack_chk_fail", "__stack_chk_fail_local",
+      "__fortify_fail", "__fortify_chk_fail", "__chk_fail", "__libc_fatal",
+      "__android_log_assert",
+      // C++, Rust, Go
+      "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid",
+      "__cxa_pure_virtual", "__cxa_deleted_virtual", "__cxa_call_unexpected",
+      "__cxa_throw_bad_array_new_length", "__cxa_end_cleanup",
+      "_Unwind_Resume", "_ZSt9terminatev", "__clang_call_terminate",
+      "__ubsan_handle_builtin_unreachable", "__builtin_unreachable",
+      "__go_panic", "runtime.throw", "rust_panic", "__rust_start_panic",
+      // Windows
+      "ExitProcess", "ExitThread", "FreeLibraryAndExitThread", "FatalExit",
+      "FatalAppExitA", "FatalAppExitW", "RaiseFailFastException",
+      "RtlExitUserProcess", "RtlExitUserThread", "_CxxThrowException",
+      "__std_terminate", "?terminate", "_invoke_watson",
+      "_invalid_parameter_noinfo_noreturn", "__report_gsfailure",
+      "__report_rangecheckfailure", "__fastfail", "_amsg_exit",
+      "_endthread", "_endthreadex", "KeBugCheck", "KeBugCheckEx"};
+  if (names.contains(name))
+    return true;
+  // libc++ / libstdc++ throw helpers (std::__throw_length_error, ...), Rust's
+  // core::panicking::*.
+  return (name.starts_with("_Z") && name.contains("__throw_")) ||
+         name.starts_with("_ZN4core9panicking");
 }

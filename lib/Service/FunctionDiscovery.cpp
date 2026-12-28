@@ -8,6 +8,7 @@
 
 #include "kraftwerk/Service/FunctionDiscovery.h"
 
+#include "kraftwerk/Target/Common/Lifter.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <algorithm>
@@ -38,38 +39,7 @@ const char *service::functionSourceName(FunctionSource s) {
 }
 
 bool service::isNoReturnName(StringRef name) {
-  // "KERNEL32.dll!ExitProcess", "exit@GLIBC_2.2.5", "__imp_exit", "_exit"
-  if (size_t bang = name.rfind('!'); bang != StringRef::npos)
-    name = name.drop_front(bang + 1);
-  name = name.split('@').first;
-  name.consume_front("__imp_");
-  name.consume_front("j_");
-  static const char *const names[] = {
-      "exit", "_exit", "_Exit", "quick_exit", "abort", "__assert_fail",
-      "__assert_rtn", "__assert_perror_fail", "_assert", "_wassert",
-      "__stack_chk_fail", "__stack_chk_fail_local", "__fortify_fail",
-      "__chk_fail", "__libc_fatal", "err", "errx", "verr", "verrx",
-      "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk", "pthread_exit",
-      "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid",
-      "__cxa_pure_virtual", "__cxa_deleted_virtual", "__cxa_call_unexpected",
-      "__cxa_throw_bad_array_new_length", "_Unwind_Resume", "_ZSt9terminatev",
-      "__clang_call_terminate", "__std_terminate", "_CxxThrowException",
-      "ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA",
-      "FatalAppExitW", "RaiseFailFastException", "__report_gsfailure",
-      "__report_rangecheckfailure", "_invalid_parameter_noinfo_noreturn",
-      "__fastfail", "_amsg_exit", "__crt_debugger_hook", "RtlExitUserProcess",
-      "RtlExitUserThread", "NtTerminateProcess", "__ubsan_handle_builtin_unreachable",
-      "__builtin_unreachable", "__go_panic", "runtime.throw", "rust_panic",
-      "_ZN4core9panicking5panic17h", "__rust_start_panic"};
-  for (const char *n : names)
-    if (name == n)
-      return true;
-  // libstdc++ std::__throw_* helpers, Rust core::panicking::*.
-  if (name.starts_with("_ZSt") && name.contains("__throw_"))
-    return true;
-  if (name.starts_with("_ZN4core9panicking"))
-    return true;
-  return false;
+  return common::isNoReturnImport(name);
 }
 
 //===----------------------------------------------------------------------===//
@@ -422,7 +392,7 @@ public:
           hist.erase(hist.begin());
         hist.push_back(in);
         byEnd[a + in.length] = in;
-        if (in.kind == Insn::Kind::Call) {
+        if (in.kind == Insn::Kind::Call || in.kind == Insn::Kind::IndirectCall) {
           bool noRet = false;
           if (in.target) {
             if (img.isExecutable(*in.target))
@@ -430,8 +400,12 @@ public:
             noRet = callNoReturn(*in.target, k);
           } else if (in.memRef || in.absRef) { // call [IAT slot]
             uint64_t slot = in.memRef ? *in.memRef : *in.absRef;
-            if (auto imp = img.importAt(slot); imp && isNoReturnName(*imp))
-              noRet = true;
+            if (auto imp = img.importAt(slot)) {
+              noRet = isNoReturnName(*imp);
+            } else if (auto own = img.pltSlotTarget(slot)) { // (-fno-plt)
+              w.calls.push_back(*own);
+              noRet = callNoReturn(*own, k);
+            }
           }
           if (noRet) {
             w.noRetCalls.push_back(a);

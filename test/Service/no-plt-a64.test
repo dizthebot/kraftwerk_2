@@ -1,0 +1,24 @@
+# Calls through GOT slots on AArch64 (see no-plt.test).
+# RUN: clang --target=aarch64-linux-gnu -shared -nostdlib -fuse-ld=lld %S/../Inputs/no-plt-a64.s -o %t.so
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=callgraph --tool-args='{"addr":"outer","direction":"down"}' | FileCheck %s --check-prefix=DOWN
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=callgraph --tool-args='{"addr":"joined","direction":"down"}' | FileCheck %s --check-prefix=JOINED
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=callgraph --tool-args='{"addr":"leaf","direction":"up"}' | FileCheck %s --check-prefix=UP
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"outer","abi":"aapcs64","view":"c"}' | FileCheck %s
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"checked","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=CHECKED
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"twice","abi":"aapcs64","view":"c"}' | FileCheck %s --check-prefix=TWICE
+# DOWN: outer
+# DOWN-NEXT: middle
+# DOWN-NEXT: leaf
+# UP: leaf
+# UP-NEXT: middle
+# UP-NEXT: outer
+# JOINED: joined
+# JOINED-NOT: {{middle|leaf}}
+# CHECK: void outer(uint64_t x0, uint64_t x1)
+# CHECK: middle(x0, x1);
+# CHECKED: C signature: void checked(x0)
+# CHECKED: __stack_chk_fail
+# CHECKED-NOT: after___stack_chk_fail
+# TWICE: checked(x0);
+# TWICE: checked(x0);

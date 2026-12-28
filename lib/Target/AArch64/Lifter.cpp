@@ -65,6 +65,8 @@ common::FrontEnd::Decoded A64FrontEnd::decode(uint64_t addr,
   if (info.isCall || info.flow == Flow::Jump || info.flow == Flow::CondJump)
     if (!d.isIndirectBranch())
       info.target = dec.branchTarget(inst, addr);
+  if (info.isCall && !info.target)
+    info.callSlot = callSlot(img, addr);
   if (!keep)
     return Decoded::Ok;
   info.mnemonic = name.str();

@@ -278,8 +278,14 @@ common::FrontEnd::Decoded X86FrontEnd::decode(uint64_t addr,
   if (auto c = in.callTarget())
     info.target = c;
   if (const ZydisDecodedOperand &o = in.ops[0];
-      info.isCall && o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP)
-    info.callSlot = in.next() + uint64_t(o.mem.disp.value);
+      info.isCall && o.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+      o.mem.index == ZYDIS_REGISTER_NONE && o.mem.segment != ZYDIS_REGISTER_FS &&
+      o.mem.segment != ZYDIS_REGISTER_GS) {
+    if (o.mem.base == ZYDIS_REGISTER_RIP)
+      info.callSlot = in.next() + uint64_t(o.mem.disp.value);
+    else if (o.mem.base == ZYDIS_REGISTER_NONE)
+      info.callSlot = mode32 ? uint32_t(o.mem.disp.value) : uint64_t(o.mem.disp.value);
+  }
   // `call $+5` pushes the address of the next instruction and falls through
   // to it (see lift): no call, and no function starts there.
   if (info.isCall && info.target && *info.target == in.next()) {

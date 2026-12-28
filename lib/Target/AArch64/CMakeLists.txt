@@ -15,6 +15,7 @@ set(LLVM_LINK_COMPONENTS
 
 add_mlir_library(KraftwerkAArch64
   AArch64Semantics.cpp
+  CallSlot.cpp
   Decoder.cpp
   Lifter.cpp
   MachineState.cpp

@@ -1,0 +1,24 @@
+# Imports that do not return, called through their slot: the code behind the
+# call is not part of the function. TerminateProcess does return, for another
+# process.
+# RUN: rm -rf %t && mkdir -p %t/p %t/p32
+# RUN: printf 'LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess\nTerminateProcess\n' > %t/k.def
+# RUN: llvm-dlltool -m i386:x86-64 -d %t/k.def -l %t/k.lib
+# RUN: clang --target=x86_64-pc-windows-msvc -c %S/../Inputs/import-noreturn.s -o %t/a.obj
+# RUN: lld-link /dll /noentry /nodefaultlib /export:checked /export:twice /export:killer /out:%t/a.dll %t/a.obj %t/k.lib
+# RUN: kraftwerk-server %t/a.dll --project-dir=%t/p --tool=lift --tool-args='{"addr":"checked","abi":"win64","view":"c"}' | FileCheck %s
+# RUN: kraftwerk-server %t/a.dll --project-dir=%t/p --tool=lift --tool-args='{"addr":"twice","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=TWICE
+# RUN: kraftwerk-server %t/a.dll --project-dir=%t/p --tool=lift --tool-args='{"addr":"killer","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=KILLER
+# RUN: printf 'LIBRARY KERNEL32.dll\nEXPORTS\nExitProcess@4\n' > %t/k32.def
+# RUN: llvm-dlltool -m i386 -k -d %t/k32.def -l %t/k32.lib
+# RUN: clang --target=i686-pc-windows-msvc -c %S/../Inputs/import-noreturn-x86.s -o %t/a32.obj
+# RUN: lld-link /dll /noentry /nodefaultlib /safeseh:no /export:checked /out:%t/a32.dll %t/a32.obj %t/k32.lib
+# RUN: kraftwerk-server %t/a32.dll --project-dir=%t/p32 --tool=lift --tool-args='{"addr":"checked","abi":"cdecl","view":"c"}' | FileCheck %s
+# CHECK: ExitProcess(3);
+# CHECK-NOT: after_ExitProcess
+# CHECK-NOT: ret{{[_0-9]*}} = ExitProcess
+# CHECK: __builtin_unreachable
+# TWICE: checked(rcx);
+# TWICE: checked(rcx);
+# KILLER: TerminateProcess(
+# KILLER: = 5;

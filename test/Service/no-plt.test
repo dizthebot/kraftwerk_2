@@ -3,11 +3,15 @@
 # RUN: clang --target=x86_64-linux-gnu -shared -nostdlib -fuse-ld=lld %S/../Inputs/no-plt.s -o %t.so
 # RUN: rm -rf %t.p && mkdir %t.p
 # RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=callgraph --tool-args='{"addr":"outer","direction":"down"}' | FileCheck %s --check-prefix=GRAPH
+# RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=callgraph --tool-args='{"addr":"leaf","direction":"up"}' | FileCheck %s --check-prefix=UP
 # RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"outer","abi":"sysv","view":"c"}' | FileCheck %s
 # RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"checked","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CHECKED
 # RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=lift --tool-args='{"addr":"twice","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TWICE
 # RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=analyze_all --tool-args='{"abi":"sysv"}'
 # RUN: kraftwerk-server %t.so --project-dir=%t.p --tool=function_signature --tool-args='{"addr":"outer","abi":"sysv"}' | FileCheck %s --check-prefix=SIG
+# UP: leaf
+# UP-NEXT: middle
+# UP-NEXT: outer
 # GRAPH: outer
 # GRAPH-NEXT: middle
 # GRAPH-NEXT: leaf

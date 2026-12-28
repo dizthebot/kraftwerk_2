@@ -1495,7 +1495,8 @@ right and 22 wrong over eight libraries, and libcurl took longer. (Measured
 before the second fix below, so with foreign code in many lifts.)
 
 What did drop arguments in real libraries: calls through GOT slots
-(`call [rip + slot]`, -fno-plt, x86-64). Test: `test/Service/no-plt.test`.
+(-fno-plt; x86-64 `call [rip + slot]`, AArch64 `adrp; ldr; blr`). Tests:
+`no-plt.test`, `no-plt-a64.test`, `import-noreturn.test` (test/Service).
 - Those of the library's own exported functions were missing in the call graph
   and among the call sites, so callees were summarized after their callers or
   not at all, also by `analyze_all`. `Disassembler::walk` and CallSites.cpp
@@ -1503,12 +1504,24 @@ What did drop arguments in real libraries: calls through GOT slots
 - Those of imports that do not return (`__stack_chk_fail`, `abort`) were lifted
   as if they did: the code behind them, often another function, became part of
   the caller, which then seemed to change callee-saved registers. See
-  `FunctionLifter::callReturns`. Not for PE: `isNoReturnImport` has
-  TerminateProcess, which can return.
+  `FunctionLifter::callReturns`. Also for the import slots of PE files. The
+  lifter and function discovery share one list of names now
+  (`isNoReturnImport`), without TerminateProcess, which can return. Discovery
+  never looked at calls through slots before.
+- AArch64: `a64::callSlot` (CallSlot.cpp) goes back from the blr to the ldr and
+  the adrp, and gives up where a branch comes in between. The decoder puts the
+  slot in `Insn::memRef`, as for x86.
 
 192 functions of eight libraries, calls printed unlike in a lift after
 `analyze_all`: 733 of 2842 before, 49 now (the rest: calls beyond the two
 levels). Lifts take the same time or less (libcurl: 15 s before, 3 s now).
 
-Not done: AArch64 -fno-plt (`adrp; ldr; blr`); `callgraph` with `up` and the
-xrefs do not list calls through these slots.
+AArch64, sqlite built with -fno-plt and stack protection: `analyze_all` leaves
+99 of 1105 functions incomplete (360 before) in 26 s (37 s before). The
+Android libraries at hand have no such calls. Windows is covered by small
+test files only; 64-bit compilers put a trap behind such calls anyway, 32-bit
+clang does not.
+
+Open: on AArch64 a call of a function whose arguments are not known prints up
+to eight vector registers as arguments (sqlite: 349 of 1109 calls unlike after
+`analyze_all`, 473 before).

@@ -233,6 +233,11 @@ bool a64Site(const BinaryImage &image, uint64_t site, Pending &p) {
     else
       p.set = (p.set & ~reads) | writes;
   }
+  // The register a blr goes through is no argument.
+  if (llvm::ArrayRef<uint8_t> w = image.bytesAt(site); w.size() >= 4)
+    if (const uint32_t v = llvm::support::endian::read32le(w.data());
+        (v & 0xffdffc1f) == 0xd61f0000 && (v >> 5 & 31) < 8)
+      p.set &= ~(1u << (v >> 5 & 31));
   return true;
 }
 
@@ -254,6 +259,13 @@ std::shared_ptr<CallSites> findSites(const BinaryImage &image) {
       if (a64) {
         for (size_t i = (4 - sg.addr % 4) % 4; i + 4 <= n; i += 4) {
           uint32_t w = read32le(b + i);
+          if ((w & 0xffdffc1f) == 0xd61f0000) { // br, blr
+            if (auto slot = a64::callSlot(image, sg.addr + i)) {
+              auto own = image.pltSlotTarget(*slot);
+              c.sites.push_back({own ? *own : *slot, sg.addr + i});
+            }
+            continue;
+          }
           if ((w & 0x7c000000) != 0x14000000) // b, bl
             continue;
           int64_t off = llvm::SignExtend64<28>(uint64_t(w & 0x3ffffff) << 2);
