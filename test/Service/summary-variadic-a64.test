@@ -1,0 +1,79 @@
+# Variadic functions on AArch64: va_start saves x1-x7 and q0-q7 for va_arg and
+# points the va_list at the ends of those areas. The saves are no reads (every
+# caller took and passed 16 arguments before), and what lies below the pointers
+# is not dead. Calls pass what a constant format asks for, else the registers
+# the caller sets: a vector register only if it holds a double, not if it
+# cleared or copied a structure. __stack_chk_fail takes nothing.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fstack-protector-strong -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/variadic-a64.c -o %t/v.so
+# RUN: kraftwerk-server %t/v.so --tool=function_signature --tool-args='{"addr":"log_value"}' | FileCheck %s --check-prefix=SIG1
+# SIG1: log_value: i64 (x0, ...){{$}}
+# RUN: kraftwerk-server %t/v.so --tool=function_signature --tool-args='{"addr":"log_level"}' | FileCheck %s --check-prefix=SIG2
+# SIG2: log_level: i64 (x0, x1, ...){{$}}
+# RUN: kraftwerk-server %t/v.so --tool=function_signature --tool-args='{"addr":"sum_ints"}' | FileCheck %s --check-prefix=SIG3
+# SIG3: sum_ints: i64 (x0, ...){{$}}
+# RUN: kraftwerk-server %t/v.so --tool=function_signature --tool-args='{"addr":"sum_mixed"}' | FileCheck %s --check-prefix=SIG4
+# SIG4: sum_mixed: double (x0, v0, ...){{$}}
+# A jump into a variadic function, behind setting x2.
+# RUN: kraftwerk-server %t/v.so --tool=function_signature --tool-args='{"addr":"show_level"}' | FileCheck %s --check-prefix=SIG5
+# SIG5: show_level: i64 (x0){{$}}
+# All of both areas is stored.
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"log_value","view":"c"}' | FileCheck %s --check-prefix=BODY
+# BODY: log_value(const char *x0, ...) {
+# BODY-DAG: = va_x1;
+# BODY-DAG: = va_x7;
+# BODY-DAG: = va_v0;
+# BODY-DAG: = va_v7;
+# BODY: vsnprintf(&g_buf, 0x100, x0,
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"report","view":"c"}' | FileCheck %s --check-prefix=REPORT
+# REPORT: report(uint64_t x0, double v0) {
+# REPORT: log_value("%f %d", v0, x0 & 0xffffffff);
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"copies_nofmt","view":"c"}' | FileCheck %s --check-prefix=COPIES
+# COPIES: copies_nofmt(uint64_t x0) {
+# COPIES: log_value(x0);
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"add3","view":"c"}' | FileCheck %s --check-prefix=ADD3
+# ADD3: add3() {
+# ADD3: sum_ints(3, 0xa, 0x14, 0x1e);
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"mix","view":"c"}' | FileCheck %s --check-prefix=MIX
+# MIX: double mix(uint64_t *x0) {
+# MIX: sum_mixed(2, (unsigned __int128)x0[0], (unsigned __int128)x0[1], (unsigned __int128)x0[2]);
+# Imports.
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"show","view":"c"}' | FileCheck %s --check-prefix=SHOW
+# SHOW: show(uint64_t x0, double v0) {
+# SHOW: printf("%d: %.2f\n", x0 & 0xffffffff, v0);
+# The eighth integer is on the stack.
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"many","view":"c"}' | FileCheck %s --check-prefix=MANY
+# MANY: many(uint32_t *x0) {
+# MANY: (uint64_t)x0[6], (uint64_t)x0[7], 2.5);
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"plain","view":"c"}' | FileCheck %s --check-prefix=PLAIN
+# PLAIN: plain() {
+# PLAIN: printf("hello 100%%\n");
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"via","view":"c"}' | FileCheck %s --check-prefix=VIA
+# VIA: via(const char *x0) {
+# VIA: printf(x0);
+# Vector registers used to clear a structure.
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"clear","view":"c"}' | FileCheck %s --check-prefix=CLEAR
+# CLEAR: clear(uint64_t x0, uint64_t x1) {
+# CLEAR: hook)(x0, x1);
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"scaled","view":"c"}' | FileCheck %s --check-prefix=SCALED
+# SCALED: (unsigned __int128)*(uint64_t *)(x0 + 8));
+# RUN: kraftwerk-server %t/v.so --tool=lift --tool-args='{"addr":"guarded","view":"c"}' | FileCheck %s --check-prefix=GUARD
+# GUARD: guarded(uint64_t x0, uint64_t x1) {
+# GUARD: snprintf({{[^,]*}}, 0x20, "%g", *(double *)x1);
+# GUARD: __stack_chk_fail();
+#
+# Without vector registers (kernels) there is one save area.
+# RUN: clang --target=aarch64-linux-gnu -O2 -mgeneral-regs-only -DNO_FP -fPIC -shared -nostdlib -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/variadic-a64.c -o %t/k.so
+# RUN: kraftwerk-server %t/k.so --tool=function_signature --tool-args='{"addr":"log_level"}' | FileCheck %s --check-prefix=KSIG
+# KSIG: log_level: i64 (x0, x1, ...){{$}}
+# RUN: kraftwerk-server %t/k.so --tool=lift --tool-args='{"addr":"copies","view":"c"}' | FileCheck %s --check-prefix=KCALL
+# KCALL: copies(uint64_t x0) {
+# KCALL: log_value({{.*}}, x0 & 0xffffffff);
+#
+# Windows on Arm: import thunks have names, doubles are passed like integers.
+# RUN: printf 'LIBRARY msvcrt.dll\nEXPORTS\nprintf\nsnprintf\nvsnprintf\n' > %t/c.def
+# RUN: llvm-dlltool -d %t/c.def -l %t/c.lib -m arm64
+# RUN: clang --target=aarch64-pc-windows-msvc -O2 -fno-stack-protector -c %S/../Inputs/variadic-a64.c -o %t/w.obj
+# RUN: lld-link /nologo /dll /noentry /nodefaultlib /force:unresolved /export:show %t/w.obj %t/c.lib /out:%t/w.dll
+# RUN: kraftwerk-server %t/w.dll --tool=lift --tool-args='{"addr":"show","view":"c"}' | FileCheck %s --check-prefix=WIN
+# WIN: printf("%d: %.2f\n", x0 & 0xffffffff, (uint64_t)v0);

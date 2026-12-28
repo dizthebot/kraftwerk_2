@@ -1198,6 +1198,31 @@ private:
         return;
       slots.try_emplace({l.off, size}, Slot{l.off, size});
     };
+    // AAPCS64's va_list {stack, gr_top, vr_top, gr_offs, vr_offs} points at
+    // the ends of the register save areas; va_arg adds the negative offsets.
+    // The objects at such addresses start that much lower.
+    std::map<int64_t, int32_t> words; // 32-bit constants stored in the frame
+    if (opts.convention == x86::Convention::AAPCS64)
+      fn.walk([&](mach::StoreOp st) {
+        Lat at = get(st.getAddr());
+        APInt k;
+        if (at.kind != Lat::SP || !matchPattern(st.getValue(), m_ConstantInt(&k)))
+          return;
+        for (unsigned bit = 0; bit + 32 <= k.getBitWidth(); bit += 32) {
+          int32_t &w = words[at.off + bit / 8];
+          w = std::min(w, int32_t(k.extractBitsAsZExtValue(32, bit)));
+        }
+      });
+    auto savedBelow = [&](int64_t slot) -> int64_t {
+      int64_t below = 0;
+      if (auto gr = words.find(slot + 16); gr != words.end())
+        if (gr->second < 0 && gr->second >= -64 && gr->second % 8 == 0)
+          below = gr->second;
+      if (auto vr = words.find(slot + 12); vr != words.end())
+        if (vr->second < 0 && vr->second >= -128 && vr->second % 16 == 0)
+          below = std::min<int64_t>(below, vr->second);
+      return below;
+    };
     fn.walk([&](Operation *op) {
       if (auto ld = dyn_cast<mach::LoadOp>(op)) {
         access(op, ld.getAddr(), ld.getType());
@@ -1206,6 +1231,8 @@ private:
         // reads (forwarded above) does not escape.
         Lat dest = get(st.getAddr());
         Lat val = get(st.getValue());
+        if (dest.kind == Lat::SP && val.kind == Lat::SP)
+          val.off += savedBelow(dest.off);
         if (dest.kind == Lat::SP && (val.isSP() || val.kind == Lat::Top)) {
           int64_t lo = dest.off,
                   hi = dest.off +
@@ -1266,7 +1293,7 @@ private:
                                              : std::string("non-stack"))
                        << "\n";
         }
-        escape(get(st.getValue()), "stack address stored to memory");
+        escape(val, "stack address stored to memory");
         access(op, st.getAddr(), st.getValue().getType());
       } else if (auto sc = dyn_cast<mach::SyscallOp>(op)) {
         // The kernel may read and write through pointer arguments.

@@ -2515,15 +2515,24 @@ unsigned BinaryImage::addImportThunksA64() {
     if (!sg.executable)
       continue;
     uint64_t start = (sg.addr + 3) & ~3ull;
-    for (uint64_t a = start; a + 16 <= sg.addr + sg.bytes.size(); a += 4) {
+    for (uint64_t a = start; a + 12 <= sg.addr + sg.bytes.size(); a += 4) {
       ArrayRef<uint8_t> b = bytesAt(a);
-      if (b.size() < 16)
+      if (b.size() < 12)
         continue;
       uint32_t w0 = word(b);
       auto page = adrpValue(w0, a);
       if (!page || (w0 & 31) != 16)
         continue;
-      uint32_t w1 = word(b.drop_front(4)), w3 = word(b.drop_front(12));
+      uint32_t w1 = word(b.drop_front(4)), w3 = b.size() < 16 ? 0 : word(b.drop_front(12));
+      // Windows: adrp x16, P; ldr x16, [x16, #o]; br x16.
+      if (peFormat && (w1 & 0xffc003ff) == 0xf9400210 && word(b.drop_front(8)) == 0xd61f0200) {
+        auto it = imports.find(*page + ((w1 >> 10) & 0xfff) * 8);
+        if (it != imports.end() && !thunks.count(a)) {
+          nameThunk(a, it->second);
+          ++added;
+        }
+        continue;
+      }
       if ((w1 & 0xffc003ff) != 0xf9400211 || w3 != 0xd61f0220)
         continue;
       uint64_t slot = *page + ((w1 >> 10) & 0xfff) * 8;

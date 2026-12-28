@@ -1522,6 +1522,30 @@ Android libraries at hand have no such calls. Windows is covered by small
 test files only; 64-bit compilers put a trap behind such calls anyway, 32-bit
 clang does not.
 
-Open: on AArch64 a call of a function whose arguments are not known prints up
-to eight vector registers as arguments (sqlite: 349 of 1109 calls unlike after
-`analyze_all`, 473 before).
+### AArch64: made-up arguments (2026-12-28)
+
+Up to 16 arguments at calls, and `v0`... as parameters. Four causes:
+
+- Variadic functions were recognised on x86 and Apple arm64 only.
+  `computeCSignature` now reads the va_list {stack, gr_top, vr_top, gr_offs,
+  vr_offs}: the sizes tell the number of named arguments. A slot holding
+  something else than its register means a jump into a variadic function.
+- `formatAtCall`: a constant format gives a call's arguments, on AArch64 too
+  (doubles were dropped there), and for functions of the image, if the string
+  in the last named argument has conversions. Without a format: a vector
+  register counts if it holds a double (`holdsDouble`).
+- `__stack_chk_fail` had no prototype and took what was left in the registers.
+- `scratchVector`: vector registers that cleared or copied a structure are no
+  arguments of an unknown callee.
+
+Also: the va_list points at the ends of the save areas. PromoteStack and the
+C printer (`FindLocals`) took what lies below an escaped address for private
+and dropped the stores of q4-q7. Import thunks of Windows on Arm have names.
+
+sqlite (AArch64), 120 functions: 26 of 1485 calls unlike after `analyze_all`.
+Functions of it with vector parameters: about 500 of 1105 before, about 25 now.
+
+Known limits: an argument passed on unchanged to a variadic function without a
+constant format is not printed (as on x86-64); 0.0 is not told from a cleared
+register without a format; `%Lf`; variadic functions of Windows on Arm are not
+recognised. No GCC for AArch64 was at hand: checked with clang only.

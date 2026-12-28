@@ -2189,6 +2189,33 @@ class Printer {
     // Kraftwerk: as LiftPipeline put it (the return address pushed or not).
     if (llvm::Attribute a = F.getFnAttribute("kraftwerk.entry_sp"); a.isStringAttribute())
       llvm::StringRef(a.getValueAsString()).getAsInteger(10, entry_rsp);
+    // AArch64's va_list {stack, gr_top, vr_top, gr_offs, vr_offs} points at the
+    // ends of the save areas; what va_arg reads lies below (PromoteStack.cpp).
+    std::map<int64_t, int32_t> words;
+    if (F.getParent()->getNamedGlobal("va_v7") || F.getParent()->getNamedGlobal("va_x7"))
+      for (auto &bb : F)
+        for (auto &i : bb)
+          if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+            if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand()))
+              if (auto at = StackOff(st->getPointerOperand()))
+                for (unsigned bit = 0; bit + 32 <= k->getBitWidth(); bit += 32) {
+                  int32_t &w = words[*at + bit / 8];
+                  w = std::min(w, int32_t(k->getValue().extractBitsAsZExtValue(32, bit)));
+                }
+    auto savedBelow = [&](const llvm::Instruction *user) -> int64_t {
+      auto *st = llvm::dyn_cast<llvm::StoreInst>(user);
+      auto slot = st && !words.empty() ? StackOff(st->getPointerOperand()) : std::nullopt;
+      int64_t below = 0;
+      if (!slot)
+        return below;
+      if (auto gr = words.find(*slot + 16); gr != words.end())
+        if (gr->second < 0 && gr->second >= -64 && gr->second % 8 == 0)
+          below = gr->second;
+      if (auto vr = words.find(*slot + 12); vr != words.end())
+        if (vr->second < 0 && vr->second >= -128 && vr->second % 16 == 0)
+          below = std::min<int64_t>(below, vr->second);
+      return below;
+    };
     // Escapes: any use of a stack address but as the address of a load or
     // store makes what lies at and above it reachable from outside.
     int64_t floor = INT64_MAX;
@@ -2223,7 +2250,7 @@ class Printer {
         if (auto *st = llvm::dyn_cast<llvm::StoreInst>(ui);
             st && vo && st->getPointerOperand() == v && st->getValueOperand() != v)
           continue;
-        floor = std::min(floor, vo ? *vo : INT64_MIN);
+        floor = std::min(floor, vo ? *vo + savedBelow(ui) : INT64_MIN);
       }
     }
     for (auto &bb : F)
