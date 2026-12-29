@@ -13,6 +13,8 @@
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t/disc --tool=function_info --tool-args='{"addr":"0x200018"}' | FileCheck %s
 # DISC-DAG: 0x200018-0x200030 call sub_200018
 # DISC-DAG: 0x200048-{{.*}} noreturn sub_200048
+# The load base is named first, so an address is portable between results.
+# CHECK: image base: 0x200000
 # CHECK: function sub_200018 at 0x200018, extent 0x200018..0x200030, 6 instructions
 # CHECK-NEXT: callees: sub_200048(0x200048){{$}}
 #

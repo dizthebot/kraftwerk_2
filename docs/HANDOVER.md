@@ -1572,7 +1572,21 @@ set on `LiftResult`). A one-shot `--tool` run and a persistent server can load
 the same ELF at different bases; the footer makes a mismatch visible so an
 address is not read against the wrong one (KRAFTWERK-FEEDBACK item P0, the one
 issue that produced a retracted finding). Test: `test/Service/image-base.test`.
-Open: P0(a), making the base identical between the two modes, is not done.
+
+P0(a) does not reproduce (the cause of the reported mismatch was not found, and
+no older build was tried): a one-shot `--tool` run and a persistent `--port` server now
+load the private image at the same base, and `function_info` on the exact
+address from the report (`0x800813a0`) gives the same function and extent both
+ways. The outer image's base is its `PT_LOAD` `p_vaddr` (section-less ELF ->
+`mapProgramHeaders` with no bias), deterministic. The only biased addresses are
+embedded ELFs (relocatable, `ET_DYN` `p_vaddr` 0): each is stacked above the
+last at a 1 MiB boundary, deterministic for a given file. `function_info` now
+prints `image base:` first, so an address is anchored in the main address tool
+too, not only in `lift`. Unlike the lift footer (always the first segment's
+base), it names the base of the *module* the function is in
+(`Session::moduleBase`; all sections of the image itself share its base): the embedded ELF
+for a function inside one, the core image otherwise, so the base is the right
+one to rebase that function's addresses against.
 
 ## Too many arguments (2026-12-29)
 

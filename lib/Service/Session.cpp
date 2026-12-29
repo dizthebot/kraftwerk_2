@@ -136,6 +136,30 @@ uint64_t Session::imageBase() const {
                                  : img->segments().front().addr & ~0xFFFFull;
 }
 
+/// The name an ELF file embedded in firmware gives its segments
+/// (".seg2.elfN" of ".seg2.elfN.segM"); empty for the image's own segments.
+static llvm::StringRef embeddedModule(llvm::StringRef segment) {
+  auto [module, last] = segment.rsplit('.');
+  return last.starts_with("seg") && module.contains(".elf") ? module
+                                                            : llvm::StringRef();
+}
+
+uint64_t Session::moduleBase(uint64_t addr) const {
+  auto img = image();
+  llvm::StringRef module;
+  for (const BinaryImage::Segment &s : img->segments())
+    if (addr >= s.addr && addr < s.addr + s.bytes.size())
+      module = embeddedModule(s.name);
+  // The image's own sections and segments share its base.
+  if (module.empty())
+    return imageBase();
+  uint64_t lo = UINT64_MAX;
+  for (const BinaryImage::Segment &s : img->segments())
+    if (embeddedModule(s.name) == module)
+      lo = std::min(lo, s.addr);
+  return lo;
+}
+
 /// A positive number for Session::imageState.
 static int64_t stateNumber(uint64_t hash, unsigned kind) {
   return int64_t((hash << 3 | kind) & uint64_t(INT64_MAX));

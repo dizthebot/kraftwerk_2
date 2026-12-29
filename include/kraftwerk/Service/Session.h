@@ -139,6 +139,9 @@ public:
   /// state it hands over (if it did, or `anyway`).
   llvm::Expected<LoaderRun> runLoader(const EmulateOptions &opts, bool anyway);
   uint64_t imageBase() const;
+  /// The base of the program that holds `addr`: the lowest address of an ELF
+  /// file embedded in firmware, imageBase() everywhere else.
+  uint64_t moduleBase(uint64_t addr) const;
 
   const Disassembler &disassembler() const { return disasm; }
 

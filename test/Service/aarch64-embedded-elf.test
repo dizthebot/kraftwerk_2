@@ -23,6 +23,11 @@
 # C: sub_502028("hello from inside")
 # C: sub_502038(
 #
+# function_info names the base of the module a function is in, not the global
+# image base: here the embedded ELF, mapped at 0x500000.
+# RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x502000"}' | FileCheck %s --check-prefix=INNERBASE
+# INNERBASE: image base: 0x500000
+#
 # The container's bytes are still there to read.
 # RUN: kraftwerk-server %t/fw.elf --project-dir=%t --tool=read_bytes --tool-args='{"addr":"0x300020","size":4}' | FileCheck %s --check-prefix=BYTES
 # BYTES: 0x300020 7f 45 4c 46

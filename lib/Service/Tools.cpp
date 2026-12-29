@@ -847,6 +847,11 @@ std::vector<Tool> makeTools() {
                  FunctionExtent ext = ctx.session.extentOf(start);
                  std::string out;
                  llvm::raw_string_ostream os(out);
+                 // The base of the module this function is in -- the core
+                 // image, or an ELF embedded in it (firmware packs several,
+                 // each at its own base). Addresses are only portable between
+                 // results at the same base; naming it anchors them.
+                 os << "image base: " << hex(ctx.session.moduleBase(start)) << "\n";
                  os << "function " << ctx.session.displayName(start) << " at "
                     << hex(start) << ", extent " << hex(start) << ".." << hex(ext.end)
                     << ", " << ext.instructions.size() << " instructions"
