@@ -27,6 +27,8 @@ The xref index uses the same walk (`Session::walkWith`). An instruction that sev
 
 Two sources of false function starts are gone: the `adr` a jump table's offsets are added to, and spills to `[rsp+8..0x20]` counted as a Win64 prologue in files that are not PE.
 
+The jump of a jump table is now a reference (`XrefKind::Jump`, `Xref::table`) to each of its cases, so `xrefs_to` on a switch case names the dispatch that reaches it (KRAFTWERK-FEEDBACK item P2). The edges come from discovery's walk (`FunctionExtent::tableEdges`, filled by `FunctionWalker::walk`); without discovery there are none (the plain walk does not resolve the tables). `xrefs_to` marks them `(jump table)`, `/api/xrefs` sets `"table":true`. Checked against symbols on five libraries (sqlite with clang and gcc, jimtcl, zydis on x86-64 and AArch64): 204 switch jumps, 3061 case edges, none into another function. Tables discovery does not resolve (e.g. an address that depends on the way into a loop) give no edges.
+
 Still open: the function index's own closure, the call graph for summaries (`Analysis.cpp`) and the order of AI naming still use the plain walk.
 
 Discovery follows AArch64 tables whose address is set far before the `br` (before a loop): `FlowA64::valueBefore` goes back along every path and takes the address only when all agree. Such a jump is deferred until the rest of the function is decoded.

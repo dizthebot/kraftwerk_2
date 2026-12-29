@@ -53,6 +53,7 @@ struct FunctionExtent {
   std::set<uint64_t> instructions;  // addresses reached from the entry
   std::set<uint64_t> calls;         // direct call targets
   std::set<uint64_t> tailCalls;     // jumps to other known function starts
+  std::set<std::pair<uint64_t, uint64_t>> tableEdges; // jump of a jump table -> case
   std::vector<std::string> tags;    // detected feature tags (aes, sha256, vm, ...)
   bool truncated = false;           // stopped at the instruction cap
   bool exact = false;               // ends where function discovery found it

@@ -238,6 +238,7 @@ struct Walk {
   std::vector<uint64_t> refs;       // code addresses taken (lea, immediates)
   std::vector<uint64_t> leaRefs;    // of them, taken with lea / adr (pointers for sure)
   std::vector<uint64_t> noRetCalls; // calls that ended a path
+  std::vector<std::pair<uint64_t, uint64_t>> tableEdges; // jump of a jump table -> case
   std::vector<uint64_t> boundaries; // prologues reached after padding: other functions
   bool returns = false;             // a ret is reachable
   bool unresolved = false;          // an indirect jump without a table
@@ -626,6 +627,7 @@ public:
     }
     for (auto *refs : {&w.refs, &w.leaRefs})
       llvm::erase_if(*refs, [&](uint64_t r) { return tableBases.count(r) != 0; });
+    w.tableEdges = std::move(tableEdges);
     w.instructions = unsigned(seen.size());
     // Instructions overlapping each other: decoded into the middle of one.
     std::sort(spans.begin(), spans.end());
@@ -1172,6 +1174,7 @@ FunctionExtent FunctionWalker::walk(const BinaryImage &image, const Disassembler
   ext.instructions.insert(w.insns.begin(), w.insns.end());
   ext.calls.insert(w.calls.begin(), w.calls.end());
   ext.tailCalls.insert(w.tailCalls.begin(), w.tailCalls.end());
+  ext.tableEdges.insert(w.tableEdges.begin(), w.tableEdges.end());
   ext.truncated = w.truncated;
   ext.exact = impl->known.starts.count(entry) != 0;
   return ext;

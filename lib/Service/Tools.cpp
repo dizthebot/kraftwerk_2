@@ -1043,7 +1043,8 @@ std::vector<Tool> makeTools() {
   t.push_back({"xrefs_to",
                "Instructions that call, jump to or reference (RIP-relative) "
                "an address, and pointers to it in data (for strings and function "
-               "starts: string tables, vtables, callback tables). `kind` filters "
+               "starts: string tables, vtables, callback tables). For a switch "
+               "case, the jump of its jump table is listed. `kind` filters "
                "to one edge type -- call, jump, data, or code (call and jump) -- "
                "to cut the noise when only callers are wanted.",
                schema({{"addr", prop("string", kAddrDesc)},
@@ -1069,7 +1070,8 @@ std::vector<Tool> makeTools() {
                    ++total;
                    if (n++ >= 100)
                      continue;
-                   os << hex(x.from) << "  " << k << "  in " << ctx.session.xrefPlace(x) << "\n";
+                   os << hex(x.from) << "  " << k << "  in " << ctx.session.xrefPlace(x)
+                      << (x.table ? "  (jump table)" : "") << "\n";
                  }
                  os << "; " << total << " references"
                     << (kind.empty() ? "" : " (" + kind + ")") << "\n";

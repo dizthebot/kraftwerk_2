@@ -67,6 +67,7 @@ struct Xref {
   uint64_t from = 0;      // instruction address
   uint64_t function = 0;  // function containing it
   XrefKind kind = XrefKind::Call;
+  bool table = false;     // the jump of a jump table, to one of its cases
 };
 
 class Session {

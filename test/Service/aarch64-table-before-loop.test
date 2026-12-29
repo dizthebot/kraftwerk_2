@@ -14,3 +14,14 @@
 # table, so the walk ends at the br.
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x21006c"}' | FileCheck %s --check-prefix=MERGED
 # MERGED: function sub_21006c at 0x21006c, extent 0x21006c..0x2100a8, 14 instructions
+#
+# xrefs_to names the jump table's branch as the reference to each case, so
+# "what reaches this case" is answerable (KRAFTWERK-FEEDBACK item P2). The br
+# is at 0x210054; the cases are 0x210028, 0x210058 and 0x210060.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x210058"}' | FileCheck %s --check-prefix=CASE
+# CASE: 0x210054  jump  in sub_210014  (jump table)
+# CASE: ; 1 references
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x210028"}' | FileCheck %s --check-prefix=CASE1
+# CASE1: 0x210054  jump  in sub_210014  (jump table)
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x210060"}' | FileCheck %s --check-prefix=CASE2
+# CASE2: 0x210054  jump  in sub_210014  (jump table)

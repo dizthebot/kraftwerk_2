@@ -1601,6 +1601,8 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
     // function is known for) refers too, but is not this function's.
     std::set<uint64_t> code = disasm.walk(*img, f.addr, 5000).instructions;
     code.insert(ext.instructions.begin(), ext.instructions.end());
+    for (auto &[from, to] : ext.tableEdges)
+      add(to, {from, f.addr, XrefKind::Jump, true});
     // AArch64: adrp gives a page; the add / ldr / str with an offset on the
     // same register that follows gives the address (string and global
     // references). Per function, in address order: an index for xrefs, not
