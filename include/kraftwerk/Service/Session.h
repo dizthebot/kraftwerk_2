@@ -516,8 +516,11 @@ private:
   std::map<uint64_t, DiscoveredFunction> discovered; // function discovery
   // For extentOf, built with the function index (indexMu): with discovery its
   // walker, without it the call targets and known starts.
-  std::shared_ptr<const FunctionWalker> functionWalker;
-  std::shared_ptr<const std::unordered_set<uint64_t>> callStarts;
+  struct Walks {
+    std::shared_ptr<const FunctionWalker> walker;
+    std::shared_ptr<const std::unordered_set<uint64_t>> callStarts;
+  } walks;
+  FunctionExtent walkWith(const Walks &w, uint64_t start, unsigned maxInstructions);
   std::map<std::string, std::string> extras;
   /// Summaries by (convention, imageState) -> address.
   std::map<std::pair<int, int64_t>, std::map<uint64_t, CallSummary>> sums;
@@ -544,13 +547,13 @@ private:
   std::shared_ptr<const service::RttiInfo> rttiFor(bool wait) const;
   std::vector<FunctionInfo> funcs;
   std::map<uint64_t, std::vector<Xref>> xrefs;
-  void addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
+  void addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_t> *touched,
                   std::map<uint64_t, std::vector<Xref>> *into = nullptr);
   /// The cross references of `fs`, computed in parallel without locks.
   /// Also pointers in data to `strings` (sorted: start, end) and to the
   /// functions' starts: kind Data, `function` 0 (string tables, vtables,
   /// callback tables). On AArch64 also from code outside of known functions.
-  std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs,
+  std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs, const Walks &w,
                                                      const std::vector<std::pair<uint64_t, uint64_t>> &strings);
 
 public:

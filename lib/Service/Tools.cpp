@@ -858,7 +858,7 @@ std::vector<Tool> makeTools() {
                  unsigned n = 0;
                  for (const Xref &x : ctx.session.xrefsTo(start))
                    if (x.kind == XrefKind::Call && n++ < 30)
-                     os << " " << hex(x.from) << " in " << ctx.session.displayName(x.function);
+                     os << " " << hex(x.from) << " in " << ctx.session.xrefPlace(x);
                  os << "\n";
                  for (auto &[ca, text] : ctx.session.comments())
                    if (ext.instructions.count(ca))

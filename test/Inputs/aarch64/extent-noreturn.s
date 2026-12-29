@@ -16,7 +16,7 @@ check:  stp     x29, x30, [sp, #-16]!
 1:      bl      panic
 next:   stp     x29, x30, [sp, #-16]!
         add     x0, x0, #1
-        add     x0, x0, #2
+        bl      other
         add     x0, x0, #3
         ldp     x29, x30, [sp], #16
         ret

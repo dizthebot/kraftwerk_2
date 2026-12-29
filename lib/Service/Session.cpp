@@ -1375,30 +1375,31 @@ void Session::buildFunctions() {
         if (sym.isFunction && sym.size)
           f.size = sym.size;
       }
-  callStarts = std::move(starts);
-  functionWalker.reset();
+  walks = {nullptr, std::move(starts)};
   if (!disc.empty()) {
     std::vector<DiscoveredFunction> found;
     for (auto &[a, f] : disc)
       found.push_back(f);
-    functionWalker = std::make_shared<FunctionWalker>(*img, found);
+    walks.walker = std::make_shared<FunctionWalker>(*img, found);
   }
   functionsBuilt = true;
 }
 
 FunctionExtent Session::extentOf(uint64_t start, unsigned maxInstructions) {
-  std::shared_ptr<const FunctionWalker> walker;
-  std::shared_ptr<const std::unordered_set<uint64_t>> starts;
+  Walks w;
   {
     std::lock_guard<std::mutex> g(indexMu);
     buildFunctions();
-    walker = functionWalker;
-    starts = callStarts;
+    w = walks;
   }
+  return walkWith(w, start, maxInstructions);
+}
+
+FunctionExtent Session::walkWith(const Walks &w, uint64_t start, unsigned maxInstructions) {
   auto img = image();
-  if (walker)
-    return walker->walk(*img, disasm, start, maxInstructions);
-  return disasm.walk(*img, start, maxInstructions, /*detectTags=*/false, starts.get());
+  if (w.walker)
+    return w.walker->walk(*img, disasm, start, maxInstructions);
+  return disasm.walk(*img, start, maxInstructions, /*detectTags=*/false, w.callStarts.get());
 }
 
 std::vector<DiscoveredFunction> Session::discoverFunctions(const DiscoveryOptions &opts,
@@ -1539,7 +1540,7 @@ std::optional<FunctionInfo> Session::createFunction(uint64_t addr) {
   if (xrefsBuilt) {
     std::set<uint64_t> touched;
     for (const FunctionInfo &f : added)
-      addXrefsOf(f, &touched);
+      addXrefsOf(f, walks, &touched);
     for (uint64_t t : touched)
       sortXrefs(xrefs[t]);
   }
@@ -1570,7 +1571,7 @@ std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
     // megabytes with a few dozen instructions) holds only what its walk
     // reaches.
     if (it->size > uint64_t(it->instructions) * 16 + 64) {
-      FunctionExtent ext = disasm.walk(*img, it->addr, 5000);
+      FunctionExtent ext = walkWith(walks, it->addr, 5000);
       auto at = ext.instructions.upper_bound(addr);
       if (at == ext.instructions.begin())
         continue;
@@ -1585,7 +1586,7 @@ std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
 
 /// The references from one function's code into `xrefs` (unsorted; the
 /// targets it touched in `touched`). Caller holds indexMu.
-void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
+void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_t> *touched,
                          std::map<uint64_t, std::vector<Xref>> *into) {
   auto img = image();
   bool a64 = img->arch() == BinaryImage::Arch::AArch64;
@@ -1597,25 +1598,30 @@ void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
       touched->insert(to);
   };
   {
-    FunctionExtent ext = disasm.walk(*img, f.addr, 5000);
+    FunctionExtent ext = walkWith(w, f.addr, 20000);
+    // What a walk that runs on past the function's end reaches (code no
+    // function is known for) refers too, but is not this function's.
+    std::set<uint64_t> code = disasm.walk(*img, f.addr, 5000).instructions;
+    code.insert(ext.instructions.begin(), ext.instructions.end());
     // AArch64: adrp gives a page; the add / ldr / str with an offset on the
     // same register that follows gives the address (string and global
     // references). Per function, in address order: an index for xrefs, not
     // a data-flow analysis.
     std::map<std::string, uint64_t> pages;
-    for (uint64_t a : ext.instructions) {
+    for (uint64_t a : code) {
+      const uint64_t owner = ext.instructions.count(a) ? f.addr : 0;
       Insn in = disasm.decode(*img, a);
       if (in.target) {
         // An AArch64 adr has a target too: an address taken, not a jump.
         XrefKind k = a64 && llvm::StringRef(in.text).starts_with("adr") ? XrefKind::Data
                      : in.kind == Insn::Kind::Call                      ? XrefKind::Call
                                                                         : XrefKind::Jump;
-        add(*in.target, {a, f.addr, k});
+        add(*in.target, {a, owner, k});
       }
       // Through a GOT slot that holds a function of the image (-fno-plt).
       if ((in.kind == Insn::Kind::IndirectCall || in.kind == Insn::Kind::IndirectJump) && in.memRef)
         if (auto own = img->pltSlotTarget(*in.memRef))
-          add(*own, {a, f.addr, in.kind == Insn::Kind::IndirectCall ? XrefKind::Call : XrefKind::Jump});
+          add(*own, {a, owner, in.kind == Insn::Kind::IndirectCall ? XrefKind::Call : XrefKind::Jump});
       if (a64) {
         llvm::StringRef t = in.text;
         llvm::StringRef mn = t.split(' ').first;
@@ -1636,7 +1642,7 @@ void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
           if (auto it = pages.find(ops[1].str()); it != pages.end() && num(ops[2], off)) {
             uint64_t r = it->second + off;
             if (mapped(r))
-              add(r, {a, f.addr, XrefKind::Data});
+              add(r, {a, owner, XrefKind::Data});
           }
         } else if ((mn.starts_with("ldr") || mn.starts_with("str")) && ops.size() >= 3 &&
                    ops[1].starts_with("[")) {
@@ -1644,29 +1650,31 @@ void Session::addXrefsOf(const FunctionInfo &f, std::set<uint64_t> *touched,
           if (auto it = pages.find(base.str()); it != pages.end() && num(ops[2], off)) {
             uint64_t r = it->second + off;
             if (mapped(r))
-              add(r, {a, f.addr, XrefKind::Data});
+              add(r, {a, owner, XrefKind::Data});
           }
         }
         if (!ops.empty() && mn != "str" && !mn.starts_with("st") && !mn.starts_with("b") &&
             !mn.starts_with("cmp") && !mn.starts_with("tst"))
           pages.erase(ops[0].str()); // the register was overwritten
         if (in.memRef && mn != "adrp")
-          add(*in.memRef, {a, f.addr, XrefKind::Data});
+          add(*in.memRef, {a, owner, XrefKind::Data});
         continue;
       }
       if (in.memRef)
-        add(*in.memRef, {a, f.addr, XrefKind::Data});
+        add(*in.memRef, {a, owner, XrefKind::Data});
       if (in.absRef && mapped(*in.absRef))
-        add(*in.absRef, {a, f.addr, XrefKind::Data});
+        add(*in.absRef, {a, owner, XrefKind::Data});
     }
   }
 }
 
 void Session::sortXrefs(std::vector<Xref> &v) {
-  // Of two from one instruction, the one that knows its function.
+  // Of two from one instruction, the one that knows its function; of two
+  // functions (shared code), the one that starts closest before it (one
+  // behind it wraps around: last).
   llvm::sort(v, [](auto &x, auto &y) {
-    return std::make_tuple(x.from, !x.function, x.kind) <
-           std::make_tuple(y.from, !y.function, y.kind);
+    return std::make_tuple(x.from, !x.function, x.kind, x.from - x.function) <
+           std::make_tuple(y.from, !y.function, y.kind, y.from - y.function);
   });
   v.erase(std::unique(v.begin(), v.end(),
                       [](auto &x, auto &y) { return x.from == y.from; }),
@@ -1682,7 +1690,7 @@ void Session::buildXrefs() {
   sa.reserve(strs.size());
   for (const StringRefInfo &s : strs)
     sa.push_back({s.addr, s.addr + s.size()});
-  xrefs = computeXrefs(funcs, sa);
+  xrefs = computeXrefs(funcs, walks, sa);
   xrefsBuilt = true;
 }
 
@@ -1733,7 +1741,7 @@ static void addWordXrefs(const BinaryImage::Segment &sg, size_t from, size_t to,
   }
 }
 
-std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs,
+std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs, const Walks &w,
                                                             const std::vector<std::pair<uint64_t, uint64_t>> &strings) {
   unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
   std::vector<std::map<uint64_t, std::vector<Xref>>> parts(n);
@@ -1743,7 +1751,7 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
     ts.emplace_back([&, t] {
       for (size_t i; (i = next.fetch_add(64)) < fs.size();)
         for (size_t j = i; j < std::min(fs.size(), i + 64); ++j)
-          addXrefsOf(fs[j], nullptr, &parts[t]);
+          addXrefsOf(fs[j], w, nullptr, &parts[t]);
     });
   for (auto &t : ts)
     t.join();
@@ -1807,6 +1815,7 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
 void Session::prepareXrefs() {
   prepareStrings();
   std::vector<FunctionInfo> fs;
+  Walks w;
   std::vector<std::pair<uint64_t, uint64_t>> sa;
   {
     std::lock_guard<std::mutex> g(indexMu);
@@ -1815,11 +1824,12 @@ void Session::prepareXrefs() {
     buildFunctions();
     buildStrings();
     fs = funcs;
+    w = walks;
     sa.reserve(strs.size());
     for (const StringRefInfo &s : strs)
       sa.push_back({s.addr, s.addr + s.size()});
   }
-  auto found = computeXrefs(fs, sa);
+  auto found = computeXrefs(fs, w, sa);
   std::lock_guard<std::mutex> g(indexMu);
   if (xrefsBuilt || !functionsBuilt)
     return; // built meanwhile, or the functions changed: the next use builds

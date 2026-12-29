@@ -15,3 +15,10 @@
 # DISC-DAG: 0x200048-{{.*}} noreturn sub_200048
 # CHECK: function sub_200018 at 0x200018, extent 0x200018..0x200030, 6 instructions
 # CHECK-NEXT: callees: sub_200048(0x200048){{$}}
+#
+# A reference in `next` is that function's, not that of the one before it.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t/none --tool=xrefs_to --tool-args='{"addr":"0x200054"}' | FileCheck %s --check-prefix=XREF
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t/disc --tool=xrefs_to --tool-args='{"addr":"0x200054"}' | FileCheck %s --check-prefix=XREF
+# XREF: 0x20000c call in _start
+# XREF-NEXT: 0x200038 call in sub_200030
+# XREF-NEXT: ; 2 references

@@ -434,6 +434,7 @@ public:
     std::unordered_map<uint64_t, Insn> byEnd;
     std::vector<Insn> deferred;
     std::vector<std::pair<uint64_t, uint64_t>> tableEdges; // br -> case
+    std::unordered_set<uint64_t> tableBases; // what case offsets are added to
     for (int pass = 0; pass < 4; ++pass) {
     while (!work.empty()) {
       uint64_t a = work.back();
@@ -549,6 +550,9 @@ public:
           else
             work.push_back(t);
         } else if (in.kind == Insn::Kind::IndirectJump) {
+          if (a64)
+            if (auto base = tableBaseA64(hist))
+              tableBases.insert(*base);
           bool bounded = false;
           bool far = false;
           std::vector<uint64_t> cases = jumpTable(in, hist, entry, k, &bounded, nullptr, &far);
@@ -620,6 +624,8 @@ public:
     if (work.empty() && deferred.empty())
       break;
     }
+    for (auto *refs : {&w.refs, &w.leaRefs})
+      llvm::erase_if(*refs, [&](uint64_t r) { return tableBases.count(r) != 0; });
     w.instructions = unsigned(seen.size());
     // Instructions overlapping each other: decoded into the middle of one.
     std::sort(spans.begin(), spans.end());
@@ -782,7 +788,8 @@ public:
           score += 1, ++pushes;
         else if (m == "sub" && (t.starts_with("sub rsp, ") || t.starts_with("sub esp, ")))
           score += 2;
-        else if ((m == "mov" || m == "movaps" || m == "movups" || m == "movdqa") && homeSpill(t))
+        else if (img.isPE() &&
+                 (m == "mov" || m == "movaps" || m == "movups" || m == "movdqa") && homeSpill(t))
           score += 2; // Win64: arguments / callee-saved registers spilled to the home slots
         else if (m == "mov" && t.starts_with("mov r11, rsp"))
           score += 1;
@@ -960,6 +967,30 @@ private:
       return out;
     }
     return out;
+  }
+
+  /// The address case offsets are added to right before a br (the last of
+  /// `hist`): adr xB, base; add xT, xB, xO...; br xT. It is a place in the
+  /// function (often its first case), not a pointer to one.
+  static std::optional<uint64_t> tableBaseA64(const std::vector<Insn> &hist) {
+    std::vector<std::string> o = operandsA64(hist.back().text);
+    if (o.empty())
+      return std::nullopt;
+    std::string want = wideA64(o[0]);
+    bool added = false;
+    for (int i = int(hist.size()) - 2; i >= 0; --i) {
+      o = operandsA64(hist[i].text);
+      if (o.empty() || wideA64(o[0]) != want || StringRef(hist[i].mnemonic).starts_with("st") ||
+          StringRef(hist[i].mnemonic).starts_with("cmp"))
+        continue;
+      if (added)
+        return hist[i].mnemonic == "adr" ? hist[i].memRef : std::nullopt;
+      if (hist[i].mnemonic != "add" || o.size() < 3 || (o[2][0] != 'x' && o[2][0] != 'w'))
+        return std::nullopt;
+      added = true;
+      want = wideA64(o[1]);
+    }
+    return std::nullopt;
   }
 
   /// AArch64: "br xT" with xT loaded from an absolute table (adr/adrp xB,
