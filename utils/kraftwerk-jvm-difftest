@@ -42,7 +42,9 @@ def main():
         cc += ["-I", i]
     subprocess.check_call(cc + [c, "-o", so])
     subprocess.check_call(["javac", "-d", work, os.path.join(here, "jvm", "KwDiff.java")])
-    cmd = ["java", "-Xcheck:jni", "-cp", a.classes + os.pathsep + work, "KwDiff", so, a.trials]
+    # Random array sizes: without a limit the arrays fill a quarter of the
+    # memory (OutOfMemoryError is compared like any other exception).
+    cmd = ["java", "-Xmx512m", "-Xcheck:jni", "-cp", a.classes + os.pathsep + work, "KwDiff", so, a.trials]
     if a.filter:
         cmd.append(a.filter)
     sys.exit(subprocess.call(cmd))
