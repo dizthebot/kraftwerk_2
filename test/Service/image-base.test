@@ -1,0 +1,9 @@
+# The lift footer names the base addresses are relative to, so a one-shot
+# --tool run and a persistent server, which may load an image at different
+# bases, are told apart at a glance (KRAFTWERK-FEEDBACK item P0). Here the
+# image is linked at a fixed base.
+# RUN: clang --target=x86_64-linux-gnu -fno-pie -no-pie -static -fuse-ld=lld -nostdlib -Wl,-e,0 -Wl,-Ttext=0x140000000 %S/../Inputs/image-base.c -o %t.elf
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"add","abi":"sysv","view":"c"}' | FileCheck %s
+# CHECK-DAG: ; image base = 0x140000000
+# CHECK-DAG: "image_base":5368709120

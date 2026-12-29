@@ -313,13 +313,15 @@ std::string liftSummary(const LiftResult &r) {
   // Human-readable line, then a machine-readable one a harness can parse to
   // gate trust automatically (e.g. skip functions with unresolved>0/opaque>0).
   std::string human =
-      formatv("; {0} instructions lifted, {1} ops, {2} unresolved jumps, "
+      formatv("; image base = {11:x}\n"
+              "; {0} instructions lifted, {1} ops, {2} unresolved jumps, "
               "{3} stubs, {4} jumps to imports; resolution: {5} "
               "iterations, {6} tables, {7} constant targets, {8} constant "
               "branches ({10} proven opaque predicates); {9:f2}s\n",
               r.instructions, r.ops, unresolved, stubs, imports,
               r.stats.iterations, r.stats.tables, r.stats.constantTargets,
-              r.stats.foldedBranches, r.seconds, r.stats.provenBranches)
+              r.stats.foldedBranches, r.seconds, r.stats.provenBranches,
+              r.imageBase)
           .str();
   json::Object stats{
       {"instructions", int64_t(r.instructions)},
@@ -331,7 +333,8 @@ std::string liftSummary(const LiftResult &r) {
       {"tables", int64_t(r.stats.tables)},
       {"constant_targets", int64_t(r.stats.constantTargets)},
       {"constant_branches", int64_t(r.stats.foldedBranches)},
-      {"opaque_predicates", int64_t(r.stats.provenBranches)}};
+      {"opaque_predicates", int64_t(r.stats.provenBranches)},
+      {"image_base", int64_t(r.imageBase)}};
   // Deliberately no timing here: the human line above carries it, and this
   // line is meant to diff identically across runs so a harness can gate on it.
   std::string machine;

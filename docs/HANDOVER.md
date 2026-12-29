@@ -1552,6 +1552,16 @@ nobody calls directly still shows only what it uses. AArch64 seemed to work
 where the compiler had loaded the target into a later argument register (x4).
 Test: `test/Service/pointer-handed-on.test`.
 
+## Lift footer names the image base (2026-12-29)
+
+The `--tool=lift` footer prints `; image base = 0x...` (and `image_base` in
+`kraftwerk-stats`): the base addresses are relative to (`Session::imageBase`,
+set on `LiftResult`). A one-shot `--tool` run and a persistent server can load
+the same ELF at different bases; the footer makes a mismatch visible so an
+address is not read against the wrong one (KRAFTWERK-FEEDBACK item P0, the one
+issue that produced a retracted finding). Test: `test/Service/image-base.test`.
+Open: P0(a), making the base identical between the two modes, is not done.
+
 ## Too many arguments (2026-12-29)
 
 `analyze_all` is no ground truth: a call through a pointer was given every
