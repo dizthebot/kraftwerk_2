@@ -1583,10 +1583,19 @@ functions with too many: clang 192 -> 71, gcc 103 -> 76. No float argument was
 lost in nanosvg and the stb libraries (179 functions that take some; sqlite has
 two and does not show it).
 
-Open: 22 of the remaining ones (`sqlite3_malloc`) are `unresolved jump`, with
-every argument register: they end in a tail call through a global pointer
-(`jmp [rip + p]` in sqlite3Malloc).
-Tests: `call-junk.test`, `call-scratch-vector.test` (test/Service).
+A merged stack address (the stack pointer at a tail jump reached by two push
+sequences, both at the entry value but as different SSA values) is named
+`rsp + off` in `PromoteStack` (`nameMergedAddresses`), so `offsetFrom` sees
+through it and the jump reads as a tail call, not an unresolved one that is
+given every argument register. sqlite right after `analyze_all`: clang
+519/575 (int) and 545 (float of 575), gcc 793/869 and 835. No change to zydis,
+jimtcl or the nanosvg/stb float set.
+
+Open: 22 remaining (`sqlite3_malloc`) are `unresolved jump` with every
+argument register: they end in a tail call through a global pointer
+(`jmp [rip + p]`) that is not in a merge block, so `offsetFrom` already fails
+on the constant-folded path differently. Not looked into.
+Tests: `call-junk.test`, `call-scratch-vector.test`, `merged-tail-sp.test` (test/Service).
 
 ## AArch64: made-up arguments (2026-12-28)
 

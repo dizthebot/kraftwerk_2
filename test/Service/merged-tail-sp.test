@@ -1,0 +1,10 @@
+# A gadget shared by two sites tail-jumps through a global pointer. At the
+# gadget the stack pointer is a block argument merged from two push sequences;
+# both equal the entry value, but only after that merged stack address is
+# named can the jump be read as a tail call. Without it the exit looks like an
+# unresolved jump and the function is given every argument register.
+# RUN: clang --target=x86_64-linux-gnu -fno-pie -nostdlib -static -Wl,-e,0 -Wl,--unresolved-symbols=ignore-all -fuse-ld=lld %S/../Inputs/merged-tail-sp.s -o %t.elf
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"gadgettail","abi":"sysv","view":"c"}' | FileCheck %s
+# CHECK: i64 gadgettail(rdi){{ *$}}
+# CHECK-NOT: gadgettail({{.*}}, rsi

@@ -398,6 +398,7 @@ private:
     }
     if (getenv("KRAFTWERK_PROMOTE_DEBUG"))
       reportStackMerges();
+    nameMergedAddresses();
     // Two analyses: the plain one, and one that also tracks stack
     // addresses parked in stack slots and hidden in MBA (obfuscated code;
     // in compiled code its extra precision can turn an escape the plain
@@ -476,6 +477,33 @@ private:
       if (isa<mach::MemType>(o.get().getType()))
         return o.getOperandNumber();
     llvm_unreachable("no memory operand");
+  }
+
+  /// A merge of the same stack address written in different ways (`rsp - 8`
+  /// and, after a call, `rsp + -8`) becomes the entry rsp plus the offset:
+  /// later passes compare values.
+  void nameMergedAddresses() {
+    if (opts.convention == Convention::None || arch->pointerBytes != 8)
+      return;
+    for (Block &block : fn.getBody()) {
+      if (block.isEntryBlock())
+        continue;
+      for (BlockArgument arg : block.getArguments()) {
+        Lat l = get(arg);
+        if (l.kind != Lat::SP || arg.use_empty() || !arg.getType().isInteger(64))
+          continue;
+        Value v = entryRsp();
+        if (l.off) {
+          OpBuilder b = OpBuilder::atBlockBegin(&block);
+          Location loc = block.front().getLoc();
+          Value k = arith::ConstantIntOp::create(b, loc, l.off, 64);
+          v = arith::AddIOp::create(b, loc, v, k);
+          lat[k] = Lat{Lat::NotSP};
+          lat[v] = l;
+        }
+        arg.replaceAllUsesWith(v);
+      }
+    }
   }
 
   /// Debugging: block arguments where stack addresses at different offsets
