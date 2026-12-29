@@ -1985,6 +1985,9 @@ public:
     if (scale <= 0)
       return {};
     std::optional<ChainWrites> writes;
+    // Pointers in writable code can change at run time; an offset table
+    // there is trusted to be constant (as in ValueSets).
+    bool mayChange = false;
     auto tableEntry = [&](uint64_t i) -> std::optional<uint64_t> {
       uint64_t addr = uint64_t(a.c) + i * uint64_t(scale);
       ArrayRef<uint8_t> bytes = image.readOnlyBytes(addr, ew / 8);
@@ -1997,6 +2000,7 @@ public:
         if (!writes)
           writes = writesOn(ld.getMem());
         bytes = codeTableBytes(image, *writes, addr, ew / 8);
+        mayChange |= !bytes.empty() && ew == 64;
       }
       if (bytes.empty())
         return std::nullopt;
@@ -2033,10 +2037,12 @@ public:
     auto inTable = [&](uint64_t i) {
       return uint64_t(a.c) + i * uint64_t(scale) + ew / 8 <= limit;
     };
+    bool coveredRange = false;
     if (bounded) {
       uint64_t lo = r.getUnsignedMin().getZExtValue();
       uint64_t hi = r.getUnsignedMax().getZExtValue();
-      for (uint64_t i = lo; i <= hi && inTable(i); ++i) {
+      uint64_t i = lo;
+      for (; i <= hi && inTable(i); ++i) {
         auto t = tableEntry(i);
         if (!t && i == lo)
           return {}; // not a constant table
@@ -2045,6 +2051,10 @@ public:
         if (!llvm::is_contained(out, *t))
           out.push_back(*t);
       }
+      // Every index the proven range allows was in the table and led to
+      // code (the loop ran past `hi` without stopping early): the jump can
+      // only reach a target already in the set, so it needs no fallback.
+      coveredRange = i > hi;
       if (out.empty())
         return {};
     } else {
@@ -2065,6 +2075,8 @@ public:
         return {};
     }
     isTable = true;
+    if (complete)
+      *complete = coveredRange && !mayChange;
     return out;
   }
 

@@ -1,0 +1,14 @@
+# A jump table whose index has a proven range and whose every in-range entry
+# is a code address is complete: the lifted switch dispatches all of them and
+# keeps no unresolved default. Before this, the resolver never claimed a
+# table complete, so the switch kept a `default: jump_indirect(...)
+# /* unresolved */` over code it had in fact fully resolved.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,_start -fno-asynchronous-unwind-tables %S/../Inputs/jumptable-complete-default.c -o %t/t
+# RUN: kraftwerk-server %t/t --project-dir=%t --tool=lift --tool-args='{"addr":"pick","view":"c"}' | FileCheck %s --implicit-check-not=jump_indirect --implicit-check-not='unresolved */'
+#
+# The switch is there and dispatches on the table load, and the case the
+# former default held (f7's `a >> 2`) is still reached -- no case was lost.
+# CHECK: pick(
+# CHECK: switch (
+# CHECK: >> 2

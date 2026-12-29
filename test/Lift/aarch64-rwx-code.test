@@ -14,9 +14,9 @@
 # TABLE-DAG: arith.constant 44 : i64
 # Exactly the entries within the bound, not the data after the table.
 # RUN: env KRAFTWERK_RESOLVE_TARGETS=1 kraftwerk-lift %t --func=masked --resolve 2>&1 >/dev/null | FileCheck %s --check-prefix=MASKED
-# MASKED: targets 0x{{[0-9A-F]+}} table: {{[0-9A-F]+ [0-9A-F]+ [0-9A-F]+$}}
+# MASKED: targets 0x{{[0-9A-F]+}} complete: {{[0-9A-F]+ [0-9A-F]+ [0-9A-F]+$}}
 # RUN: env KRAFTWERK_RESOLVE_TARGETS=1 kraftwerk-lift %t --func=shifted --resolve 2>&1 >/dev/null | FileCheck %s --check-prefix=SHIFTED
-# SHIFTED: targets 0x{{[0-9A-F]+}} table: {{[0-9A-F]+ [0-9A-F]+$}}
+# SHIFTED: targets 0x{{[0-9A-F]+}} complete: {{[0-9A-F]+ [0-9A-F]+$}}
 
 # RUN: kraftwerk-lift %t --func=patched --resolve --abi=aapcs64 | FileCheck %s --check-prefix=PATCHED
 # PATCHED-NOT: arith.constant 42 : i64
@@ -26,8 +26,14 @@
 # OPEN: mach.jump_indirect
 # RUN: kraftwerk-lift %t --func=ptr_table --resolve --abi=aapcs64 | FileCheck %s --check-prefix=PTRS
 # RUN: kraftwerk-lift %t --func=global_ptr --resolve --abi=aapcs64 | FileCheck %s --check-prefix=PTRS
+# RUN: kraftwerk-lift %t --func=ptr_bounded --resolve --abi=aapcs64 | FileCheck %s --check-prefix=BOUNDED
 # PTRS-DAG: arith.constant 42 : i64
 # PTRS-DAG: mach.jump_indirect
+# Also when a bounds check covers the whole table of pointers.
+# BOUNDED: cf.switch
+# BOUNDED-NEXT: default: ^[[OTHER:bb[0-9]+]]
+# BOUNDED: ^[[OTHER]]:
+# BOUNDED-NEXT: mach.jump_indirect
 
 # RUN: kraftwerk-lift %t --func=sysregs --resolve --abi=aapcs64 | FileCheck %s --check-prefix=SYS
 # SYS: %[[T:.*]] = mach.opaque "a64_mrs_tpidr_el2"()

@@ -7,14 +7,16 @@
 # PLAIN: mach.jump_indirect
 # PLAIN-NOT: cf.switch
 
-# With it, a switch over the table's targets; the default edge stays
-# unresolved, so an incomplete table is never wrong.
+# With it, a switch over the table's targets. The index has a proven range
+# (`code[pc] % 8` is 0..7) and every entry in it is a code address, so the
+# table is complete: the switch needs no fallback, the former last case is
+# the default edge, and no unresolved jump is left over.
 # RUN: kraftwerk-lift %t --func=interp --resolve --resolve-stats -O 2>%t.stats | FileCheck %s --check-prefix=TABLE
 # RUN: FileCheck %s --check-prefix=TSTATS < %t.stats
 # TABLE: cf.switch
 # TABLE-NEXT: default: ^bb{{[0-9]+}}
-# TABLE-COUNT-8: : ^bb{{[0-9]+}}(
-# TABLE: mach.jump_indirect
+# TABLE-COUNT-7: : ^bb{{[0-9]+}}(
+# TABLE-NOT: mach.jump_indirect
 # TSTATS: interp: 2 iterations, 1 jump tables, 0 constant targets
 
 # opaque: lea/xor/xor/jmp rax folds to a constant target, and push 7; pop

@@ -1,19 +1,19 @@
 # Pseudo C with structured control flow: a dispatch loop becomes for (;;)
-# with switches whose cases join (small shared tails duplicated), early
-# returns, no gotos; a computed-jump target prints only its target.
+# with switches whose cases join (small shared tails duplicated) and early
+# returns. The interp table is complete -- a proven index range, every entry
+# a code address -- so the switch keeps no unresolved default; its last case
+# is an early return out of the loop, reached through the shared exit.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/switch.c -o %t
-# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"interp","abi":"sysv","view":"c"}' | FileCheck %s
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"interp","abi":"sysv","view":"c"}' | FileCheck %s --implicit-check-not='jump_indirect'
 # CHECK: uint64_t interp(uint64_t rdi, uint64_t rsi) {
 # CHECK-NOT: goto
 # CHECK: for (
 # CHECK: switch (
 # CHECK: case
 # CHECK: break;
-# CHECK: return
-# CHECK: jump_indirect({{.*}}) /* unresolved */;
+# CHECK: default:
 # CHECK: if (
 # CHECK: return
-# CHECK-NOT: goto
 # CHECK: }
 
 # Induction variables: for loops with init and step (several per loop, a

@@ -103,3 +103,16 @@ shifted:
 5:      .word   1b - (masked + 16), 2b - (masked + 16), 3b - (masked + 16)
 6:      .word   4b - (shifted + 16), 7b - (shifted + 16)
         .word   4b - (shifted + 12), 4b - (shifted + 8), 7b - (shifted + 8)
+
+# Pointers behind a bounds check: every index has a known entry, but the
+# entries themselves can change.
+        .globl ptr_bounded
+ptr_bounded:
+        cmp     w0, #1
+        b.hi    9f
+        adr     x8, 1f
+        ldr     x8, [x8, w0, uxtw #3]
+        br      x8
+9:      ret
+        .p2align 3
+1:      .quad   target, thunk
