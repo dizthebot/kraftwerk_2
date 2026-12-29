@@ -155,7 +155,7 @@ struct LiftResult {
   std::vector<LiftDiagnostic> diagnostics;
   x86::ResolveStats stats;
   MBAStats mba;
-  /// The base addresses are relative to (Session::imageBase): printed in the
+  /// The base addresses are relative to (BinaryImage::programBase): printed in the
   /// footer so a one-shot --tool run and a persistent server, which may load
   /// at different bases, are told apart at a glance.
   uint64_t imageBase = 0;

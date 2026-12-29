@@ -5,3 +5,5 @@
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x480000"}' | FileCheck %s
 # CHECK: image base: 0x400000
 # CHECK-NEXT: function far at 0x480000
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x480000"}' | FileCheck %s --check-prefix=LIFT
+# LIFT: ; image base = 0x400000

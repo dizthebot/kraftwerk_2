@@ -314,6 +314,11 @@ public:
   unsigned vtableCount() const;
   /// PE: the image base (RVAs are relative to it); else 0.
   uint64_t imageBase() const { return peBase; }
+  /// Any format: imageBase(), or where the first segment lies (to 64 KB).
+  uint64_t loadBase() const;
+  /// The base of the program that holds `addr`: the lowest address of an ELF
+  /// file embedded in firmware, loadBase() everywhere else.
+  uint64_t programBase(uint64_t addr) const;
   /// PE: a user-mode program (not a DLL, driver or object archive), the
   /// image whose base the loader puts in PEB.ImageBaseAddress.
   bool isMainProgram() const { return peProgram; }

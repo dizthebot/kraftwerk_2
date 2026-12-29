@@ -8202,9 +8202,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   initializeLiftPipeline();
   auto t0 = std::chrono::steady_clock::now();
   LiftResult res;
-  res.imageBase = image.segments().empty()
-                      ? 0
-                      : image.segments().front().addr & ~0xFFFFull;
+  res.imageBase = image.programBase(req.addr);
   // Lean: the provers record on this thread while the lift runs (the
   // context is single-threaded); the theorems are checked when it is done.
   std::optional<lean::RecordScope> leanScope;

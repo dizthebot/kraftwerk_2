@@ -1567,7 +1567,7 @@ Test: `test/Service/pointer-handed-on.test`.
 ## Lift footer names the image base (2026-12-29)
 
 The `--tool=lift` footer prints `; image base = 0x...` (and `image_base` in
-`kraftwerk-stats`): the base addresses are relative to (`Session::imageBase`,
+`kraftwerk-stats`): the base addresses are relative to (`BinaryImage::programBase`,
 set on `LiftResult`). A one-shot `--tool` run and a persistent server can load
 the same ELF at different bases; the footer makes a mismatch visible so an
 address is not read against the wrong one (KRAFTWERK-FEEDBACK item P0, the one
@@ -1582,11 +1582,9 @@ ways. The outer image's base is its `PT_LOAD` `p_vaddr` (section-less ELF ->
 embedded ELFs (relocatable, `ET_DYN` `p_vaddr` 0): each is stacked above the
 last at a 1 MiB boundary, deterministic for a given file. `function_info` now
 prints `image base:` first, so an address is anchored in the main address tool
-too, not only in `lift`. Unlike the lift footer (always the first segment's
-base), it names the base of the *module* the function is in
-(`Session::moduleBase`; all sections of the image itself share its base): the embedded ELF
-for a function inside one, the core image otherwise, so the base is the right
-one to rebase that function's addresses against.
+too, not only in `lift`. Both name the base of the program the function is in
+(`BinaryImage::programBase`): the embedded ELF for a function inside one, the
+image itself otherwise (all its sections share one base).
 
 ## Too many arguments (2026-12-29)
 

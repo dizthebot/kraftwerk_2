@@ -510,6 +510,35 @@ static std::unique_ptr<MemoryBuffer> sanitizePE(const MemoryBuffer &in) {
   return out;
 }
 
+uint64_t BinaryImage::loadBase() const {
+  if (peBase)
+    return peBase;
+  return segs.empty() ? 0 : segs.front().addr & ~0xFFFFull;
+}
+
+/// The name an ELF file embedded in firmware gives its segments
+/// (".seg2.elfN" of ".seg2.elfN.segM"); empty for the image's own segments.
+static StringRef embeddedProgram(StringRef segment) {
+  auto [program, last] = segment.rsplit('.');
+  return last.starts_with("seg") && program.contains(".elf") ? program
+                                                             : StringRef();
+}
+
+uint64_t BinaryImage::programBase(uint64_t addr) const {
+  StringRef program;
+  for (const Segment &s : segs)
+    if (addr >= s.addr && addr < s.addr + s.bytes.size())
+      program = embeddedProgram(s.name);
+  // The image's own sections and segments share its base.
+  if (program.empty())
+    return loadBase();
+  uint64_t lo = UINT64_MAX;
+  for (const Segment &s : segs)
+    if (embeddedProgram(s.name) == program)
+      lo = std::min(lo, s.addr);
+  return lo;
+}
+
 /// PE function starts: exports and the x64 exception directory (.pdata).
 /// Chained unwind entries describe split-off parts of a function (cold code,
 /// funclets), not entries, and are skipped.
