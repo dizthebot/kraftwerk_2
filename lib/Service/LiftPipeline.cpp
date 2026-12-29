@@ -3009,10 +3009,17 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         }
         return any;
       };
-      // (scratchVector, for the calls.)
+      // (scratchVector, for the calls; x86-64 too: the C view goes by `given`.)
       auto scratch = [&](unsigned reg) {
-        if (conv != x86::Convention::AAPCS64 || !llvm::is_contained(fpArgs, reg))
+        const bool sysv = conv == x86::Convention::SysV;
+        if ((conv != x86::Convention::AAPCS64 && !sysv) || !llvm::is_contained(fpArgs, reg))
           return false;
+        auto stored = [](Value v) {
+          return llvm::any_of(v.getUsers(), [&](Operation *u) {
+            auto st = dyn_cast<mach::StoreOp>(u);
+            return st && st.getValue() == v;
+          });
+        };
         bool cameIn = false, zero = false, wide = false;
         llvm::SmallVector<Value> work{state[reg]};
         llvm::DenseSet<Value> seen;
@@ -3037,17 +3044,17 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
               work.push_back(in);
             }
           } else if (matchPattern(v, m_ConstantInt(&k))) {
-            if (!k.isZero() && k.getActiveBits() <= 64)
+            // (x86: xorps, for 0.0 as for clearing.)
+            if (k.isZero() ? sysv && !stored(v) : k.getActiveBits() <= 64)
               return false;
             zero = true;
           } else if (auto e = v.getDefiningOp<arith::ExtUIOp>();
                      e && e.getIn().getType().getIntOrFloatBitWidth() <= 64) {
             return false;
-          } else if (llvm::any_of(v.getUsers(), [&](Operation *u) {
-                       auto st = dyn_cast<mach::StoreOp>(u);
-                       return st && st.getValue() == v;
-                     })) {
+          } else if (stored(v)) {
             zero = true;
+          } else if (sysv && !v.getDefiningOp<mach::LoadOp>()) {
+            return false; // (a result, arithmetic: may be a double)
           } else {
             wide = true;
           }
@@ -3135,7 +3142,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         // Up to the first that is none; the C view leaves those out that are
         // no parameters of this function either. (Copies of a call: the most.)
         auto upTo = [&](const std::vector<unsigned> &regs, unsigned from) {
-          while (from < regs.size() && !garbage(regs[from]) && !junk(regs[from]))
+          while (from < regs.size() && !garbage(regs[from]) && !junk(regs[from]) && !scratch(regs[from]))
             ++from;
           return from;
         };
@@ -7224,7 +7231,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         liveFp.push_back(state(r));
       }
       size_t intEnd = intArgs.size();
-      if (liveFp.empty()) {
+      // (Win64: a floating-point argument leaves a gap.)
+      if (liveFp.empty() || conv != Convention::Win64) {
         // Leading argument registers clobbered to poison by an earlier call do
         // not prove a short argument list: if a later register is set, C's
         // no-gap rule makes the clobbered ones arguments too. For an indirect

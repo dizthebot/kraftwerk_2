@@ -1576,8 +1576,17 @@ of builds with -g (stripped for the lift):
     zydis, clang AArch64     92 ->  94 of 94
     jimtcl, gcc x86-64      197 -> 199 of 203
 
-Open: vector registers (sqlite, clang: 192 of 575 functions have too many).
-Test: `test/Service/call-junk.test`.
+Vector registers: xmm0 that cleared or copied a structure was an argument of
+the next unknown call (`scratch`, before only for AArch64). A zero counts as
+scratch only where it is stored too: xorps also makes the argument 0.0. sqlite,
+functions with too many: clang 192 -> 71, gcc 103 -> 76. No float argument was
+lost in nanosvg and the stb libraries (179 functions that take some; sqlite has
+two and does not show it).
+
+Open: 22 of the remaining ones (`sqlite3_malloc`) are `unresolved jump`, with
+every argument register: they end in a tail call through a global pointer
+(`jmp [rip + p]` in sqlite3Malloc).
+Tests: `call-junk.test`, `call-scratch-vector.test` (test/Service).
 
 ## AArch64: made-up arguments (2026-12-28)
 

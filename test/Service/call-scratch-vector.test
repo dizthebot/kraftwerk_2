@@ -1,0 +1,14 @@
+# Vector registers used to clear or copy a structure are no arguments (x86-64;
+# AArch64: summary-variadic-a64.test), doubles are.
+# RUN: clang --target=x86_64-linux-gnu -fuse-ld=lld -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-stack-protector %S/../Inputs/call-scratch-vector.c -o %t.elf
+# RUN: rm -rf %t.p && mkdir %t.p
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"clear","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CLEAR
+# CLEAR: clear(uint64_t rdi) {
+# CLEAR: hook)(rdi);
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"copy","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=COPY
+# COPY: copy(uint64_t rdi) {
+# COPY: hook)(rdi);
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"zero","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ZERO
+# ZERO: number_hook)(rdi, 0
+# RUN: kraftwerk-server %t.elf --project-dir=%t.p --tool=lift --tool-args='{"addr":"loaded","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LOADED
+# LOADED: number_hook)(rdi, {{.*}}number
