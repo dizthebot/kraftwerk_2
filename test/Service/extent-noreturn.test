@@ -1,0 +1,17 @@
+# The extent of a function that ends in a call which never returns: it stops
+# there and does not run on into the next function. function_info,
+# /api/function and the partial-lift warning used a walk of their own that
+# did not know what function discovery had found.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t/none %t/disc
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/extent-noreturn.s -o %t/s.elf
+#
+# Without discovery: `next` is a call target right behind a call.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t/none --tool=function_info --tool-args='{"addr":"0x200018"}' | FileCheck %s
+# With it.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t/disc --tool=discover_functions --tool-args='{"list":true}' | FileCheck %s --check-prefix=DISC
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t/disc --tool=function_info --tool-args='{"addr":"0x200018"}' | FileCheck %s
+# DISC-DAG: 0x200018-0x200030 call sub_200018
+# DISC-DAG: 0x200048-{{.*}} noreturn sub_200048
+# CHECK: function sub_200018 at 0x200018, extent 0x200018..0x200030, 6 instructions
+# CHECK-NEXT: callees: sub_200048(0x200048){{$}}

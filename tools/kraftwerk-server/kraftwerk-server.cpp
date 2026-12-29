@@ -2527,7 +2527,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       code = code.substr(0, no.maxCodeChars) + "\n... (cut)";
     // Strings and imports it references.
     std::set<std::string> strs, imps;
-    FunctionExtent ext = dis.walk(*img, a, 5000);
+    FunctionExtent ext = s->extentOf(a, 5000);
     for (uint64_t ia : ext.instructions) {
       Insn in = dis.decode(*img, ia);
       if (in.memRef) {
@@ -3387,7 +3387,7 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
             }
       }
     }
-    FunctionExtent ext = dis.walk(*img, start, 20000);
+    FunctionExtent ext = s->extentOf(start, 20000);
     std::map<uint64_t, Insn> insns;
     for (uint64_t a : ext.instructions)
       insns.emplace(a, dis.decode(*img, a));
@@ -3400,7 +3400,7 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
         for (uint64_t t : targets) {
           if (insns.count(t))
             continue;
-          FunctionExtent more = dis.walk(*img, t, 20000 - insns.size());
+          FunctionExtent more = s->extentOf(t, 20000 - insns.size());
           for (uint64_t a : more.instructions)
             grew |= insns.emplace(a, dis.decode(*img, a)).second;
           ext.truncated |= more.truncated;
@@ -4215,8 +4215,7 @@ void addRoutes(httplib::Server &svr) {
     auto start = s->functionContaining(*addr);
     if (!start)
       return sendJson(res, nullptr);
-    auto img = s->image();
-    FunctionExtent ext = s->disassembler().walk(*img, *start);
+    FunctionExtent ext = s->extentOf(*start);
     json::Array insns;
     for (uint64_t a : ext.instructions)
       insns.push_back(hex(a));

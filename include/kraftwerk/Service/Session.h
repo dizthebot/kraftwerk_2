@@ -452,6 +452,10 @@ public:
   std::vector<FunctionInfo> functions();
   /// The known function containing `addr` (by extent), if any.
   std::optional<uint64_t> functionContaining(uint64_t addr);
+  /// The code of the function at `start`, ending where the function does:
+  /// at calls that never return and at other functions, as function
+  /// discovery found them (without it: at a function right behind a call).
+  FunctionExtent extentOf(uint64_t start, unsigned maxInstructions = 20000);
   std::vector<Xref> xrefsTo(uint64_t addr);
   /// All indexed xref target addresses and their xrefs.
   std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
@@ -510,6 +514,10 @@ private:
   std::map<uint64_t, unsigned> userDataTypes;
   std::set<uint64_t> userFunctions;
   std::map<uint64_t, DiscoveredFunction> discovered; // function discovery
+  // For extentOf, built with the function index (indexMu): with discovery its
+  // walker, without it the call targets and known starts.
+  std::shared_ptr<const FunctionWalker> functionWalker;
+  std::shared_ptr<const std::unordered_set<uint64_t>> callStarts;
   std::map<std::string, std::string> extras;
   /// Summaries by (convention, imageState) -> address.
   std::map<std::pair<int, int64_t>, std::map<uint64_t, CallSummary>> sums;

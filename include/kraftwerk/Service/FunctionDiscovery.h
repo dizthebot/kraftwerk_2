@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -88,6 +89,22 @@ discoverFunctions(const BinaryImage &image, const Disassembler &dis,
                   const std::vector<std::pair<uint64_t, FunctionSource>> &seeds,
                   const DiscoveryOptions &opts = {},
                   DiscoveryProgress *progress = nullptr);
+
+/// Walks single functions the way the discovery that found `functions` did:
+/// jump tables followed, ending at calls that never return and at other
+/// functions.
+class FunctionWalker {
+public:
+  FunctionWalker(const BinaryImage &image,
+                 const std::vector<DiscoveredFunction> &functions);
+  ~FunctionWalker();
+  FunctionExtent walk(const BinaryImage &image, const Disassembler &dis,
+                      uint64_t entry, unsigned maxInstructions) const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+};
 
 /// Function starts from the image's .eh_frame (ELF) or __eh_frame (Mach-O)
 /// section: the initial location of each FDE.

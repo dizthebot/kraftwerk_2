@@ -12,6 +12,7 @@
 
 #include "kraftwerk/Support/BinaryImage.h"
 
+#include <unordered_set>
 #include <Zydis/Zydis.h>
 
 #include <cstdint>
@@ -54,6 +55,7 @@ struct FunctionExtent {
   std::set<uint64_t> tailCalls;     // jumps to other known function starts
   std::vector<std::string> tags;    // detected feature tags (aes, sha256, vm, ...)
   bool truncated = false;           // stopped at the instruction cap
+  bool exact = false;               // ends where function discovery found it
 };
 
 class Disassembler {
@@ -76,9 +78,13 @@ public:
   /// jumps (calls are not followed, indirect jumps end a path, and jumps to
   /// other known function starts are tail calls). When `detectTags` is true,
   /// populates `tags` with detected crypto/VM/obfuscation/system features.
+  /// With `starts` (call targets and known starts), a path also ends at one
+  /// right behind a call: compilers put another function there only when the
+  /// call does not return. So do calls of imports that never return.
   FunctionExtent walk(const BinaryImage &image, uint64_t entry,
                       unsigned maxInstructions = 20000,
-                      bool detectTags = false) const;
+                      bool detectTags = false,
+                      const std::unordered_set<uint64_t> *starts = nullptr) const;
 
 private:
   ZydisDecoder dec, dec32;

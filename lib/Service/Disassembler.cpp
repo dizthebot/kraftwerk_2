@@ -1666,7 +1666,19 @@ struct TagDetector {
 
 FunctionExtent Disassembler::walk(const BinaryImage &image, uint64_t entry,
                                   unsigned maxInstructions,
-                                  bool detectTags) const {
+                                  bool detectTags,
+                                  const std::unordered_set<uint64_t> *starts) const {
+  auto neverReturns = [&](const Insn &in) {
+    std::optional<std::string> name;
+    if (in.target) {
+      name = image.importAt(*in.target);
+      if (!name)
+        name = image.symbolAt(*in.target);
+    } else if (auto slot = in.memRef ? in.memRef : in.absRef) {
+      name = image.importAt(*slot);
+    }
+    return name && common::isNoReturnImport(*name);
+  };
   FunctionExtent ext;
   ext.entry = entry;
   ext.end = entry;
@@ -1709,6 +1721,11 @@ FunctionExtent Disassembler::walk(const BinaryImage &image, uint64_t entry,
       if (in.endsFlow())
         break;
       a += in.length;
+      // (`call $+5` reads its own address and goes on.)
+      if (starts &&
+          (in.kind == Insn::Kind::Call || in.kind == Insn::Kind::IndirectCall) &&
+          (neverReturns(in) || (starts->count(a) && a != entry && in.target != a)))
+        break;
     }
   }
   if (detector)

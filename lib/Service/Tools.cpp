@@ -440,10 +440,9 @@ std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
                  // whole-function lift from its start (a region or mid-function
                  // lift is expected to be partial).
                  if (argAddr(ctx, a, "end", 0) <= addr) {
-                   auto img = ctx.session.image();
                    uint64_t start = ctx.session.functionContaining(addr).value_or(addr);
                    if (start == addr) {
-                     FunctionExtent ext = ctx.session.disassembler().walk(*img, start);
+                     FunctionExtent ext = ctx.session.extentOf(start);
                      unsigned extent = unsigned(ext.instructions.size());
                      if (extent >= 40 && r.instructions * 2 < extent) {
                        std::string where;
@@ -455,6 +454,11 @@ std::string liftToolTextImpl(ToolContext &ctx, const json::Object &a) {
                        text += formatv("; WARNING: lifted {0} of ~{1} instructions "
                                        "in the extent; body not fully recovered{2}\n",
                                        r.instructions, extent, where).str();
+                       // Without discovery the walk may have run into the next
+                       // function (behind a call that never returns).
+                       if (!ext.exact)
+                         text += "; (the extent is an estimate: discover_functions "
+                                 "finds where functions end)\n";
                      }
                    }
                  }
@@ -840,7 +844,7 @@ std::vector<Tool> makeTools() {
                  uint64_t addr = argAddr(ctx, a, "addr");
                  uint64_t start = ctx.session.functionContaining(addr).value_or(addr);
                  auto img = ctx.session.image();
-                 FunctionExtent ext = ctx.session.disassembler().walk(*img, start);
+                 FunctionExtent ext = ctx.session.extentOf(start);
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  os << "function " << ctx.session.displayName(start) << " at "
@@ -894,7 +898,7 @@ std::vector<Tool> makeTools() {
                        if (x.kind == XrefKind::Call && x.function)
                          u.insert(x.function);
                    } else {
-                     FunctionExtent ext = ctx.session.disassembler().walk(*img, fn);
+                     FunctionExtent ext = ctx.session.extentOf(fn);
                      for (uint64_t c : ext.calls)
                        u.insert(c);
                    }
@@ -974,7 +978,7 @@ std::vector<Tool> makeTools() {
                    }
                    if (d >= depth)
                      continue;
-                   FunctionExtent ext = ctx.session.disassembler().walk(*img, fn);
+                   FunctionExtent ext = ctx.session.extentOf(fn);
                    for (uint64_t c : ext.calls)
                      if (img->isExecutable(c) && seen.insert(c).second)
                        q.push_back({c, d + 1});
@@ -2336,7 +2340,7 @@ std::vector<Tool> makeTools() {
                        ctx.session.functionContaining(argAddr(ctx, a, "addr"))
                            .value_or(argAddr(ctx, a, "addr"));
                    FunctionExtent ext =
-                       ctx.session.disassembler().walk(*ctx.session.image(), start);
+                       ctx.session.extentOf(start);
                    std::string view = argStr(a, "view", "llvm_o2");
                    const char *pfx = (view == "c" || view == "asm") ? "// " : "; ";
                    std::string hdr;

@@ -19,6 +19,12 @@ From a 30-item feedback log of five security-RE sessions against 0.5.0 (`docs/KR
 - Tests: `Service/tool-extras.test` (grep_ir, reset_names, empty rename), the apply/reset+provenance path added to `Service/oss-index-cve.test`; `Service/aarch64-disasm-before-bti.test` already covers item 1.
 - **Still open: item 9** — an unresolved indirect call through a loaded function pointer (QTEE `Object_invoke`: `obj->f(ctx, op, args, counts)`) prints as `(*fp)()` with the arguments dropped, because the callee's arity is unknown. A best-effort "args at the indirect call were x0..xN" note needs argument-register liveness at the call site in the lifter (not the printer), and corpus-wide validation; deferred rather than rushed. The RTTI-vtable case is already typed by `resolveVirtualCalls`.
 
+## Function extents (2026-12-29)
+
+`Session::extentOf` gives the code of one function. After function discovery it uses discovery's own walk (`FunctionWalker`: jump tables, calls that never return, other functions' starts); without it, the plain `Disassembler::walk`, which then ends at a call target right behind a call. `function_info`, `callgraph`, `grep_ir`, `/api/function`, `/api/cfg` and the partial-lift warning use it. They used the plain walk before and ran on into the next function after a call that never returns, so the warning fired for complete lifts. Functions with code past their symbol's end, after discovery: sqlite clang 509 -> 0, sqlite gcc 353 -> 0, jimtcl 110 -> 0, zydis AArch64 13 -> 3.
+
+Still open: the xref index, the function index's own closure, the call graph for summaries (`Analysis.cpp`) and the order of AI naming still use the plain walk. Discovery itself does not follow an AArch64 offset table whose base register is set far before the `br` (before a loop); the lifter does.
+
 ## Todo
 
 - **PDB and DWARF support: done** (`docs/debuginfo-design.md`, all six phases, "Phase N as built" there, 2026-12-07): locate + status, names and function starts, types and prototypes as a debug layer, globals and stack variables, the project cache and load job, and in phase 6 source lines, register-held variables (including in pseudo C and inlined code), split DWARF (.dwo/.dwp), and downloads on request (`--symbol-server`, default Microsoft's public symbol server, `none` to turn off; `--debuginfod`; compressed `.pd_` cabinets) into a cache (`~/.cache/kraftwerk/debug`) searched on every open. Open there: peak memory of a cold load.

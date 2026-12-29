@@ -992,6 +992,43 @@ private:
 
 } // namespace
 
+struct FunctionWalker::Impl {
+  Known known;
+};
+
+FunctionWalker::FunctionWalker(const BinaryImage &image,
+                               const std::vector<DiscoveredFunction> &functions)
+    : impl(std::make_unique<Impl>()) {
+  Known &k = impl->known;
+  for (const DiscoveredFunction &f : functions) {
+    k.starts.insert(f.addr);
+    if (f.source != FunctionSource::Pointer && f.source != FunctionSource::Prologue &&
+        f.source != FunctionSource::Jump)
+      k.trusted.insert(f.addr);
+    if (f.noReturn)
+      k.noReturn.insert(f.addr);
+  }
+  for (auto &[a, e] : ehFrameRanges(image))
+    k.fdeEnd[a] = std::max(k.fdeEnd[a], e);
+  k.sort();
+}
+
+FunctionWalker::~FunctionWalker() = default;
+
+FunctionExtent FunctionWalker::walk(const BinaryImage &image, const Disassembler &dis,
+                                    uint64_t entry, unsigned maxInstructions) const {
+  Walk w = Walker(image, dis, maxInstructions).walk(entry, impl->known);
+  FunctionExtent ext;
+  ext.entry = entry;
+  ext.end = w.end;
+  ext.instructions.insert(w.insns.begin(), w.insns.end());
+  ext.calls.insert(w.calls.begin(), w.calls.end());
+  ext.tailCalls.insert(w.tailCalls.begin(), w.tailCalls.end());
+  ext.truncated = w.truncated;
+  ext.exact = impl->known.starts.count(entry) != 0;
+  return ext;
+}
+
 //===----------------------------------------------------------------------===//
 // The discovery
 //===----------------------------------------------------------------------===//
