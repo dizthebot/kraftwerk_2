@@ -23,7 +23,9 @@ From a 30-item feedback log of five security-RE sessions against 0.5.0 (`docs/KR
 
 `Session::extentOf` gives the code of one function. After function discovery it uses discovery's own walk (`FunctionWalker`: jump tables, calls that never return, other functions' starts); without it, the plain `Disassembler::walk`, which then ends at a call target right behind a call. `function_info`, `callgraph`, `grep_ir`, `/api/function`, `/api/cfg` and the partial-lift warning use it. They used the plain walk before and ran on into the next function after a call that never returns, so the warning fired for complete lifts. Functions with code past their symbol's end, after discovery: sqlite clang 509 -> 0, sqlite gcc 353 -> 0, jimtcl 110 -> 0, zydis AArch64 13 -> 3.
 
-Still open: the xref index, the function index's own closure, the call graph for summaries (`Analysis.cpp`) and the order of AI naming still use the plain walk. Discovery itself does not follow an AArch64 offset table whose base register is set far before the `br` (before a loop); the lifter does.
+Still open: the xref index, the function index's own closure, the call graph for summaries (`Analysis.cpp`) and the order of AI naming still use the plain walk.
+
+Discovery follows AArch64 tables whose address is set far before the `br` (before a loop): `FlowA64::valueBefore` goes back along every path and takes the address only when all agree. Such a jump is deferred until the rest of the function is decoded.
 
 ## Todo
 

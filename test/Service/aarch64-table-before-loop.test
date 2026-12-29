@@ -1,0 +1,16 @@
+# Function discovery follows a jump table whose address is set before the loop
+# the br is in: the address is the same on every way to the br. Before, only
+# the straight run of code in front of the br was searched, and the cases
+# were missing from the function.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/table-before-loop.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{}' | FileCheck %s --check-prefix=DISC
+# DISC: 3 functions
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210014"}' | FileCheck %s
+# CHECK: function sub_210014 at 0x210014, extent 0x210014..0x21006c, 22 instructions
+#
+# Two tables, depending on the way into the loop: none is taken for the
+# table, so the walk ends at the br.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x21006c"}' | FileCheck %s --check-prefix=MERGED
+# MERGED: function sub_21006c at 0x21006c, extent 0x21006c..0x2100a8, 14 instructions

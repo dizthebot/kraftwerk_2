@@ -288,6 +288,117 @@ std::string word(StringRef s) {
   return s.substr(i, j - i).str();
 }
 
+/// The operands of an AArch64 instruction, split at ", " (brackets off).
+std::vector<std::string> operandsA64(StringRef t) {
+  std::vector<std::string> v;
+  size_t sp = t.find(' ');
+  if (sp == StringRef::npos)
+    return v;
+  for (StringRef rest = t.substr(sp + 1); !rest.empty();) {
+    auto [a, b] = rest.split(", ");
+    v.push_back(a.trim(" []!").str());
+    rest = b;
+  }
+  return v;
+}
+std::string wideA64(std::string r) { // w8 -> x8
+  if (!r.empty() && r[0] == 'w')
+    r[0] = 'x';
+  return r;
+}
+
+/// The decoded part of one AArch64 function with its edges, for addresses
+/// set far from their use (a jump table's before a loop, the br inside).
+class FlowA64 {
+public:
+  FlowA64(uint64_t entry, const std::unordered_map<uint64_t, Insn> &byEnd,
+          const std::vector<std::pair<uint64_t, uint64_t>> &tableEdges)
+      : entry(entry) {
+    for (auto &[end, in] : byEnd) {
+      insns[in.addr] = &in;
+      if (!in.endsFlow())
+        preds[end].push_back(in.addr);
+      if ((in.kind == Insn::Kind::Jump || in.kind == Insn::Kind::CondJump) && in.target)
+        preds[*in.target].push_back(in.addr);
+    }
+    for (auto &[from, to] : tableEdges)
+      preds[to].push_back(from);
+  }
+
+  /// The address `reg` holds before the instruction at `at`, when it is the
+  /// same constant on every path there.
+  std::optional<uint64_t> valueBefore(uint64_t at, const std::string &reg, int depth = 0) const {
+    if (depth > 4 || reg.size() < 2 || reg[0] != 'x')
+      return std::nullopt;
+    std::optional<uint64_t> value;
+    std::unordered_set<uint64_t> seen{at};
+    std::vector<uint64_t> work{at};
+    while (!work.empty()) {
+      uint64_t a = work.back();
+      work.pop_back();
+      auto p = preds.find(a);
+      // the caller's value, or a way in that is not known
+      if (a == entry || p == preds.end())
+        return std::nullopt;
+      for (uint64_t from : p->second) {
+        auto it = insns.find(from);
+        if (it == insns.end())
+          return std::nullopt;
+        if (!writes(*it->second, reg)) {
+          if (seen.insert(from).second)
+            work.push_back(from);
+          continue;
+        }
+        std::optional<uint64_t> v = result(*it->second, depth);
+        if (!v || (value && *value != *v))
+          return std::nullopt;
+        value = v;
+      }
+    }
+    return value;
+  }
+
+private:
+  static bool writes(const Insn &in, const std::string &reg) {
+    unsigned n = 0;
+    if (in.kind == Insn::Kind::Call || in.kind == Insn::Kind::IndirectCall)
+      return StringRef(reg).drop_front().getAsInteger(10, n) || n <= 18 || n == 30;
+    std::vector<std::string> o = operandsA64(in.text);
+    StringRef m = in.mnemonic, t = in.text;
+    // pre- and post-indexed addresses
+    if ((t.ends_with("]!") || t.contains("], ")) && t.contains("[" + reg))
+      return true;
+    if (m.starts_with("st") || m.starts_with("cmp") || m.starts_with("cmn") || m.starts_with("ccm") ||
+        m.starts_with("tst") || m.starts_with("cb") || m.starts_with("tb") || m.starts_with("b.") ||
+        m == "msr" || m.starts_with("prf"))
+      // (store-exclusives write a status register; tbl/tbx vectors only)
+      return m.contains("xr") || m.contains("xp") ? !o.empty() && wideA64(o[0]) == reg : false;
+    if (!o.empty() && wideA64(o[0]) == reg)
+      return true;
+    // the second register of a pair, what an atomic returns
+    return o.size() > 1 && wideA64(o[1]) == reg && !t.contains("[" + reg) &&
+           (m.starts_with("ld") || m.starts_with("swp") || m.starts_with("cas"));
+  }
+
+  std::optional<uint64_t> result(const Insn &in, int depth) const {
+    if (in.mnemonic == "adr" || in.mnemonic == "adrp")
+      return in.memRef;
+    std::vector<std::string> o = operandsA64(in.text);
+    if (in.mnemonic == "mov" && o.size() == 2)
+      return o[1][0] == 'x' && o[0][0] == 'x' ? valueBefore(in.addr, o[1], depth + 1) : std::nullopt;
+    uint64_t lo = 0;
+    if (in.mnemonic != "add" || o.size() != 3 || o[0][0] != 'x' || o[2].size() < 2 || o[2][0] != '#' ||
+        StringRef(o[2]).drop_front().getAsInteger(0, lo))
+      return std::nullopt;
+    auto hi = valueBefore(in.addr, o[1], depth + 1);
+    return hi ? std::optional<uint64_t>(*hi + lo) : std::nullopt;
+  }
+
+  uint64_t entry;
+  std::unordered_map<uint64_t, const Insn *> insns;
+  std::unordered_map<uint64_t, std::vector<uint64_t>> preds;
+};
+
 class Walker {
 public:
   Walker(const BinaryImage &img, const Disassembler &dis, unsigned maxInsns)
@@ -322,6 +433,7 @@ public:
     // for table bounds found later), and tables waiting for a bound
     std::unordered_map<uint64_t, Insn> byEnd;
     std::vector<Insn> deferred;
+    std::vector<std::pair<uint64_t, uint64_t>> tableEdges; // br -> case
     for (int pass = 0; pass < 4; ++pass) {
     while (!work.empty()) {
       uint64_t a = work.back();
@@ -438,9 +550,12 @@ public:
             work.push_back(t);
         } else if (in.kind == Insn::Kind::IndirectJump) {
           bool bounded = false;
-          std::vector<uint64_t> cases = jumpTable(in, hist, entry, k, &bounded);
-          if (!bounded && pass < 3 && !cases.empty()) {
-            deferred.push_back(in); // the bounds check may be decoded later
+          bool far = false;
+          std::vector<uint64_t> cases = jumpTable(in, hist, entry, k, &bounded, nullptr, &far);
+          if (pass < 3 && (far || (!bounded && !cases.empty()))) {
+            // the bounds check, or the ways to what sets the table's
+            // address, may be decoded later
+            deferred.push_back(in);
             cases.clear();
             break;
           }
@@ -456,8 +571,10 @@ public:
             else
               w.returns = true;
           }
-          for (uint64_t c : cases)
+          for (uint64_t c : cases) {
             work.push_back(c);
+            tableEdges.push_back({a, c});
+          }
         } else if (in.kind == Insn::Kind::Ret) {
           w.returns = true;
         }
@@ -471,6 +588,9 @@ public:
     // deferred tables: their straight-line predecessors from what is
     // decoded now (the bounds check is usually a few instructions back)
     std::vector<Insn> again;
+    std::optional<FlowA64> flow;
+    if (a64)
+      flow.emplace(entry, byEnd, tableEdges);
     for (const Insn &j : deferred) {
       std::vector<Insn> chain{j};
       for (uint64_t at = j.addr; chain.size() < (a64 ? 24 : 12);) {
@@ -481,15 +601,17 @@ public:
         at = it->second.addr;
       }
       bool bounded = false;
-      std::vector<uint64_t> cases = jumpTable(j, chain, entry, k, &bounded);
+      std::vector<uint64_t> cases = jumpTable(j, chain, entry, k, &bounded, flow ? &*flow : nullptr);
       if (bounded || pass >= 2) {
         if (!bounded && cases.size() > 64) // no bound found: the first cases only
           cases.resize(64);
         if (cases.empty())
           w.unresolved = true;
-        for (uint64_t c : cases)
+        for (uint64_t c : cases) {
+          tableEdges.push_back({j.addr, c});
           if (!seen.count(c))
             work.push_back(c);
+        }
       } else {
         again.push_back(j);
       }
@@ -709,12 +831,15 @@ private:
   /// tables (jmp [table+reg*8]), relative ones (lea base; movsxd r,
   /// [base+idx*4]; add r, base; jmp r) and MSVC's image-relative ones
   /// (mov r32, [imagebase+idx*4+rva]; add r, imagebase; jmp r).
+  /// AArch64 only: `flow` finds a table address set outside `hist`; without
+  /// it `far` tells that one is.
   std::vector<uint64_t> jumpTable(const Insn &jmp, const std::vector<Insn> &hist, uint64_t entry,
-                                  const Known &k, bool *bounded) const {
+                                  const Known &k, bool *bounded, const FlowA64 *flow = nullptr,
+                                  bool *far = nullptr) const {
     *bounded = false;
     std::vector<uint64_t> out;
     if (a64)
-      return jumpTableA64(jmp, hist, entry, k, bounded);
+      return jumpTableA64(jmp, hist, entry, k, bounded, flow, far);
     // The table's size from the bounds check before it: cmp idx, N; ja
     // default (N + 1 entries) or jae (N entries).
     unsigned limit = 2048;
@@ -842,26 +967,11 @@ private:
   /// (ldrb/ldrh/ldrsw wO, [xTab, xI...]; adr xB, base; add xT, xB, xO(, sxtw)
   /// (, lsl #2)). The bound comes from "cmp xI, #N; b.hi/b.hs".
   std::vector<uint64_t> jumpTableA64(const Insn &jmp, const std::vector<Insn> &hist, uint64_t entry,
-                                     const Known &k, bool *bounded) const {
+                                     const Known &k, bool *bounded, const FlowA64 *flow,
+                                     bool *far) const {
     std::vector<uint64_t> out;
-    auto regs = [](StringRef t) { // operand registers/immediates, split at ", "
-      std::vector<std::string> v;
-      size_t sp = t.find(' ');
-      if (sp == StringRef::npos)
-        return v;
-      for (StringRef rest = t.substr(sp + 1); !rest.empty();) {
-        auto [a, b] = rest.split(", ");
-        a = a.trim(" []!");
-        v.push_back(a.str());
-        rest = b;
-      }
-      return v;
-    };
-    auto norm = [](std::string r) { // w8 -> x8
-      if (!r.empty() && r[0] == 'w')
-        r[0] = 'x';
-      return r;
-    };
+    auto regs = operandsA64;
+    auto norm = wideA64;
     std::vector<std::string> jo = regs(jmp.text);
     if (jo.empty())
       return out;
@@ -899,6 +1009,13 @@ private:
         v |= uint64_t(b[i]) << (8 * i);
       return v;
     };
+    auto beforeHist = [&](const std::string &reg) -> std::optional<uint64_t> {
+      if (flow)
+        return flow->valueBefore(hist.front().addr, reg);
+      if (far)
+        *far = true;
+      return std::nullopt;
+    };
     // address held by a register at the end of hist: adr, or adrp + add
     auto addrOf = [&](const std::string &reg, int before) -> std::optional<uint64_t> {
       for (int i = before - 1; i >= 0; --i) {
@@ -918,13 +1035,13 @@ private:
                   if (!p.empty() && norm(p[0]) == norm(o[1]))
                     return hist[j].mnemonic == "adrp" ? hist[j].memRef : std::nullopt;
                 }
-                return std::nullopt;
+                return beforeHist(norm(o[1]));
               }())
             return *hi + lo;
         }
         return std::nullopt;
       }
-      return std::nullopt;
+      return beforeHist(reg);
     };
     for (int i = int(hist.size()) - 2; i >= 0; --i) {
       std::vector<std::string> o = regs(hist[i].text);
