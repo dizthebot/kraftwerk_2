@@ -19,3 +19,8 @@
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x230078"}' | FileCheck %s --check-prefix=ONE
 # ONE: 0x210018  in sub_21000c  stores 8B -> sub_210040(0x210040)
 # ONE-NEXT: ; 1 stores, 1 of a code address
+#
+# function_info turns the dispatcher's blr (through the slot it reads) into
+# the candidate stored there: handler, from the first slot, not other.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x21002c"}' | FileCheck %s --check-prefix=BLR
+# BLR: indirect call 0x210038 -> candidates: sub_210040(0x210040)

@@ -1697,8 +1697,9 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
         if (in.memRef)
           add(*in.memRef, {a, owner, XrefKind::Data});
         if (!ops.empty() && !mn.starts_with("st") && !mn.starts_with("b") &&
+            !mn.starts_with("cb") && !mn.starts_with("tb") &&
             !mn.starts_with("cmp") && !mn.starts_with("tst"))
-          def(ops[0]); // the register was overwritten
+          def(ops[0]); // the register was overwritten (cbz/tbz read it)
         continue;
       }
       if (in.memRef)
@@ -1907,6 +1908,89 @@ std::vector<Xref> Session::xrefsTo(uint64_t addr) {
   buildXrefs();
   auto it = xrefs.find(addr);
   return it == xrefs.end() ? std::vector<Xref>{} : it->second;
+}
+
+std::vector<uint64_t> Session::indirectTargets(uint64_t callAddr) {
+  auto img = image();
+  if (img->arch() != BinaryImage::Arch::AArch64)
+    return {};
+  auto start = functionContaining(callAddr);
+  if (!start)
+    return {};
+  FunctionExtent ext = extentOf(*start);
+  if (!ext.instructions.count(callAddr))
+    return {};
+  // Linear scan to the call, tracking what each register holds: a page
+  // (adrp), a full address (add / adr), or a value loaded from a constant
+  // slot (ldr). The call's register, loaded from a slot, gives the slot;
+  // writesTo gives the candidate targets stored there.
+  std::map<std::string, uint64_t> pages, regAddr, regSlot;
+  auto num = [](llvm::StringRef x, uint64_t &v) {
+    x = x.trim().ltrim('#').rtrim(']');
+    return !x.getAsInteger(0, v);
+  };
+  for (uint64_t a : ext.instructions) {
+    if (a > callAddr)
+      break;
+    Insn in = disasm.decode(*img, a);
+    llvm::StringRef t = in.text, mn = t.split(' ').first;
+    llvm::SmallVector<llvm::StringRef, 4> ops;
+    t.split(' ').second.split(ops, ',');
+    for (llvm::StringRef &o : ops)
+      o = o.trim();
+    auto def = [&](llvm::StringRef r) {
+      pages.erase(r.str());
+      regAddr.erase(r.str());
+      regSlot.erase(r.str());
+    };
+    if (a == callAddr) {
+      if ((in.kind == Insn::Kind::IndirectCall || in.kind == Insn::Kind::IndirectJump) &&
+          !ops.empty())
+        if (auto it = regSlot.find(ops[0].str()); it != regSlot.end()) {
+          std::vector<uint64_t> out;
+          for (const StoreXref &x : writesTo(it->second))
+            if (x.value)
+              out.push_back(x.value);
+          llvm::sort(out);
+          out.erase(std::unique(out.begin(), out.end()), out.end());
+          return out;
+        }
+      return {};
+    }
+    uint64_t off;
+    if (mn == "adrp" && in.memRef && !ops.empty()) {
+      def(ops[0]);
+      pages[ops[0].str()] = *in.memRef;
+    } else if (mn == "adr" && in.target && !ops.empty()) {
+      uint64_t v = *in.target;
+      def(ops[0]);
+      regAddr[ops[0].str()] = v;
+    } else if (mn == "add" && ops.size() == 3) {
+      uint64_t base;
+      bool have = false;
+      if (auto it = pages.find(ops[1].str()); it != pages.end())
+        base = it->second, have = true;
+      def(ops[0]);
+      if (have && num(ops[2], off))
+        regAddr[ops[0].str()] = base + off;
+    } else if (mn.starts_with("ldr") && ops.size() >= 2 && ops[1].starts_with("[")) {
+      llvm::StringRef b = ops[1].drop_front().rtrim(']');
+      uint64_t base;
+      bool have = false;
+      if (auto it = regAddr.find(b.str()); it != regAddr.end())
+        base = it->second, have = true;
+      else if (auto it = pages.find(b.str()); it != pages.end())
+        base = it->second, have = true;
+      def(ops[0]);
+      if (have)
+        regSlot[ops[0].str()] = base + (ops.size() >= 3 && num(ops[2], off) ? off : 0);
+    } else if (!ops.empty() && !mn.starts_with("st") && !mn.starts_with("b") &&
+               !mn.starts_with("cb") && !mn.starts_with("tb") &&
+               !mn.starts_with("cmp") && !mn.starts_with("tst")) {
+      def(ops[0]); // cbz/tbz etc. read ops[0], they do not write it
+    }
+  }
+  return {};
 }
 
 std::vector<StoreXref> Session::writesTo(uint64_t addr, uint64_t size) {

@@ -865,6 +865,21 @@ std::vector<Tool> makeTools() {
                    if (x.kind == XrefKind::Call && n++ < 30)
                      os << " " << hex(x.from) << " in " << ctx.session.xrefPlace(x);
                  os << "\n";
+                 // Indirect calls/jumps whose pointer comes from a constant
+                 // slot: the candidate targets stored there (writes_to).
+                 for (uint64_t ca : ext.instructions) {
+                   Insn in = ctx.session.disassembler().decode(*img, ca);
+                   if (in.kind != Insn::Kind::IndirectCall && in.kind != Insn::Kind::IndirectJump)
+                     continue;
+                   auto cands = ctx.session.indirectTargets(ca);
+                   if (cands.empty())
+                     continue;
+                   os << "indirect " << (in.kind == Insn::Kind::IndirectCall ? "call" : "jump")
+                      << " " << hex(ca) << " -> candidates:";
+                   for (uint64_t c : cands)
+                     os << " " << ctx.session.displayName(c) << "(" << hex(c) << ")";
+                   os << "\n";
+                 }
                  for (auto &[ca, text] : ctx.session.comments())
                    if (ext.instructions.count(ca))
                      os << "comment " << hex(ca) << ": " << text << "\n";
