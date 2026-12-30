@@ -70,13 +70,21 @@ struct Xref {
   bool table = false;     // the jump of a jump table, to one of its cases
 };
 
-/// A store to a statically-known address: the dual of an xref, for finding
-/// what a callback / ops-pointer slot (filled at run time) is written with.
+/// A store to a statically-known address or into a table at one: the dual of
+/// an xref, for finding what a callback / ops-pointer slot (filled at run
+/// time) is written with.
 struct StoreXref {
   uint64_t from = 0;      // the store instruction
   uint64_t function = 0;  // function containing it
-  uint64_t value = 0;     // a code address the store writes, or 0 if not one
+  std::vector<uint64_t> values; // the code addresses it may write; empty: none known
   unsigned width = 0;     // bytes stored
+  bool indexed = false;   // to an unknown element of the table at the address
+};
+
+/// A function an indirect call may reach (Session::indirectTargets).
+struct IndirectTarget {
+  uint64_t addr = 0;
+  bool indexed = false; // the call or the store goes to a table's unknown element
 };
 
 class Session {
@@ -474,10 +482,11 @@ public:
   /// callback / ops-pointer slot, and the code address written when known.
   std::vector<StoreXref> writesTo(uint64_t addr, uint64_t size = 1);
   /// The function's indirect calls and jumps whose register is loaded from a
-  /// constant slot (the same on every path there), each with the code
-  /// addresses stored to that slot (writesTo). Without those that have none.
-  /// AArch64 only.
-  std::map<uint64_t, std::vector<uint64_t>> indirectTargets(const FunctionExtent &ext);
+  /// constant slot or a table at a constant address (the same on every path
+  /// there), each with the code addresses stored to that slot or table
+  /// (writesTo of the same address). Without those that have none. AArch64
+  /// only.
+  std::map<uint64_t, std::vector<IndirectTarget>> indirectTargets(const FunctionExtent &ext);
   /// All indexed xref target addresses and their xrefs.
   std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
   std::vector<StringRefInfo> strings(); // printable runs of >= 5 chars

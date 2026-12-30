@@ -1,0 +1,59 @@
+# Handlers stored into, and called through, an element of a table at an
+# index known only at run time: writes_to lists the store at the table's
+# start, function_info names its values as candidates, both marked [indexed].
+# A store may write one of up to four addresses. The tables are two, recs,
+# five, param, text and step, 0x100 apart from 0x231000; the handlers are at
+# 0x210b00 and 0x210b10.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/ops-indexed.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{}' > /dev/null
+#
+# Either of two addresses, chosen by a branch, into an array of pointers.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231000","size":256}' | FileCheck %s --check-prefix=TWO
+# TWO: 0x210118  in sub_210100  stores 8B -> sub_210b00(0x210b00) or sub_210b10(0x210b10) [indexed]
+# TWO-NEXT: ; 1 stores, 1 of a code address
+#
+# The same by csel, into a field at 16 of an array of structs.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231100","size":256}' | FileCheck %s --check-prefix=FIELD
+# FIELD: 0x210220  in sub_210200  stores 8B -> sub_210b00(0x210b00) or sub_210b10(0x210b10) [indexed]
+# FIELD-NEXT: ; 1 stores, 1 of a code address
+#
+# One of five addresses is more than is followed.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231200","size":256}' | FileCheck %s --check-prefix=FIVE
+# FIVE: 0x210328  in sub_210300  stores 8B{{$}}
+# FIVE-NEXT: ; 1 stores, 0 of a code address
+#
+# A parameter on one path: the value is not known.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231300","size":256}' | FileCheck %s --check-prefix=PARAM
+# PARAM: 0x210410  in sub_210400  stores 8B [indexed]
+# PARAM-NEXT: ; 1 stores, 0 of a code address
+#
+# The address of a string kept in the code is not a code address.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231400","size":256}' | FileCheck %s --check-prefix=TEXT
+# TEXT: 0x210508  in sub_210500  stores 8B{{$}}
+# TEXT-NEXT: ; 1 stores, 0 of a code address
+#
+# An address stepped in a loop is no known slot.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231500","size":256}' | FileCheck %s --check-prefix=STEP
+# STEP: ; 0 stores, 0 of a code address
+#
+# A call through an element of the array.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210700"}' | FileCheck %s --check-prefix=CTWO
+# CTWO: function sub_210700 at
+# CTWO: indirect jump 0x21070c -> candidates: sub_210b00(0x210b00) [indexed] sub_210b10(0x210b10) [indexed]{{$}}
+#
+# Through the same field of the structs.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210800"}' | FileCheck %s --check-prefix=CFIELD
+# CFIELD: function sub_210800 at
+# CFIELD: indirect jump 0x210814 -> candidates: sub_210b00(0x210b00) [indexed] sub_210b10(0x210b10) [indexed]{{$}}
+#
+# Through another field: nothing stores there.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210900"}' | FileCheck %s --check-prefix=COTHER
+# COTHER: function sub_210900 at
+# COTHER-NOT: candidates
+#
+# Through the first element, which the indexed store may be.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210a00"}' | FileCheck %s --check-prefix=CFIRST
+# CFIRST: function sub_210a00 at
+# CFIRST: indirect jump 0x210a08 -> candidates: sub_210b00(0x210b00) [indexed] sub_210b10(0x210b10) [indexed]{{$}}

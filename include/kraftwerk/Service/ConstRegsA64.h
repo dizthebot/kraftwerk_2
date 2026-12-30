@@ -2,8 +2,8 @@
 //
 // Which registers hold a known address, or the value of a memory slot at a
 // known address, before each instruction of one AArch64 function. A forward
-// data flow: a value is known only when it is the same on every path from
-// the entry that the function's extent has.
+// data flow: a value is known only when it is known on every path from the
+// entry that the function's extent has (one address, or one of a few).
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,9 +24,27 @@ class ConstRegsA64 {
 public:
   struct Value {
     enum class Kind : uint8_t { Unknown, Address, Loaded };
+    static constexpr unsigned MaxAddresses = 4;
     Kind kind = Kind::Unknown;
-    uint64_t at = 0; // the address, or the slot the 8 bytes were loaded from
-    bool operator==(const Value &o) const { return kind == o.kind && at == o.at; }
+    /// `at[0]` plus something unknown: an element of a table there.
+    bool indexed = false;
+    uint8_t n = 0;
+    /// The address, or the slot the 8 bytes were loaded from. An address
+    /// (not indexed) may be one of up to four, ascending.
+    std::array<uint64_t, MaxAddresses> at{};
+    static Value of(Kind k, uint64_t a, bool indexed = false) { return {k, indexed, 1, {a}}; }
+    bool operator==(const Value &o) const {
+      return kind == o.kind && indexed == o.indexed && n == o.n && at == o.at;
+    }
+    /// Exactly one address, or one table.
+    bool single(Kind k) const { return kind == k && n == 1; }
+    /// Either of the two: unknown when they do not go together.
+    static Value either(const Value &a, const Value &b);
+  };
+  /// Where a load or store goes; indexed: an element of the table at `at`.
+  struct Access {
+    uint64_t at = 0;
+    bool indexed = false;
   };
   /// x0 .. x30
   struct State {
@@ -41,9 +59,9 @@ public:
   static void run(const std::vector<Insn> &insns, const FunctionExtent &ext,
                   llvm::function_ref<void(const Insn &, const State &before)> visit);
 
-  /// The address a load or store accesses, when it is a constant; nothing
-  /// for an index register.
-  static std::optional<uint64_t> accessed(const Insn &in, const State &s);
+  /// What a load or store accesses, when its address is a constant or a
+  /// constant and an index.
+  static std::optional<Access> accessed(const Insn &in, const State &s);
 };
 
 } // namespace kraftwerk::service

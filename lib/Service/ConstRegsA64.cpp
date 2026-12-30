@@ -71,21 +71,48 @@ void clobber(const Insn &in, llvm::ArrayRef<StringRef> ops, State &s) {
     kill(ops[1]);
 }
 
+/// `v` moved by `imm`.
+Value plus(Value v, uint64_t imm) {
+  for (unsigned i = 0; i < v.n; ++i)
+    v.at[i] += imm;
+  llvm::sort(v.at.begin(), v.at.begin() + v.n); // (in case one wrapped)
+  return v;
+}
+
+/// The table `v` + an unknown index is in.
+Value tableOf(const Value &v) {
+  return v.single(Value::Kind::Address) ? Value::of(Value::Kind::Address, v.at[0], true) : Value{};
+}
+
+/// `a` + `b`, both registers: a table when one is an address and the other
+/// is not known (`extended`: b is shifted or extended, so not the address).
+Value sum(const Value &a, const Value &b, bool extended) {
+  if (a.kind == Value::Kind::Address)
+    return b.kind == Value::Kind::Address ? Value{} : tableOf(a);
+  return extended ? Value{} : tableOf(b);
+}
+
 void step(const Insn &in, State &s) {
   auto ops = operands(in);
   StringRef mn = in.mnemonic;
   Value v;
+  int64_t imm;
   if ((mn == "adr" || mn == "adrp") && (in.memRef || in.target)) {
-    v = {Value::Kind::Address, in.memRef ? *in.memRef : *in.target};
+    v = Value::of(Value::Kind::Address, in.memRef ? *in.memRef : *in.target);
   } else if (mn == "mov" && ops.size() == 2) {
     v = s.get(ops[1]);
-  } else if (mn == "add" && ops.size() == 3) {
-    int64_t imm;
-    if (Value b = s.get(ops[1]); b.kind == Value::Kind::Address && isImm(ops[2], imm))
-      v = {Value::Kind::Address, b.at + uint64_t(imm)};
+  } else if (mn == "add" && ops.size() >= 3) {
+    if (!isImm(ops[2], imm))
+      v = sum(s.get(ops[1]), s.get(ops[2]), ops.size() > 3);
+    else if (Value b = s.get(ops[1]); b.kind == Value::Kind::Address && (ops.size() == 3 || ops[3] == "lsl #12"))
+      v = plus(b, uint64_t(imm) << (ops.size() == 3 ? 0 : 12));
+  } else if ((mn == "madd" || mn == "umaddl" || mn == "smaddl") && ops.size() == 4) {
+    v = tableOf(s.get(ops[3])); // an element of an array of structs
+  } else if (mn == "csel" && ops.size() == 4) {
+    v = Value::either(s.get(ops[1]), s.get(ops[2]));
   } else if (mn == "ldr" && ops.size() >= 2) {
     if (auto slot = ConstRegsA64::accessed(in, s))
-      v = {Value::Kind::Loaded, *slot};
+      v = Value::of(Value::Kind::Loaded, slot->at, slot->indexed);
   }
   clobber(in, ops, s);
   if (v.kind != Value::Kind::Unknown)
@@ -100,7 +127,23 @@ Value State::get(StringRef reg) const {
   return n < 0 ? Value{} : regs[n];
 }
 
-std::optional<uint64_t> ConstRegsA64::accessed(const Insn &in, const State &s) {
+Value Value::either(const Value &a, const Value &b) {
+  if (a == b)
+    return a;
+  if (a.kind != Kind::Address || b.kind != Kind::Address || a.indexed || b.indexed)
+    return {};
+  llvm::SmallVector<uint64_t, 2 * MaxAddresses> all(a.at.begin(), a.at.begin() + a.n);
+  all.append(b.at.begin(), b.at.begin() + b.n);
+  llvm::sort(all);
+  all.erase(std::unique(all.begin(), all.end()), all.end());
+  if (all.size() > MaxAddresses)
+    return {}; // (also ends a loop that steps an address)
+  Value v{Kind::Address, false, uint8_t(all.size()), {}};
+  llvm::copy(all, v.at.begin());
+  return v;
+}
+
+std::optional<ConstRegsA64::Access> ConstRegsA64::accessed(const Insn &in, const State &s) {
   StringRef t = in.text;
   size_t lb = t.find('['), rb = t.find(']');
   if (lb == StringRef::npos || rb == StringRef::npos || rb < lb)
@@ -109,9 +152,13 @@ std::optional<uint64_t> ConstRegsA64::accessed(const Insn &in, const State &s) {
   auto [base, off] = t.slice(lb + 1, rb).split(',');
   Value b = s.get(base.trim());
   int64_t imm = 0;
-  if (b.kind != Value::Kind::Address || (!off.empty() && !isImm(off.trim(), imm)))
+  if (!off.empty() && !isImm(off.trim(), imm)) { // an index register
+    auto [index, extend] = off.split(',');
+    b = sum(b, s.get(index.trim()), !extend.empty());
+  }
+  if (!b.single(Value::Kind::Address))
     return std::nullopt;
-  return b.at + uint64_t(imm);
+  return Access{b.at[0] + uint64_t(imm), b.indexed};
 }
 
 void ConstRegsA64::run(const std::vector<Insn> &insns, const FunctionExtent &ext,
@@ -148,8 +195,9 @@ void ConstRegsA64::run(const std::vector<Insn> &insns, const FunctionExtent &ext
     bool changed = fresh;
     if (!fresh)
       for (size_t r = 0; r < given.regs.size(); ++r)
-        if (Value &v = it->second.regs[r]; v.kind != Value::Kind::Unknown && !(v == given.regs[r]))
-          v = {}, changed = true;
+        if (Value &v = it->second.regs[r]; v.kind != Value::Kind::Unknown)
+          if (Value both = Value::either(v, given.regs[r]); !(both == v))
+            v = both, changed = true;
     if (changed)
       work.insert(to);
   };

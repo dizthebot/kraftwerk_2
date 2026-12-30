@@ -4261,13 +4261,19 @@ void addRoutes(httplib::Server &svr) {
       if (auto v = parseAddr(req.get_param_value("size")); v && *v)
         size = *v;
     json::Array arr;
-    for (const service::StoreXref &x : s->writesTo(*addr, size))
+    for (const service::StoreXref &x : s->writesTo(*addr, size)) {
+      json::Array values; // all it may write; "value" is the first
+      for (uint64_t v : x.values)
+        values.push_back(json::Object{{"addr", hex(v)}, {"name", s->displayName(v)}});
       arr.push_back(json::Object{{"from", hex(x.from)},
                                  {"function", hex(x.function)},
                                  {"functionName", s->displayName(x.function)},
-                                 {"value", x.value ? hex(x.value) : ""},
-                                 {"valueName", x.value ? s->displayName(x.value) : ""},
+                                 {"value", x.values.empty() ? "" : hex(x.values[0])},
+                                 {"valueName", x.values.empty() ? "" : s->displayName(x.values[0])},
+                                 {"values", std::move(values)},
+                                 {"indexed", x.indexed},
                                  {"width", int64_t(x.width)}});
+    }
     sendJson(res, std::move(arr));
   });
 

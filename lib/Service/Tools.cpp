@@ -866,13 +866,15 @@ std::vector<Tool> makeTools() {
                      os << " " << hex(x.from) << " in " << ctx.session.xrefPlace(x);
                  os << "\n";
                  // Indirect calls/jumps whose pointer comes from a constant
-                 // slot: the candidate targets stored there (writes_to).
+                 // slot or table: the candidate targets stored there
+                 // (writes_to).
                  for (auto &[ca, cands] : ctx.session.indirectTargets(ext)) {
                    Insn in = ctx.session.disassembler().decode(*img, ca);
                    os << "indirect " << (in.kind == Insn::Kind::IndirectCall ? "call" : "jump")
                       << " " << hex(ca) << " -> candidates:";
-                   for (uint64_t c : cands)
-                     os << " " << ctx.session.displayName(c) << "(" << hex(c) << ")";
+                   for (const IndirectTarget &c : cands)
+                     os << " " << ctx.session.displayName(c.addr) << "(" << hex(c.addr) << ")"
+                        << (c.indexed ? " [indexed]" : "");
                    os << "\n";
                  }
                  for (auto &[ca, text] : ctx.session.comments())
@@ -1095,7 +1097,10 @@ std::vector<Tool> makeTools() {
                "pointer whose slot is filled at run time (BSS, zero in the "
                "file): it finds the registration site and the candidate "
                "target. `size` makes it a range [addr, addr+size), to cover a "
-               "whole ops table (default 1). AArch64 only for now.",
+               "whole ops table (default 1). `[indexed]` marks a store to an "
+               "unknown element of the table at an address: it is listed at "
+               "the table's first element only, so ask for the table's start. "
+               "A store may write one of several addresses. AArch64 only.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"size", prop("integer", "range in bytes from addr; default 1")}},
                       {"addr"}),
@@ -1112,10 +1117,12 @@ std::vector<Tool> makeTools() {
                  for (const StoreXref &x : ws) {
                    os << hex(x.from) << "  in " << ctx.session.displayName(x.function)
                       << "  stores " << x.width << "B";
-                   if (x.value) {
-                     os << " -> " << ctx.session.displayName(x.value) << "(" << hex(x.value) << ")";
-                     ++candidates;
-                   }
+                   for (size_t i = 0; i < x.values.size(); ++i)
+                     os << (i ? " or " : " -> ") << ctx.session.displayName(x.values[i]) << "("
+                        << hex(x.values[i]) << ")";
+                   candidates += !x.values.empty();
+                   if (x.indexed)
+                     os << " [indexed]";
                    os << "\n";
                  }
                  os << "; " << ws.size() << " stores, " << candidates

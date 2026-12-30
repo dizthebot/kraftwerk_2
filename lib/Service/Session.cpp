@@ -1617,7 +1617,7 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
     insns.reserve(code.size());
     for (uint64_t a : code)
       insns.push_back(disasm.decode(*img, a));
-    // Stores to a constant slot, and whether they store a code address (a
+    // Stores to a constant slot or into a table at one, and whether they store a code address (a
     // registered callback). Here every path has to agree (ConstRegsA64): a
     // wrong slot would name a wrong target for a call through it.
     if (a64)
@@ -1629,12 +1629,14 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
         if (!slot)
           return;
         llvm::StringRef src = llvm::StringRef(in.text).split(' ').second.split(',').first.trim();
-        uint64_t val = 0;
-        if (auto v = st.get(src); mn == "str" && v.kind == ConstRegsA64::Value::Kind::Address &&
-                                  img->isExecutable(v.at))
-          val = v.at;
+        std::vector<uint64_t> values;
+        if (auto v = st.get(src); mn == "str" && v.kind == ConstRegsA64::Value::Kind::Address && !v.indexed)
+          for (unsigned i = 0; i < v.n; ++i)
+            if (v.at[i] % 4 == 0 && img->isExecutable(v.at[i]))
+              values.push_back(v.at[i]);
         unsigned width = mn == "strb" ? 1 : mn == "strh" ? 2 : src.starts_with("w") ? 4 : 8;
-        sdst[*slot].push_back({in.addr, ext.instructions.count(in.addr) ? f.addr : 0, val, width});
+        sdst[slot->at].push_back({in.addr, ext.instructions.count(in.addr) ? f.addr : 0, std::move(values),
+                                  width, slot->indexed});
       });
     for (const Insn &in : insns) {
       const uint64_t a = in.addr;
@@ -1721,6 +1723,18 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
         add(*in.absRef, {a, owner, XrefKind::Data});
     }
   }
+}
+
+/// By address, each store once: the one that knows its function, then the
+/// one that knows what it writes.
+static void sortStores(std::vector<StoreXref> &v) {
+  llvm::sort(v, [](const StoreXref &x, const StoreXref &y) {
+    return std::make_tuple(x.from, x.function == 0, x.values.empty()) <
+           std::make_tuple(y.from, y.function == 0, y.values.empty());
+  });
+  v.erase(std::unique(v.begin(), v.end(),
+                      [](const StoreXref &x, const StoreXref &y) { return x.from == y.from; }),
+          v.end());
 }
 
 void Session::sortXrefs(std::vector<Xref> &v) {
@@ -1822,15 +1836,8 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
     // One store is reached by every walk that runs over it: keep it once,
     // crediting the function whose own code it is (nonzero), with a value if
     // any walk resolved one.
-    for (auto &[slot, v] : *storesOut) {
-      llvm::sort(v, [](const StoreXref &x, const StoreXref &y) {
-        return std::make_tuple(x.from, x.function == 0, x.value == 0) <
-               std::make_tuple(y.from, y.function == 0, y.value == 0);
-      });
-      v.erase(std::unique(v.begin(), v.end(),
-                          [](const StoreXref &x, const StoreXref &y) { return x.from == y.from; }),
-              v.end());
-    }
+    for (auto &[slot, v] : *storesOut)
+      sortStores(v);
   }
   // Pointers in data (aligned, pointer-sized) to a string or a function
   // start, in chunks of 1 MiB per thread.
@@ -1923,8 +1930,8 @@ std::vector<Xref> Session::xrefsTo(uint64_t addr) {
   return it == xrefs.end() ? std::vector<Xref>{} : it->second;
 }
 
-std::map<uint64_t, std::vector<uint64_t>> Session::indirectTargets(const FunctionExtent &ext) {
-  std::map<uint64_t, std::vector<uint64_t>> out;
+std::map<uint64_t, std::vector<IndirectTarget>> Session::indirectTargets(const FunctionExtent &ext) {
+  std::map<uint64_t, std::vector<IndirectTarget>> out;
   auto img = image();
   if (img->arch() != BinaryImage::Arch::AArch64)
     return out;
@@ -1937,21 +1944,24 @@ std::map<uint64_t, std::vector<uint64_t>> Session::indirectTargets(const Functio
   }
   if (!any)
     return out;
-  std::map<uint64_t, uint64_t> slots; // call -> the slot its register is loaded from
+  std::map<uint64_t, ConstRegsA64::Access> slots; // call -> what its register is loaded from
   ConstRegsA64::run(insns, ext, [&](const Insn &in, const ConstRegsA64::State &st) {
     if (in.kind != Insn::Kind::IndirectCall && in.kind != Insn::Kind::IndirectJump)
       return;
     auto v = st.get(llvm::StringRef(in.text).split(' ').second.split(',').first.trim());
     if (v.kind == ConstRegsA64::Value::Kind::Loaded)
-      slots[in.addr] = v.at;
+      slots[in.addr] = {v.at[0], v.indexed};
   });
   for (auto &[call, slot] : slots) {
-    std::set<uint64_t> values;
-    for (const StoreXref &x : writesTo(slot))
-      if (x.value)
-        values.insert(x.value);
-    if (!values.empty())
-      out[call].assign(values.begin(), values.end());
+    std::map<uint64_t, bool> targets; // -> only through an unknown element
+    for (const StoreXref &x : writesTo(slot.at))
+      for (uint64_t v : x.values) {
+        const bool indexed = slot.indexed || x.indexed;
+        auto [it, fresh] = targets.try_emplace(v, indexed);
+        it->second &= indexed;
+      }
+    for (auto &[v, indexed] : targets)
+      out[call].push_back({v, indexed});
   }
   return out;
 }
@@ -1963,7 +1973,16 @@ std::vector<StoreXref> Session::writesTo(uint64_t addr, uint64_t size) {
   for (auto it = stores.lower_bound(addr);
        it != stores.end() && it->first < addr + std::max<uint64_t>(size, 1); ++it)
     out.insert(out.end(), it->second.begin(), it->second.end());
-  llvm::sort(out, [](const StoreXref &x, const StoreXref &y) { return x.from < y.from; });
+  sortStores(out);
+  // Firmware keeps its strings with the code: one is no code address.
+  for (StoreXref &x : out)
+    llvm::erase_if(x.values, [&](uint64_t v) {
+      auto s = llvm::partition_point(strs, [&](const StringRefInfo &r) { return r.addr + r.size() <= v; });
+      if (s == strs.end() || s->addr > v)
+        return false;
+      auto f = llvm::partition_point(funcs, [&](const FunctionInfo &r) { return r.addr < v; });
+      return f == funcs.end() || f->addr != v;
+    });
   return out;
 }
 

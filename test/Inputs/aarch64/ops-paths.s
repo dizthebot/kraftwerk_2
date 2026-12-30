@@ -1,5 +1,6 @@
 // Calls through a slot of an ops table where a scan in address order gets
-// the register wrong: only d_agree, d_post and d_saved read a known slot.
+// the register wrong: only d_agree, d_post and d_saved read a known slot,
+// and d_index an element of the table.
         .text
         .globl _start
 _start: bl      init
@@ -78,7 +79,7 @@ s_bad:  adrp    x0, ops         // not stores to ops: x0 is the call's result,
         add     x19, x19, :lo12:other
         bl      handler
         str     x19, [x0]
-        adrp    x2, ops         // and an index register's slot is unknown
+        adrp    x2, ops         // and here only the table is known
         add     x2, x2, :lo12:ops
         str     x19, [x2, x1, lsl #3]
         ret
