@@ -473,11 +473,11 @@ public:
   /// Stores to a statically-known address in [addr, addr+size): who writes a
   /// callback / ops-pointer slot, and the code address written when known.
   std::vector<StoreXref> writesTo(uint64_t addr, uint64_t size = 1);
-  /// Candidate targets of an indirect call/jump whose register is loaded from
-  /// a constant slot: the code addresses stored there (writesTo). Empty when
-  /// the register's slot is not a constant, or nothing stores a code address.
+  /// The function's indirect calls and jumps whose register is loaded from a
+  /// constant slot (the same on every path there), each with the code
+  /// addresses stored to that slot (writesTo). Without those that have none.
   /// AArch64 only.
-  std::vector<uint64_t> indirectTargets(uint64_t callAddr);
+  std::map<uint64_t, std::vector<uint64_t>> indirectTargets(const FunctionExtent &ext);
   /// All indexed xref target addresses and their xrefs.
   std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
   std::vector<StringRefInfo> strings(); // printable runs of >= 5 chars

@@ -66,6 +66,7 @@ add_mlir_library(KraftwerkService
   Prototypes.cpp
   ReturnPair.cpp
   CallSites.cpp
+  ConstRegsA64.cpp
   PseudoC.cpp
   SelfContainedC.cpp
   CDecl.cpp

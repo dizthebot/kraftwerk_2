@@ -1,0 +1,55 @@
+# A call through an ops-table slot names a candidate only when its register
+# holds the same slot on every path there, and writes_to lists a store only
+# when its address is such a constant (ConstRegsA64). A scan in address order
+# gave a target for each of these, most of them wrong. ops is at 0x231000,
+# handler (its first slot) at 0x210b00, other (its second) at 0x210c00.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/ops-paths.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{}' > /dev/null
+#
+# Not the stores of 0x210a00: its x0 is a call's result, its x2 is indexed.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x231000","size":64}' | FileCheck %s --check-prefix=STORES
+# STORES: 0x210110  in sub_210100  stores 8B -> sub_210b00(0x210b00)
+# STORES-NEXT: 0x21011c  in sub_210100  stores 8B -> sub_210c00(0x210c00)
+# STORES-NEXT: ; 2 stores, 2 of a code address
+#
+# A parameter on one path, the slot on the other.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210200"}' | FileCheck %s --check-prefix=BRANCH
+# BRANCH: function sub_210200 at
+# BRANCH-NOT: candidates
+#
+# A call overwrites x9.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=CALL
+# CALL: function sub_210300 at
+# CALL-NOT: candidates
+#
+# Ldp writes its second register too.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210400"}' | FileCheck %s --check-prefix=PAIR
+# PAIR: function sub_210400 at
+# PAIR-NOT: candidates
+#
+# Writing w9 writes x9.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210500"}' | FileCheck %s --check-prefix=WORD
+# WORD: function sub_210500 at
+# WORD-NOT: candidates
+#
+# The slot depends on an index register.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210600"}' | FileCheck %s --check-prefix=INDEX
+# INDEX: function sub_210600 at
+# INDEX-NOT: candidates
+#
+# The same slot on both paths.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210700"}' | FileCheck %s --check-prefix=AGREE
+# AGREE: function sub_210700 at
+# AGREE: indirect jump 0x210714 -> candidates: sub_210b00(0x210b00){{$}}
+#
+# Post-indexed: the access is at ops, not ops+8.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210800"}' | FileCheck %s --check-prefix=POST
+# POST: function sub_210800 at
+# POST: indirect jump 0x21080c -> candidates: sub_210b00(0x210b00){{$}}
+#
+# X19 survives a call.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210900"}' | FileCheck %s --check-prefix=SAVED
+# SAVED: function sub_210900 at
+# SAVED: indirect jump 0x21090c -> candidates: sub_210b00(0x210b00){{$}}

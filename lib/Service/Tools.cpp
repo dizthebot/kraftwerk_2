@@ -867,13 +867,8 @@ std::vector<Tool> makeTools() {
                  os << "\n";
                  // Indirect calls/jumps whose pointer comes from a constant
                  // slot: the candidate targets stored there (writes_to).
-                 for (uint64_t ca : ext.instructions) {
+                 for (auto &[ca, cands] : ctx.session.indirectTargets(ext)) {
                    Insn in = ctx.session.disassembler().decode(*img, ca);
-                   if (in.kind != Insn::Kind::IndirectCall && in.kind != Insn::Kind::IndirectJump)
-                     continue;
-                   auto cands = ctx.session.indirectTargets(ca);
-                   if (cands.empty())
-                     continue;
                    os << "indirect " << (in.kind == Insn::Kind::IndirectCall ? "call" : "jump")
                       << " " << hex(ca) << " -> candidates:";
                    for (uint64_t c : cands)
