@@ -70,6 +70,15 @@ struct Xref {
   bool table = false;     // the jump of a jump table, to one of its cases
 };
 
+/// A store to a statically-known address: the dual of an xref, for finding
+/// what a callback / ops-pointer slot (filled at run time) is written with.
+struct StoreXref {
+  uint64_t from = 0;      // the store instruction
+  uint64_t function = 0;  // function containing it
+  uint64_t value = 0;     // a code address the store writes, or 0 if not one
+  unsigned width = 0;     // bytes stored
+};
+
 class Session {
 public:
   static llvm::Expected<std::unique_ptr<Session>> open(const std::string &path);
@@ -461,6 +470,9 @@ public:
   /// discovery found them (without it: at a function right behind a call).
   FunctionExtent extentOf(uint64_t start, unsigned maxInstructions = 20000);
   std::vector<Xref> xrefsTo(uint64_t addr);
+  /// Stores to a statically-known address in [addr, addr+size): who writes a
+  /// callback / ops-pointer slot, and the code address written when known.
+  std::vector<StoreXref> writesTo(uint64_t addr, uint64_t size = 1);
   /// All indexed xref target addresses and their xrefs.
   std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
   std::vector<StringRefInfo> strings(); // printable runs of >= 5 chars
@@ -551,14 +563,18 @@ private:
   std::shared_ptr<const service::RttiInfo> rttiFor(bool wait) const;
   std::vector<FunctionInfo> funcs;
   std::map<uint64_t, std::vector<Xref>> xrefs;
+  std::map<uint64_t, std::vector<StoreXref>> stores; // slot -> stores to it
   void addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_t> *touched,
-                  std::map<uint64_t, std::vector<Xref>> *into = nullptr);
+                  std::map<uint64_t, std::vector<Xref>> *into = nullptr,
+                  std::map<uint64_t, std::vector<StoreXref>> *storesInto = nullptr);
   /// The cross references of `fs`, computed in parallel without locks.
   /// Also pointers in data to `strings` (sorted: start, end) and to the
   /// functions' starts: kind Data, `function` 0 (string tables, vtables,
   /// callback tables). On AArch64 also from code outside of known functions.
+  /// Fills `storesOut` (slot -> stores) when given.
   std::map<uint64_t, std::vector<Xref>> computeXrefs(const std::vector<FunctionInfo> &fs, const Walks &w,
-                                                     const std::vector<std::pair<uint64_t, uint64_t>> &strings);
+                                                     const std::vector<std::pair<uint64_t, uint64_t>> &strings,
+                                                     std::map<uint64_t, std::vector<StoreXref>> *storesOut = nullptr);
 
 public:
   /// Builds the cross-reference index; the function walks run without the

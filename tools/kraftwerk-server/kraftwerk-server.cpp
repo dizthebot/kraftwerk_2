@@ -4249,6 +4249,28 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(arr));
   });
 
+  // Stores to a statically-known slot (the dual of xrefs): who writes a
+  // callback / ops pointer, and the code address written when known.
+  svr.Get("/api/writes", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto addr = parseAddr(req.get_param_value("addr"));
+    if (!addr)
+      return sendError(res, "bad addr");
+    uint64_t size = 1;
+    if (req.has_param("size"))
+      if (auto v = parseAddr(req.get_param_value("size")); v && *v)
+        size = *v;
+    json::Array arr;
+    for (const service::StoreXref &x : s->writesTo(*addr, size))
+      arr.push_back(json::Object{{"from", hex(x.from)},
+                                 {"function", hex(x.function)},
+                                 {"functionName", s->displayName(x.function)},
+                                 {"value", x.value ? hex(x.value) : ""},
+                                 {"valueName", x.value ? s->displayName(x.value) : ""},
+                                 {"width", int64_t(x.width)}});
+    sendJson(res, std::move(arr));
+  });
+
   // Imports with their prototypes (platform headers or C++ mangling) and
   // how often the code refers to their slot.
   svr.Get("/api/imports", [](const httplib::Request &, httplib::Response &res) {

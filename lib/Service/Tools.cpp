@@ -1078,6 +1078,41 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"writes_to",
+               "Instructions that store to a statically-known address, with "
+               "the code address written when the stored register holds one "
+               "(a function). The dual of xrefs_to, for a callback / ops "
+               "pointer whose slot is filled at run time (BSS, zero in the "
+               "file): it finds the registration site and the candidate "
+               "target. `size` makes it a range [addr, addr+size), to cover a "
+               "whole ops table (default 1). AArch64 only for now.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"size", prop("integer", "range in bytes from addr; default 1")}},
+                      {"addr"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 uint64_t addr = argAddr(ctx, a, "addr");
+                 uint64_t size = 1;
+                 if (const json::Value *v = a.get("size"))
+                   if (auto n = v->getAsInteger())
+                     size = *n > 0 ? uint64_t(*n) : 1;
+                 auto ws = ctx.session.writesTo(addr, size);
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 unsigned candidates = 0;
+                 for (const StoreXref &x : ws) {
+                   os << hex(x.from) << "  in " << ctx.session.displayName(x.function)
+                      << "  stores " << x.width << "B";
+                   if (x.value) {
+                     os << " -> " << ctx.session.displayName(x.value) << "(" << hex(x.value) << ")";
+                     ++candidates;
+                   }
+                   os << "\n";
+                 }
+                 os << "; " << ws.size() << " stores, " << candidates
+                    << " of a code address\n";
+                 return out;
+               }});
+
   t.push_back({"search_strings",
                "Search printable strings (ASCII and UTF-16) in the image by "
                "regular expression. The dialect is LLVM's (POSIX extended): "

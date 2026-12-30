@@ -1,0 +1,21 @@
+# writes_to is the dual of xrefs_to: for a callback / ops-pointer slot that
+# is filled at run time (here an array in .bss, zero in the file), it finds
+# the instruction that stores into it and names the code address written.
+# A dispatcher's `blr` through such a slot gets no static target; the store
+# does (KRAFTWERK-FEEDBACK item P1). ops is 8-byte aligned in .bss at
+# 0x230078, handler at 0x210040, other at 0x210048.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/ops-table.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{}' > /dev/null
+#
+# The slot itself is empty: a read of it, or xrefs_to, offers no target.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x230078","size":16}' | FileCheck %s
+# CHECK: 0x210018  in sub_21000c  stores 8B -> sub_210040(0x210040)
+# CHECK-NEXT: 0x210024  in sub_21000c  stores 8B -> sub_210048(0x210048)
+# CHECK-NEXT: ; 2 stores, 2 of a code address
+#
+# The first slot alone (default size 1): one store, one candidate.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x230078"}' | FileCheck %s --check-prefix=ONE
+# ONE: 0x210018  in sub_21000c  stores 8B -> sub_210040(0x210040)
+# ONE-NEXT: ; 1 stores, 1 of a code address

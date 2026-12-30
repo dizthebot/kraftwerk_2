@@ -1585,11 +1585,13 @@ std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
 /// The references from one function's code into `xrefs` (unsorted; the
 /// targets it touched in `touched`). Caller holds indexMu.
 void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_t> *touched,
-                         std::map<uint64_t, std::vector<Xref>> *into) {
+                         std::map<uint64_t, std::vector<Xref>> *into,
+                         std::map<uint64_t, std::vector<StoreXref>> *storesInto) {
   auto img = image();
   bool a64 = img->arch() == BinaryImage::Arch::AArch64;
   auto mapped = [&](uint64_t t) { return !img->bytesAt(t).empty(); };
   std::map<uint64_t, std::vector<Xref>> &dst = into ? *into : xrefs;
+  std::map<uint64_t, std::vector<StoreXref>> &sdst = storesInto ? *storesInto : stores;
   auto add = [&](uint64_t to, Xref x) {
     dst[to].push_back(x);
     if (touched)
@@ -1607,7 +1609,10 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
     // same register that follows gives the address (string and global
     // references). Per function, in address order: an index for xrefs, not
     // a data-flow analysis.
-    std::map<std::string, uint64_t> pages;
+    // What each register holds: a page (adrp) and, after an add or an adr, a
+    // full address. Enough to resolve a store's slot and to tell when the
+    // value stored is a code address (a registered callback).
+    std::map<std::string, uint64_t> pages, regAddr;
     for (uint64_t a : code) {
       const uint64_t owner = ext.instructions.count(a) ? f.addr : 0;
       Insn in = disasm.decode(*img, a);
@@ -1633,8 +1638,19 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
           x = x.trim().ltrim('#').rtrim(']');
           return !x.getAsInteger(0, v);
         };
+        auto def = [&](llvm::StringRef r) { // r is overwritten: forget it
+          pages.erase(r.str());
+          regAddr.erase(r.str());
+        };
         if (mn == "adrp" && in.memRef && !ops.empty()) {
+          def(ops[0]);
           pages[ops[0].str()] = *in.memRef;
+          continue;
+        }
+        if (mn == "adr" && in.target && !ops.empty()) {
+          uint64_t v = *in.target;
+          def(ops[0]);
+          regAddr[ops[0].str()] = v;
           continue;
         }
         uint64_t off;
@@ -1643,21 +1659,46 @@ void Session::addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_
             uint64_t r = it->second + off;
             if (mapped(r))
               add(r, {a, owner, XrefKind::Data});
+            def(ops[0]);
+            regAddr[ops[0].str()] = r;
+            continue;
           }
-        } else if ((mn.starts_with("ldr") || mn.starts_with("str")) && ops.size() >= 3 &&
-                   ops[1].starts_with("[")) {
-          llvm::StringRef base = ops[1].drop_front();
-          if (auto it = pages.find(base.str()); it != pages.end() && num(ops[2], off)) {
-            uint64_t r = it->second + off;
-            if (mapped(r))
-              add(r, {a, owner, XrefKind::Data});
-          }
+          def(ops[0]);
+          continue;
         }
-        if (!ops.empty() && mn != "str" && !mn.starts_with("st") && !mn.starts_with("b") &&
-            !mn.starts_with("cmp") && !mn.starts_with("tst"))
-          pages.erase(ops[0].str()); // the register was overwritten
-        if (in.memRef && mn != "adrp")
+        if ((mn.starts_with("ldr") || mn.starts_with("str")) && ops.size() >= 2 &&
+            ops[1].starts_with("[")) {
+          llvm::StringRef base = ops[1].drop_front().rtrim(']');
+          uint64_t baseAddr;
+          bool haveBase = false;
+          if (auto it = regAddr.find(base.str()); it != regAddr.end())
+            baseAddr = it->second, haveBase = true;
+          else if (auto it = pages.find(base.str()); it != pages.end())
+            baseAddr = it->second, haveBase = true;
+          if (haveBase) {
+            uint64_t slot = baseAddr + (ops.size() >= 3 && num(ops[2], off) ? off : 0);
+            if (mapped(slot))
+              add(slot, {a, owner, XrefKind::Data});
+            if (mn.starts_with("str") && !mn.starts_with("stp")) {
+              uint64_t val = 0;
+              if (auto it = regAddr.find(ops[0].str());
+                  it != regAddr.end() && img->isExecutable(it->second))
+                val = it->second;
+              unsigned width = mn == "strb" ? 1 : mn == "strh" ? 2
+                               : ops[0].starts_with("w")       ? 4
+                                                               : 8;
+              sdst[slot].push_back({a, owner, val, width});
+            }
+          }
+          if (mn.starts_with("ldr"))
+            def(ops[0]);
+          continue;
+        }
+        if (in.memRef)
           add(*in.memRef, {a, owner, XrefKind::Data});
+        if (!ops.empty() && !mn.starts_with("st") && !mn.starts_with("b") &&
+            !mn.starts_with("cmp") && !mn.starts_with("tst"))
+          def(ops[0]); // the register was overwritten
         continue;
       }
       if (in.memRef)
@@ -1690,7 +1731,7 @@ void Session::buildXrefs() {
   sa.reserve(strs.size());
   for (const StringRefInfo &s : strs)
     sa.push_back({s.addr, s.addr + s.size()});
-  xrefs = computeXrefs(funcs, walks, sa);
+  xrefs = computeXrefs(funcs, walks, sa, &stores);
   xrefsBuilt = true;
 }
 
@@ -1742,19 +1783,41 @@ static void addWordXrefs(const BinaryImage::Segment &sg, size_t from, size_t to,
 }
 
 std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<FunctionInfo> &fs, const Walks &w,
-                                                            const std::vector<std::pair<uint64_t, uint64_t>> &strings) {
+                                                            const std::vector<std::pair<uint64_t, uint64_t>> &strings,
+                                                            std::map<uint64_t, std::vector<StoreXref>> *storesOut) {
   unsigned n = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
   std::vector<std::map<uint64_t, std::vector<Xref>>> parts(n);
+  std::vector<std::map<uint64_t, std::vector<StoreXref>>> storeParts(n);
   std::atomic<size_t> next{0};
   std::vector<std::thread> ts;
   for (unsigned t = 0; t < n; ++t)
     ts.emplace_back([&, t] {
       for (size_t i; (i = next.fetch_add(64)) < fs.size();)
         for (size_t j = i; j < std::min(fs.size(), i + 64); ++j)
-          addXrefsOf(fs[j], w, nullptr, &parts[t]);
+          addXrefsOf(fs[j], w, nullptr, &parts[t], &storeParts[t]);
     });
   for (auto &t : ts)
     t.join();
+  if (storesOut) {
+    *storesOut = std::move(storeParts[0]);
+    for (unsigned t = 1; t < n; ++t)
+      for (auto &[slot, v] : storeParts[t]) {
+        auto &d = (*storesOut)[slot];
+        d.insert(d.end(), v.begin(), v.end());
+      }
+    // One store is reached by every walk that runs over it: keep it once,
+    // crediting the function whose own code it is (nonzero), with a value if
+    // any walk resolved one.
+    for (auto &[slot, v] : *storesOut) {
+      llvm::sort(v, [](const StoreXref &x, const StoreXref &y) {
+        return std::make_tuple(x.from, x.function == 0, x.value == 0) <
+               std::make_tuple(y.from, y.function == 0, y.value == 0);
+      });
+      v.erase(std::unique(v.begin(), v.end(),
+                          [](const StoreXref &x, const StoreXref &y) { return x.from == y.from; }),
+              v.end());
+    }
+  }
   // Pointers in data (aligned, pointer-sized) to a string or a function
   // start, in chunks of 1 MiB per thread.
   {
@@ -1829,11 +1892,13 @@ void Session::prepareXrefs() {
     for (const StringRefInfo &s : strs)
       sa.push_back({s.addr, s.addr + s.size()});
   }
-  auto found = computeXrefs(fs, w, sa);
+  std::map<uint64_t, std::vector<StoreXref>> foundStores;
+  auto found = computeXrefs(fs, w, sa, &foundStores);
   std::lock_guard<std::mutex> g(indexMu);
   if (xrefsBuilt || !functionsBuilt)
     return; // built meanwhile, or the functions changed: the next use builds
   xrefs = std::move(found);
+  stores = std::move(foundStores);
   xrefsBuilt = true;
 }
 
@@ -1842,6 +1907,17 @@ std::vector<Xref> Session::xrefsTo(uint64_t addr) {
   buildXrefs();
   auto it = xrefs.find(addr);
   return it == xrefs.end() ? std::vector<Xref>{} : it->second;
+}
+
+std::vector<StoreXref> Session::writesTo(uint64_t addr, uint64_t size) {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildXrefs();
+  std::vector<StoreXref> out;
+  for (auto it = stores.lower_bound(addr);
+       it != stores.end() && it->first < addr + std::max<uint64_t>(size, 1); ++it)
+    out.insert(out.end(), it->second.begin(), it->second.end());
+  llvm::sort(out, [](const StoreXref &x, const StoreXref &y) { return x.from < y.from; });
+  return out;
 }
 
 std::vector<std::pair<uint64_t, std::vector<Xref>>> Session::dataXrefTargets() {
