@@ -4256,10 +4256,18 @@ void addRoutes(httplib::Server &svr) {
     auto addr = parseAddr(req.get_param_value("addr"));
     if (!addr)
       return sendError(res, "bad addr");
+    // size is decimal by default, hex with 0x (like the writes_to tool's
+    // argument, not like an address).
     uint64_t size = 1;
-    if (req.has_param("size"))
-      if (auto v = parseAddr(req.get_param_value("size")); v && *v)
-        size = *v;
+    if (req.has_param("size")) {
+      std::string v = req.get_param_value("size");
+      llvm::StringRef t = v;
+      int64_t n;
+      if (t.consume_front("0x") ? t.getAsInteger(16, n) : t.getAsInteger(10, n))
+        return sendError(res, "bad size");
+      if (n > 0)
+        size = uint64_t(n);
+    }
     json::Array arr;
     for (const service::StoreXref &x : s->writesTo(*addr, size)) {
       json::Array values; // all it may write; "value" is the first

@@ -99,19 +99,24 @@ uint64_t argAddr(ToolContext &ctx, const json::Object &a, llvm::StringRef key,
   throw ToolError{"argument '" + key.str() + "' must be an address"};
 }
 
+// A JSON integer, or a string holding one (0x hex, else decimal): true and
+// sets `out` when read, false when the value is neither.
+bool parseInt(const json::Value &v, int64_t &out) {
+  if (auto n = v.getAsInteger()) {
+    out = *n;
+    return true;
+  }
+  if (auto s = v.getAsString()) {
+    llvm::StringRef t = *s;
+    return t.consume_front("0x") ? !t.getAsInteger(16, out) : !t.getAsInteger(10, out);
+  }
+  return false;
+}
+
 int64_t argInt(const json::Object &a, llvm::StringRef key, int64_t def) {
   const json::Value *v = a.get(key);
-  if (!v)
-    return def;
-  if (auto n = v->getAsInteger())
-    return *n;
-  if (auto s = v->getAsString()) {
-    int64_t n;
-    llvm::StringRef t = *s;
-    if (t.consume_front("0x") ? !t.getAsInteger(16, n) : !t.getAsInteger(10, n))
-      return n;
-  }
-  return def;
+  int64_t out;
+  return v && parseInt(*v, out) ? out : def;
 }
 
 uint64_t argU64(const json::Value &v) {
@@ -1106,7 +1111,10 @@ std::vector<Tool> makeTools() {
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
-                 int64_t n = argInt(a, "size", 1);
+                 int64_t n = 1;
+                 if (const json::Value *v = a.get("size"))
+                   if (!parseInt(*v, n))
+                     throw ToolError{"'size' must be an integer or a hex/decimal string"};
                  uint64_t size = n > 0 ? uint64_t(n) : 1;
                  auto ws = ctx.session.writesTo(addr, size);
                  std::string out;

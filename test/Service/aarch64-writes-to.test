@@ -26,6 +26,10 @@
 # HEXSIZE-NEXT: 0x210024  in sub_21000c  stores 8B -> sub_210048(0x210048)
 # HEXSIZE-NEXT: ; 2 stores, 2 of a code address
 #
+# A size that is not a number is an error, not a silent fallback to one byte.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=writes_to --tool-args='{"addr":"0x230078","size":"abc"}' | FileCheck %s --check-prefix=BADSIZE
+# BADSIZE: error: 'size' must be an integer or a hex/decimal string
+#
 # function_info turns the dispatcher's blr (through the slot it reads) into
 # the candidate stored there: handler, from the first slot, not other.
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x21002c"}' | FileCheck %s --check-prefix=BLR
