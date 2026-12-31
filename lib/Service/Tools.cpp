@@ -2779,7 +2779,11 @@ std::vector<Tool> makeTools() {
                "read/write primitive -- and whether a comparison on tainted "
                "data ran first (bounded) or not (UNBOUNDED). This is the "
                "dynamic answer to 'does input reach an index/length without a "
-               "bound?'. Set the starting state like `emulate` (addr, args, "
+               "bound?'. Also reports a double-fetch (the same shared-input "
+               "address read twice with a check on tainted data between the "
+               "reads -- a TOCTOU) and a buffer overflow (tainted data stored "
+               "past the end of a buffer whose size was seen being filled). "
+               "Set the starting state like `emulate` (addr, args, "
                "regs, memory) or restore a `snapshot`; `input` {addr,len} names "
                "the tainted bytes (seed their values via `memory`). One "
                "concrete path per run -- pair with `fuzz` to reach more. "
@@ -2854,6 +2858,20 @@ std::vector<Tool> makeTools() {
                    os << (s.bounded ? "  bounded    " : "  UNBOUNDED  ")
                       << (s.isWrite ? "write" : "read ") << " at pc="
                       << hex(s.pc) << ", addr=" << hex(s.accessAddr) << "\n";
+                 if (!r->doubleFetches.empty())
+                   os << r->doubleFetches.size()
+                      << " double-fetch(es): a shared address re-read after a "
+                         "check on tainted data (TOCTOU)\n";
+                 for (auto &d : r->doubleFetches)
+                   os << "  DOUBLE-FETCH addr=" << hex(d.addr) << " first read pc="
+                      << hex(d.firstPc) << ", re-read pc=" << hex(d.secondPc) << "\n";
+                 if (!r->overflows.empty())
+                   os << r->overflows.size()
+                      << " overflow(s): tainted data stored past a filled buffer's end\n";
+                 for (auto &o : r->overflows)
+                   os << "  OVERFLOW at pc=" << hex(o.pc) << ": buffer " << hex(o.base)
+                      << " filled to " << o.capacity << " bytes, written to +"
+                      << (o.wroteTo - o.base) << "\n";
                  return out;
                }});
 

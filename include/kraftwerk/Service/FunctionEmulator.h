@@ -103,6 +103,25 @@ struct EmulateResult {
     bool bounded = false;
   };
   std::vector<TaintSink> taintSinks;
+  /// A double-fetch (TOCTOU): the same address in the shared input region was
+  /// read more than once on this path, with a comparison on tainted data
+  /// between the reads -- the value is validated, then re-read and used.
+  struct DoubleFetch {
+    uint64_t addr = 0;      // the shared address read twice
+    uint64_t firstPc = 0;   // the read that fed (or preceded) the check
+    uint64_t secondPc = 0;  // the later read, after the check
+  };
+  std::vector<DoubleFetch> doubleFetches;
+  /// A buffer overflow: a store of attacker-derived (tainted) data past the
+  /// end of a buffer whose capacity was seen being set (a memset-style fill)
+  /// earlier on this path.
+  struct Overflow {
+    uint64_t pc = 0;        // the store that crossed the end
+    uint64_t base = 0;      // the destination buffer
+    uint64_t capacity = 0;  // its filled size
+    uint64_t wroteTo = 0;   // one past the furthest byte written
+  };
+  std::vector<Overflow> overflows;
   /// Set when taint tracking ran but the architecture is unsupported (x86).
   bool taintUnsupported = false;
 };

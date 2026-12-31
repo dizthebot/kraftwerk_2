@@ -1,0 +1,27 @@
+# Dynamic taint over the emulator, with a shared-memory source: the two QSEE
+# TA bug classes. x0 points into normal-world shared memory (the tainted
+# input). dfetch reads a length at +0x18, validates it, then re-reads the same
+# address and uses it -- a double-fetch (TOCTOU). copyin clears a 0x40-byte
+# buffer then copies n attacker bytes into it with no clamp -- an overflow.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/shared-mem.s -o %t/t.elf
+#
+# The length at +0x18 is read, checked, then read again: a double-fetch.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"dfetch","args":["0x600000000000"],"memory":[{"addr":"0x600000000000","hex":"00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 00"}],"input":{"addr":"0x600000000000","len":28}}' | FileCheck %s --check-prefix=DF
+# DF: 1 double-fetch(es)
+# DF: DOUBLE-FETCH addr=0x600000000018 first read pc=0x{{[0-9a-f]+}}, re-read pc=0x{{[0-9a-f]+}}
+#
+# The same length read only once, then the already-read value used: no finding.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"nofetch","args":["0x600000000000"],"memory":[{"addr":"0x600000000000","hex":"00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 00"}],"input":{"addr":"0x600000000000","len":28}}' | FileCheck %s --check-prefix=NOF
+# NOF: 0 tainted memory accesses
+# NOF-NOT: DOUBLE-FETCH
+#
+# n = 0x50 bytes copied into a 0x40 buffer: an overflow past its end.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"copyin","args":["0x600000000000"],"memory":[{"addr":"0x600000000000","hex":"50 00 00 00 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41"}],"input":{"addr":"0x600000000000","len":96}}' | FileCheck %s --check-prefix=OVF
+# OVF: 1 overflow(s)
+# OVF: OVERFLOW at pc=0x{{[0-9a-f]+}}: buffer 0x{{[0-9a-f]+}} filled to 64 bytes, written to +65
+#
+# The same copy clamped to the capacity: no overflow.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"safecopy","args":["0x600000000000"],"memory":[{"addr":"0x600000000000","hex":"50 00 00 00 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41 41"}],"input":{"addr":"0x600000000000","len":96}}' | FileCheck %s --check-prefix=SAFE
+# SAFE-NOT: OVERFLOW

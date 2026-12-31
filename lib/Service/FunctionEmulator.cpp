@@ -77,7 +77,21 @@ struct Runner {
   std::array<bool, 32> regTaint{}; // x0..x30 = 0..30, sp = 31
   std::set<uint64_t> memTaint;     // tainted byte addresses (capped)
   bool sawTaintedCmp = false;      // a flag-setting op read tainted data
+  unsigned taintedCmpCount = 0;    // how many tainted comparisons have retired
   std::set<uint64_t> reportedSinks;
+  // Double-fetch: the last read of each address in the shared input region,
+  // with the tainted-comparison count at that read.
+  struct SharedRead { uint64_t pc = 0; unsigned cmpAt = 0; };
+  std::map<uint64_t, SharedRead> sharedReads;
+  std::set<std::pair<uint64_t, uint64_t>> reportedFetches;
+  // Capacity tracking: buffers whose size was seen being filled (memset), and
+  // the current contiguous ascending store run.
+  std::map<uint64_t, uint64_t> bufCap; // base -> filled size
+  uint64_t runBase = 0, runEnd = 0;    // the current store run [base, end)
+  bool runSameVal = true;              // every store in it wrote one value
+  uint64_t runVal = 0;                 // that value
+  uint64_t runBufBase = 0, runBufCap = 0; // the filled buffer the run began in
+  bool runInBuf = false, runOverflowed = false;
   // The instruction decoded at the last UC_HOOK_CODE, retired at the next one
   // (by then it has executed and its memory hook has fired).
   struct Pending {
@@ -465,6 +479,97 @@ struct Runner {
       memTaint.erase(a + i);
   }
 
+  // The current value of general register `g` (x0..x30, sp), after the
+  // instruction that defined the store value has executed.
+  uint64_t gprVal(int g) {
+    if (g < 0)
+      return 0; // xzr/wzr: stores zero
+    if (g <= 28)
+      return reg(UC_ARM64_REG_X0 + g);
+    if (g == 29)
+      return reg(UC_ARM64_REG_X29);
+    if (g == 30)
+      return reg(UC_ARM64_REG_X30);
+    return reg(UC_ARM64_REG_SP);
+  }
+
+  // Whether [a, a+size) overlaps the attacker's shared input region.
+  bool inInput(uint64_t a, unsigned size) const {
+    return req.taintLen && a + size > req.taintAddr &&
+           a < req.taintAddr + req.taintLen;
+  }
+
+  static bool bytesAllEqual(uint64_t v, unsigned size) {
+    for (unsigned i = 1; i < size && i < 8; ++i)
+      if (((v >> (8 * i)) & 0xff) != (v & 0xff))
+        return false;
+    return true;
+  }
+
+  // A contiguous same-value run that just ended: if it is long enough to be a
+  // buffer clear/fill, remember the buffer's capacity.
+  void finishRun() {
+    if (runSameVal && runEnd - runBase >= 16)
+      bufCap[runBase] = std::max(bufCap[runBase], runEnd - runBase);
+    runBase = runEnd = 0;
+    runInBuf = runOverflowed = false;
+    runSameVal = true;
+  }
+
+  // Track a store for capacity/overflow: extend the current run, record a fill
+  // when it ends, and flag a store of tainted data past a filled buffer's end.
+  void noteStore(const Pending &p) {
+    uint64_t a = p.memAddr, end = a + p.memSize;
+    uint64_t val = gprVal(p.storeValueGpr);
+    bool sameHere = bytesAllEqual(val, p.memSize);
+    bool valTainted = p.storeValueGpr >= 0 && regTaint[p.storeValueGpr];
+    if (runEnd && a == runEnd) { // extends the run
+      runEnd = end;
+      runSameVal = runSameVal && sameHere && val == runVal;
+    } else { // a new run
+      finishRun();
+      runBase = a;
+      runEnd = end;
+      runVal = val;
+      runSameVal = sameHere;
+      // Which already-filled buffer does this run begin inside?
+      runInBuf = false;
+      auto it = bufCap.upper_bound(a);
+      if (it != bufCap.begin()) {
+        --it;
+        if (a >= it->first && a < it->first + it->second) {
+          runInBuf = true;
+          runBufBase = it->first;
+          runBufCap = it->second;
+        }
+      }
+    }
+    // A store of attacker-derived bytes reaching past the buffer the run began
+    // in: an overflow (reported once per run).
+    if (runInBuf && !runOverflowed && valTainted &&
+        end > runBufBase + runBufCap && res.overflows.size() < 64) {
+      runOverflowed = true;
+      res.overflows.push_back({p.pc, runBufBase, runBufCap, end});
+    }
+  }
+
+  // Track a read of the shared input region for double-fetch detection.
+  void noteSharedRead(const Pending &p) {
+    uint64_t a = p.memAddr;
+    auto it = sharedReads.find(a);
+    if (it == sharedReads.end()) {
+      sharedReads[a] = {p.pc, taintedCmpCount};
+      return;
+    }
+    // Re-read of the same shared address after a tainted check ran between the
+    // two reads: a time-of-check/time-of-use double fetch.
+    if (taintedCmpCount > it->second.cmpAt &&
+        reportedFetches.insert({it->second.pc, p.pc}).second &&
+        res.doubleFetches.size() < 64)
+      res.doubleFetches.push_back({a, it->second.pc, p.pc});
+    it->second = {p.pc, taintedCmpCount};
+  }
+
   void decodeInto(Pending &p, uint64_t pc) {
     p = Pending{};
     p.pc = pc;
@@ -529,6 +634,12 @@ struct Runner {
         s.bounded = sawTaintedCmp;
         res.taintSinks.push_back(s);
       }
+      // A read of the attacker's shared buffer: track for double-fetch.
+      if (p.mayLoad && !p.memIsWrite && inInput(p.memAddr, p.memSize))
+        noteSharedRead(p);
+      // A store: track buffer fills and overflows past them.
+      if (p.mayStore && p.memIsWrite)
+        noteStore(p);
     }
 
     // Propagate into defined registers. For a load/store the loaded value (a
@@ -553,8 +664,10 @@ struct Runner {
       else
         unmarkMem(p.memAddr, p.memSize);
     }
-    if (p.setsFlags && useTainted)
+    if (p.setsFlags && useTainted) {
       sawTaintedCmp = true;
+      ++taintedCmpCount;
+    }
   }
 
   static void onTaintCode(uc_engine *, uint64_t pc, uint32_t, void *self) {
