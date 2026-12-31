@@ -47,7 +47,7 @@ ta_invoke:                              // 0x210300: TA_InvokeCommandEntryPoint
         ubfx    w9, w2, #4, #4          // params[1] type
         ubfx    w10, w2, #8, #4         // params[2] type
         ldr     x11, [x3]               // params[0].buffer
-        ldr     x12, [x3, #8]           // params[0].size
+        ldr     w12, [x3, #8]           // params[0].size
         ldr     x13, [x3, #16]          // params[1].buffer
         cmp     w1, #1
         b.eq    1f
@@ -55,9 +55,12 @@ ta_invoke:                              // 0x210300: TA_InvokeCommandEntryPoint
         b.eq    2f
         mov     w0, #0
         ret
-1:      bl      worker_a
+1:      add     w12, w12, w8            // params[0].size + a type nibble
+        str     w12, [x11]              // *(params[0].buffer) = ...
+        mov     w0, #0
         ret
-2:      bl      worker_b
+2:      str     x11, [x13]              // *(params[1].buffer) = params[0].buffer
+        mov     w0, w9
         ret
 
         .balign 256
@@ -66,9 +69,10 @@ ta_open:                                // 0x210400: TA_OpenSessionEntryPoint
         ubfx    w8, w0, #0, #4
         ubfx    w9, w0, #4, #4
         ldr     x10, [x1]
-        ldr     x11, [x1, #8]
+        ldr     w11, [x1, #8]
         ldr     x12, [x1, #16]
-        mov     w0, #0
+        add     w0, w11, w8             // use size + type so the reads survive
+        str     x10, [x2]               // publish a session context
         ret
 
         .balign 256

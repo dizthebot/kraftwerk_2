@@ -566,6 +566,26 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
 // The tools
 //===----------------------------------------------------------------------===//
 
+// The GlobalPlatform TEE_Param layout (64-bit): a union of a {buffer,size}
+// memref and a {a,b} value, 16 bytes, four of them in the params array. Ships
+// as a built-in so a recognised GP entry handler gets named param fields
+// without the user typing it out. See gp_entries.
+static const char *kGPParamTypes =
+    "typedef struct { void *buffer; uint32_t size; } TEE_MemRef;\n"
+    "typedef struct { uint32_t a; uint32_t b; } TEE_Value;\n"
+    "typedef union { TEE_MemRef memref; TEE_Value value; } TEE_Param;\n";
+
+// The GP entry prototype for `role`, naming the function `nm` (so a suffixed
+// duplicate keeps its unique name). params is typed TEE_Param[4].
+static std::string gpPrototype(llvm::StringRef role, const std::string &nm) {
+  if (role == "TA_OpenSessionEntryPoint")
+    return "uint32_t " + nm +
+           "(uint32_t paramTypes, TEE_Param params[4], void **sessionContext)";
+  return "uint32_t " + nm +
+         "(void *sessionContext, uint32_t commandID, uint32_t paramTypes, "
+         "TEE_Param params[4])";
+}
+
 // Resolve an apply_type-style `target` (a function name/address, global:,
 // local:FUNC:OFF, func: or var:FUNC:NAME) to its stored key, then apply `decl`
 // (empty removes it) and the variable name `var`. Returns the tool's result
@@ -2368,14 +2388,24 @@ std::vector<Tool> makeTools() {
                "handler (provenance gp_entry, revert with reset_names), seeds "
                "it as a function, and reports the framework dispatcher that "
                "calls it and that dispatcher's other callees (the probable "
-               "TA_Create/Close/Destroy siblings). AArch64 only.",
-               schema({{"apply", prop("boolean", "name and seed the handlers found (default true)")}}, {}),
+               "TA_Create/Close/Destroy siblings). With apply it also gives "
+               "each handler the GP prototype and the built-in TEE_Param[4] "
+               "type, so lift view=c shows named param fields. AArch64 only.",
+               schema({{"apply", prop("boolean", "name, seed and type the handlers found (default true)")}}, {}),
                [](ToolContext &ctx, const json::Object &a) {
                  bool apply = argBool(a, "apply", true);
                  std::vector<GPEntry> entries = ctx.session.findGPEntries();
                  if (entries.empty())
                    return std::string("no GlobalPlatform TA entry points recognised "
                                       "(AArch64 GP TAs only; run discover_functions first)\n");
+                 // Ship the GP param layout once so the applied prototypes can
+                 // name its fields (the user's own types stay in place).
+                 if (apply && ctx.session.userTypes().find("TEE_Param") == std::string::npos) {
+                   std::string merged = ctx.session.userTypes();
+                   if (!merged.empty() && merged.back() != '\n')
+                     merged += '\n';
+                   ctx.session.setUserTypes(merged + kGPParamTypes);
+                 }
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  std::map<std::string, unsigned> seen; // role -> how many named
@@ -2389,6 +2419,7 @@ std::vector<Tool> makeTools() {
                        nm += "_" + std::to_string(n);
                      ctx.session.setName(e.addr, nm);
                      ctx.session.functionContaining(e.addr); // seed as a function
+                     applyTypeTarget(ctx, hex(e.addr), gpPrototype(e.role, nm), "");
                      named.push_back(e.addr);
                    }
                    // The framework dispatcher(s) that reach this handler, and

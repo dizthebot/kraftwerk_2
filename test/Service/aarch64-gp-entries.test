@@ -26,6 +26,16 @@
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210400"}' | FileCheck %s --check-prefix=POSTO
 # POSTO: function TA_OpenSessionEntryPoint at 0x210400
 #
+# apply also gives each handler the GP prototype and the built-in TEE_Param
+# type, so a plain lift view=c names the param fields with no hand-typing.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x210300","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=TYPED
+# TYPED: uint32_t TA_InvokeCommandEntryPoint(void *sessionContext, uint32_t commandID, uint32_t paramTypes, TEE_Param *params)
+# TYPED: params->memref.size
+# TYPED: paramTypes & 0xf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x210400","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=TYPEDO
+# TYPEDO: uint32_t TA_OpenSessionEntryPoint(uint32_t paramTypes, TEE_Param *params, void **sessionContext)
+# TYPEDO: params->memref.size
+#
 # reset_names undoes the whole batch by provenance.
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=reset_names --tool-args='{"provenance":"gp_entry"}' | FileCheck %s --check-prefix=RESET
 # RESET: reset 2 names
