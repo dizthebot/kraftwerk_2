@@ -3142,7 +3142,7 @@ std::vector<Tool> makeTools() {
                        {"max_functions", prop("integer", "maximum functions to scan (default 2000)")},
                        {"embedding_endpoint", prop("string", "optional /v1/embeddings endpoint URL for Model B")},
                        {"embedding_model", prop("string", "optional model name for /v1/embeddings")},
-                       {"apply_names", prop("boolean", "if true, rename matched sub_* functions in the session (score >= 0.85); tagged for reset_names. Refused on an out-of-distribution match unless force is set")},
+                       {"apply_names", prop("boolean", "if true, rename matched sub_* functions in the session (score >= 0.85) and apply the library prototype so args are typed; tagged for reset_names. Refused on an out-of-distribution match unless force is set")},
                        {"force", prop("boolean", "apply names even when the match looks out-of-distribution (default false)")}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string path = resolveOssIndexPath(argStr(a, "index_path"));
@@ -3181,8 +3181,13 @@ std::vector<Tool> makeTools() {
                        for (uint64_t addr : ar.addrs)
                          ctx.emit("annotate", json::Object{{"addr", hex(addr)}});
                      out += "\napplied " + std::to_string(ar.renamed) +
-                            " high-confidence function names (reset with "
-                            "reset_names provenance:oss_identify).\n";
+                            " high-confidence function names";
+                     if (ar.typed)
+                       out += ", " + std::to_string(ar.typed) +
+                              " with library prototypes (typed args)";
+                     out += " (reset names with reset_names "
+                            "provenance:oss_identify; a prototype is removed "
+                            "with an empty apply_type).\n";
                    }
                  }
                  return out;

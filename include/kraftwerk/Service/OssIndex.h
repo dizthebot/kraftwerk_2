@@ -71,6 +71,7 @@ struct OssBinaryReport {
 
 struct OssApplyResult {
   unsigned renamed = 0;
+  unsigned typed = 0;        // of those, how many also got a library prototype
   bool refused = false;      // out-of-distribution and not forced
   std::string reason;        // why refused
   std::vector<uint64_t> addrs; // addresses actually renamed
@@ -153,7 +154,9 @@ public:
 
   /// Renames the high-confidence (score >= 0.85) matches of `report` that are
   /// still `sub_*` in `session`, tagging them with provenance "oss_identify"
-  /// so `reset_names` can undo the batch. Refuses without renaming when the
+  /// so `reset_names` can undo the batch, and — when the type library knows
+  /// the name — applies that function's prototype so its arguments show typed
+  /// (OssApplyResult::typed counts those). Refuses without renaming when the
   /// report is out-of-distribution unless `force` is true. The threshold 0.85
   /// is the minimum score to apply.
   static OssApplyResult applyNames(Session &session,

@@ -1,0 +1,26 @@
+# oss_identify, when it applies a name, also applies the library's prototype
+# for that function, so a recognised routine shows typed arguments instead of
+# raw machine words (plan item 3: "naming + a stored prototype"). proto-lib.c
+# defines functions named like libc routines the type library knows; after
+# apply_names the match carries `unsigned long strcspn(const char *, const
+# char *)`.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,_start -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/proto-lib.c -o %t/lib
+# RUN: llvm-strip -o %t/lib-s %t/lib
+# RUN: kraftwerk-extract %t/lib --project libc --compiler 1.0:clang-O2 -o %t/libc.jsonl
+# RUN: python3 %S/../../scripts/re-model/build_oss_index.py %t/libc.jsonl -o %t/oss.db --min-ops 4
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/pd --tool=discover_functions --tool-args='{}' > /dev/null
+#
+# apply_names renames the match and attaches its library prototype (typed args).
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/pd --tool=oss_identify --tool-args='{"index_path":"%t/oss.db","min_score":0.65,"apply_names":true,"force":true}' | FileCheck %s --check-prefix=APPLY
+# APPLY: libc::strcspn
+# APPLY: with library prototypes (typed args)
+#
+# The applied prototype types the parameters.
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/pd --tool=apply_type --tool-args='{}' | FileCheck %s --check-prefix=TYPED
+# TYPED: strcspn(const char {{.*}}const char
+#
+# reset_names undoes the applied name.
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/pd --tool=reset_names --tool-args='{"provenance":"oss_identify"}' | FileCheck %s --check-prefix=RESET
+# RESET: reset {{[0-9]+}} name

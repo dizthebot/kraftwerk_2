@@ -8,6 +8,7 @@
 #include "kraftwerk/Service/OssIndex.h"
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/Session.h"
 
 #include "llvm/ADT/SmallString.h"
@@ -1050,6 +1051,9 @@ OssApplyResult OssIndex::applyNames(Session &session,
     r.reason = report.qualityNote;
     return r;
   }
+  // The library's own prototypes, so a recognised function shows typed args
+  // (e.g. EVP_DecryptUpdate(ctx, out, *outl, in, inl)) instead of raw words.
+  const PrototypeDB &db = PrototypeDB::forLibrary(session.typeLibraryName());
   for (const OssFunctionMatch &fm : report.functions) {
     if (fm.score < 0.85)
       continue;
@@ -1058,6 +1062,14 @@ OssApplyResult OssIndex::applyNames(Session &session,
     session.setName(fm.addr, fm.funcName);
     r.addrs.push_back(fm.addr);
     ++r.renamed;
+    // Attach the prototype when the type library knows the name. applyType
+    // re-sets the same name and types the parameters; a decl the type context
+    // cannot parse is skipped (the rename still stands).
+    if (auto p = db.function(fm.funcName)) {
+      std::string key = "func:" + llvm::utohexstr(fm.addr, true);
+      if (session.applyType(key, p->text(), "").empty())
+        ++r.typed;
+    }
   }
   session.tagAutoNames(r.addrs, "oss_identify");
   return r;
