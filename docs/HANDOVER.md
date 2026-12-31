@@ -39,6 +39,10 @@ An index register, or `madd` for an array of structs, gives a table (`Access::in
 
 Still open: the function index's own closure, the call graph for summaries (`Analysis.cpp`) and the order of AI naming still use the plain walk.
 
+## Loader: Qualcomm split MBN (2026-12-31)
+
+A Qualcomm secure image ships split: a `.mdt` with the ELF header and program-header table, plus one `.bNN` file per program header holding that segment's `p_filesz` bytes (to place at its `p_offset`). The `.mdt` alone has no code, so loading it gave an all-zero image. `BinaryImage::loadFile` now detects such a set (`mergeSplitMbn`: the file is a 64-bit LE ELF and a `<stem>.b00` sibling exists) and stitches it back into one in-memory ELF before parsing. The hash and signature segments are `PT_NULL`, so they were never mapped as code. An already-merged `.mbn` and any ordinary file fall through unchanged. A load note (now shown by the `modules` tool, which lists `note:` lines first) records the merge. Test: `Service/aarch64-split-mbn.test` (a synthetic AArch64 ELF split the same way by `test/Inputs/aarch64/split_mbn.py`; no sample in the tree). The split layout was the "can't even start" blocker for auditing these images: without the merge the only input Kraftwerk could open had no code in it.
+
 Discovery follows AArch64 tables whose address is set far before the `br` (before a loop): `FlowA64::valueBefore` goes back along every path and takes the address only when all agree. Such a jump is deferred until the rest of the function is decoded.
 
 ## Todo

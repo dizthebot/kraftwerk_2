@@ -1766,7 +1766,8 @@ std::vector<Tool> makeTools() {
                "and how many functions are discovered inside it, so the live "
                "copy (where the functions are) is told apart from an inert "
                "duplicate image (data). Run discover_functions first for the "
-               "counts.",
+               "counts. Any loader notes (how the image was recognised, e.g. a "
+               "merged split MBN) are listed first.",
                schema({}),
                [](ToolContext &ctx, const json::Object &) {
                  struct M {
@@ -1805,6 +1806,8 @@ std::vector<Tool> makeTools() {
                      }
                  std::string out;
                  llvm::raw_string_ostream os(out);
+                 for (const std::string &n : img->loadNotes())
+                   os << "note: " << n << "\n";
                  for (auto &[k, m] : mods)
                    os << k << "  " << hex(m.lo) << ".." << hex(m.hi)
                       << (m.exec ? "  code" : "  data") << "  " << m.funcs

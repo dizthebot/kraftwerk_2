@@ -11,6 +11,8 @@
 #include "llvm/Object/MachOUniversal.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/ADT/SmallString.h"
 
 #include <functional>
 #include "llvm/BinaryFormat/Magic.h"
@@ -673,6 +675,71 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   return img;
 }
 
+/// A Qualcomm split MBN: `path` is a `.mdt` that holds the ELF header and the
+/// program-header table, and each loadable segment lives in a sibling file
+/// `<stem>.bNN` (program header N's p_filesz bytes, to drop at its p_offset).
+/// Rebuilds one ELF image in memory. nullptr when this is not a split set
+/// (no `<stem>.b00` sibling, or `mdt` is not a 64-bit little-endian ELF), so
+/// an ordinary file and an already-merged `.mbn` fall through unchanged.
+static std::unique_ptr<MemoryBuffer> mergeSplitMbn(const MemoryBuffer &mdt, StringRef path,
+                                                   unsigned &segmentsPlaced) {
+  segmentsPlaced = 0;
+  StringRef d = mdt.getBuffer();
+  if (d.size() < 0x40 || !d.starts_with(StringRef("\x7f" "ELF", 4)) ||
+      d[4] != 2 /*ELFCLASS64*/ || d[5] != 1 /*little-endian*/)
+    return nullptr;
+  // The segment files sit beside the .mdt, named <stem>.b00, <stem>.b01, ...
+  // Only treat this as a split set when the first one is present.
+  SmallString<256> stem(path);
+  llvm::sys::path::replace_extension(stem, "");
+  auto segPath = [&](unsigned i) {
+    SmallString<256> p(stem);
+    p += (i < 10 ? ".b0" : ".b") + std::to_string(i);
+    return p;
+  };
+  if (!llvm::sys::fs::exists(segPath(0)))
+    return nullptr;
+  auto rd = [&](size_t off, unsigned n) -> uint64_t {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; ++i)
+      v |= uint64_t(uint8_t(d[off + i])) << (8 * i);
+    return v;
+  };
+  uint64_t phoff = rd(0x20, 8);
+  unsigned phentsize = rd(0x36, 2), phnum = rd(0x38, 2);
+  if (phentsize < 56 || phnum == 0 || phnum > 128 ||
+      phoff + uint64_t(phnum) * phentsize > d.size())
+    return nullptr;
+  constexpr uint64_t kCap = uint64_t(512) << 20; // a sane ceiling for one TA
+  uint64_t total = d.size();
+  for (unsigned i = 0; i < phnum; ++i) {
+    uint64_t off = phoff + uint64_t(i) * phentsize;
+    uint64_t pOffset = rd(off + 0x08, 8), pFilesz = rd(off + 0x20, 8);
+    if (pOffset > kCap || pFilesz > kCap || pOffset + pFilesz > kCap)
+      return nullptr;
+    total = std::max(total, pOffset + pFilesz);
+  }
+  auto out = WritableMemoryBuffer::getNewMemBuffer(total, path); // zero-filled
+  if (!out)
+    return nullptr;
+  char *buf = out->getBufferStart();
+  memcpy(buf, d.data(), d.size()); // the header, phdrs, and any inline segment
+  for (unsigned i = 0; i < phnum; ++i) {
+    uint64_t off = phoff + uint64_t(i) * phentsize;
+    uint64_t pOffset = rd(off + 0x08, 8), pFilesz = rd(off + 0x20, 8);
+    if (!pFilesz)
+      continue;
+    auto seg = MemoryBuffer::getFile(segPath(i), /*IsText=*/false,
+                                     /*RequiresNullTerminator=*/false);
+    if (!seg)
+      continue; // a segment already inline in the .mdt has no .bNN file
+    StringRef s = (*seg)->getBuffer();
+    memcpy(buf + pOffset, s.data(), std::min<uint64_t>(pFilesz, s.size()));
+    ++segmentsPlaced;
+  }
+  return segmentsPlaced ? std::move(out) : nullptr;
+}
+
 Expected<BinaryImage> BinaryImage::loadFile(StringRef path) {
   auto buf = MemoryBuffer::getFile(path, /*IsText=*/false,
                                    /*RequiresNullTerminator=*/false);
@@ -709,7 +776,15 @@ Expected<BinaryImage> BinaryImage::loadFile(StringRef path) {
       return std::move(e);
     return img;
   }
-  return loadBuffer(std::move(data), path);
+  unsigned mbnSegments = 0;
+  if (auto merged = mergeSplitMbn(*data, path, mbnSegments))
+    data = std::move(merged);
+  auto img = loadBuffer(std::move(data), path);
+  if (img && mbnSegments)
+    img->notes.insert(img->notes.begin(),
+                      "merged Qualcomm split MBN: " + std::to_string(mbnSegments) +
+                          " segment file(s) stitched into the .mdt");
+  return img;
 }
 
 Expected<BinaryImage> BinaryImage::loadCoffArchive(const MemoryBuffer &data,

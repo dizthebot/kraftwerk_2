@@ -1,0 +1,23 @@
+# A Qualcomm trustlet ships split: a .mdt with the ELF header and program
+# headers, plus one .bNN file per segment. The loader stitches them back into
+# one image so the code -- which lives in the .bNN files, not the .mdt -- is
+# mapped and discovered. Here a synthetic AArch64 ELF is split the same way;
+# no real firmware is in the tree.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %clang-a64 -nostdlib -static -fuse-ld=lld -Wl,-e,entry -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/split-mbn-ta.s -o %t/full.elf
+# RUN: %python %S/../Inputs/aarch64/split_mbn.py %t/full.elf %t/ta
+#
+# The .mdt alone is tiny (header + phdrs); the code is in the .bNN files.
+# RUN: kraftwerk-server %t/ta.mdt --project-dir=%t --tool=modules --tool-args='{}' | FileCheck %s --check-prefix=NOTE
+# NOTE: merged Qualcomm split MBN: {{[0-9]+}} segment file(s)
+#
+# Loading the .mdt gives the real code: the function and its string resolve.
+# RUN: kraftwerk-server %t/ta.mdt --project-dir=%t --tool=discover_functions --tool-args='{}' > /dev/null
+# RUN: kraftwerk-server %t/ta.mdt --project-dir=%t --tool=disassemble --tool-args='{"addr":"0x210000","count":4}' | FileCheck %s --check-prefix=CODE
+# CODE: 0x210000
+# CODE-NOT: udf
+# CODE-NOT: .word 0x0
+#
+# RUN: kraftwerk-server %t/ta.mdt --project-dir=%t --tool=search_strings --tool-args='{"pattern":"split-mbn-marker"}' | FileCheck %s --check-prefix=STR
+# STR: split-mbn-marker
