@@ -1102,14 +1102,12 @@ std::vector<Tool> makeTools() {
                "the table's first element only, so ask for the table's start. "
                "A store may write one of several addresses. AArch64 only.",
                schema({{"addr", prop("string", kAddrDesc)},
-                       {"size", prop("integer", "range in bytes from addr; default 1")}},
+                       {"size", prop("integer", "range in bytes from addr (a number, or a hex/decimal string); default 1")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
-                 uint64_t size = 1;
-                 if (const json::Value *v = a.get("size"))
-                   if (auto n = v->getAsInteger())
-                     size = *n > 0 ? uint64_t(*n) : 1;
+                 int64_t n = argInt(a, "size", 1);
+                 uint64_t size = n > 0 ? uint64_t(n) : 1;
                  auto ws = ctx.session.writesTo(addr, size);
                  std::string out;
                  llvm::raw_string_ostream os(out);
