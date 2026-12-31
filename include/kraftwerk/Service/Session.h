@@ -68,6 +68,7 @@ struct Xref {
   uint64_t function = 0;  // function containing it
   XrefKind kind = XrefKind::Call;
   bool table = false;     // the jump of a jump table, to one of its cases
+  bool indirect = false;  // a resolved indirect call/jump (a candidate target)
 };
 
 /// A store to a statically-known address or into a table at one: the dual of
@@ -578,6 +579,14 @@ private:
   std::vector<FunctionInfo> funcs;
   std::map<uint64_t, std::vector<Xref>> xrefs;
   std::map<uint64_t, std::vector<StoreXref>> stores; // slot -> stores to it
+  /// writesTo / indirectTargets, assuming the index is built and the lock
+  /// held (so the xref build can use them without re-entering the lock).
+  std::vector<StoreXref> writesToLocked(uint64_t addr, uint64_t size);
+  std::map<uint64_t, std::vector<IndirectTarget>> indirectTargetsLocked(const FunctionExtent &ext);
+  /// Adds each resolved indirect call/jump as an edge (Xref::indirect) to the
+  /// index, so xrefs_to and the call graph reach a dispatch target. Caller
+  /// holds the lock, after xrefs and stores are built.
+  void addIndirectEdges();
   void addXrefsOf(const FunctionInfo &f, const Walks &w, std::set<uint64_t> *touched,
                   std::map<uint64_t, std::vector<Xref>> *into = nullptr,
                   std::map<uint64_t, std::vector<StoreXref>> *storesInto = nullptr);

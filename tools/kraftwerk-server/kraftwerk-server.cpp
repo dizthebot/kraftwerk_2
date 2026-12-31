@@ -4245,7 +4245,8 @@ void addRoutes(httplib::Server &svr) {
           {"kind", x.kind == XrefKind::Call   ? "call"
                    : x.kind == XrefKind::Jump ? "jump"
                                               : "data"},
-          {"table", x.table}});
+          {"table", x.table},
+          {"indirect", x.indirect}});
     sendJson(res, std::move(arr));
   });
 

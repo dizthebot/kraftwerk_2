@@ -1761,6 +1761,7 @@ void Session::buildXrefs() {
     sa.push_back({s.addr, s.addr + s.size()});
   xrefs = computeXrefs(funcs, walks, sa, &stores);
   xrefsBuilt = true;
+  addIndirectEdges();
 }
 
 /// References of the AArch64 instructions in [from, to) of `sg`, whether a
@@ -1921,6 +1922,7 @@ void Session::prepareXrefs() {
   xrefs = std::move(found);
   stores = std::move(foundStores);
   xrefsBuilt = true;
+  addIndirectEdges();
 }
 
 std::vector<Xref> Session::xrefsTo(uint64_t addr) {
@@ -1931,6 +1933,12 @@ std::vector<Xref> Session::xrefsTo(uint64_t addr) {
 }
 
 std::map<uint64_t, std::vector<IndirectTarget>> Session::indirectTargets(const FunctionExtent &ext) {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildXrefs();
+  return indirectTargetsLocked(ext);
+}
+
+std::map<uint64_t, std::vector<IndirectTarget>> Session::indirectTargetsLocked(const FunctionExtent &ext) {
   std::map<uint64_t, std::vector<IndirectTarget>> out;
   auto img = image();
   if (img->arch() != BinaryImage::Arch::AArch64)
@@ -1954,7 +1962,7 @@ std::map<uint64_t, std::vector<IndirectTarget>> Session::indirectTargets(const F
   });
   for (auto &[call, slot] : slots) {
     std::map<uint64_t, bool> targets; // -> only through an unknown element
-    for (const StoreXref &x : writesTo(slot.at))
+    for (const StoreXref &x : writesToLocked(slot.at, 1))
       for (uint64_t v : x.values) {
         const bool indexed = slot.indexed || x.indexed;
         auto [it, fresh] = targets.try_emplace(v, indexed);
@@ -1969,6 +1977,10 @@ std::map<uint64_t, std::vector<IndirectTarget>> Session::indirectTargets(const F
 std::vector<StoreXref> Session::writesTo(uint64_t addr, uint64_t size) {
   std::lock_guard<std::mutex> g(indexMu);
   buildXrefs();
+  return writesToLocked(addr, size);
+}
+
+std::vector<StoreXref> Session::writesToLocked(uint64_t addr, uint64_t size) {
   std::vector<StoreXref> out;
   for (auto it = stores.lower_bound(addr);
        it != stores.end() && it->first < addr + std::max<uint64_t>(size, 1); ++it)
@@ -1984,6 +1996,25 @@ std::vector<StoreXref> Session::writesTo(uint64_t addr, uint64_t size) {
       return f == funcs.end() || f->addr != v;
     });
   return out;
+}
+
+void Session::addIndirectEdges() {
+  if (image()->arch() != BinaryImage::Arch::AArch64)
+    return;
+  std::set<uint64_t> touched;
+  for (const FunctionInfo &f : funcs) {
+    FunctionExtent ext = walkWith(walks, f.addr, 20000);
+    for (auto &[call, cands] : indirectTargetsLocked(ext)) {
+      Insn in = disasm.decode(*image(), call);
+      XrefKind k = in.kind == Insn::Kind::IndirectCall ? XrefKind::Call : XrefKind::Jump;
+      for (const IndirectTarget &c : cands) {
+        xrefs[c.addr].push_back({call, f.addr, k, /*table=*/false, /*indirect=*/true});
+        touched.insert(c.addr);
+      }
+    }
+  }
+  for (uint64_t t : touched)
+    sortXrefs(xrefs[t]);
 }
 
 std::vector<std::pair<uint64_t, std::vector<Xref>>> Session::dataXrefTargets() {

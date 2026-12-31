@@ -923,6 +923,11 @@ std::vector<Tool> makeTools() {
                      FunctionExtent ext = ctx.session.extentOf(fn);
                      for (uint64_t c : ext.calls)
                        u.insert(c);
+                     // Resolved indirect calls/jumps (through a dispatch
+                     // table or a callback slot) are callees too.
+                     for (auto &[ca, cands] : ctx.session.indirectTargets(ext))
+                       for (const IndirectTarget &c : cands)
+                         u.insert(c.addr);
                    }
                    return u;
                  };
@@ -1061,7 +1066,9 @@ std::vector<Tool> makeTools() {
                "Instructions that call, jump to or reference (RIP-relative) "
                "an address, and pointers to it in data (for strings and function "
                "starts: string tables, vtables, callback tables). For a switch "
-               "case, the jump of its jump table is listed. `kind` filters "
+               "case, the jump of its jump table is listed `(jump table)`; a "
+               "call or jump through a resolved dispatch table or callback "
+               "slot is listed `(indirect)` (a candidate target). `kind` filters "
                "to one edge type -- call, jump, data, or code (call and jump) -- "
                "to cut the noise when only callers are wanted.",
                schema({{"addr", prop("string", kAddrDesc)},
@@ -1088,7 +1095,8 @@ std::vector<Tool> makeTools() {
                    if (n++ >= 100)
                      continue;
                    os << hex(x.from) << "  " << k << "  in " << ctx.session.xrefPlace(x)
-                      << (x.table ? "  (jump table)" : "") << "\n";
+                      << (x.table ? "  (jump table)" : "")
+                      << (x.indirect ? "  (indirect)" : "") << "\n";
                  }
                  os << "; " << total << " references"
                     << (kind.empty() ? "" : " (" + kind + ")") << "\n";

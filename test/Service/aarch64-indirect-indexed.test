@@ -57,3 +57,16 @@
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210a00"}' | FileCheck %s --check-prefix=CFIRST
 # CFIRST: function sub_210a00 at
 # CFIRST: indirect jump 0x210a08 -> candidates: sub_210b00(0x210b00) [indexed] sub_210b10(0x210b10) [indexed]{{$}}
+#
+# The resolved indirect jumps are edges in the index too: xrefs_to a handler
+# names each dispatcher that reaches it through the table, marked (indirect),
+# and the call graph down from a dispatcher reaches the handler.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=xrefs_to --tool-args='{"addr":"0x210b00","kind":"jump"}' | FileCheck %s --check-prefix=XREF
+# XREF-DAG: 0x21070c  jump  in sub_210700  (indirect)
+# XREF-DAG: 0x210814  jump  in sub_210800  (indirect)
+# XREF-DAG: 0x210a08  jump  in sub_210a00  (indirect)
+#
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=callgraph --tool-args='{"addr":"0x210700","direction":"down","depth":2}' | FileCheck %s --check-prefix=CG
+# CG: sub_210700 (0x210700)
+# CG-DAG: sub_210b00 (0x210b00)
+# CG-DAG: sub_210b10 (0x210b10)
