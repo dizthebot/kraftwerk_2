@@ -88,6 +88,14 @@ struct IndirectTarget {
   bool indexed = false; // the call or the store goes to a table's unknown element
 };
 
+/// A recognised GlobalPlatform TA entry point (Session::findGPEntries).
+struct GPEntry {
+  uint64_t addr = 0;
+  const char *role = "";  // "TA_InvokeCommandEntryPoint", ...
+  unsigned score = 0;     // recogniser confidence
+  bool known = false;     // was already a discovered function
+};
+
 class Session {
 public:
   static llvm::Expected<std::unique_ptr<Session>> open(const std::string &path);
@@ -488,6 +496,12 @@ public:
   /// (writesTo of the same address). Without those that have none. AArch64
   /// only.
   std::map<uint64_t, std::vector<IndirectTarget>> indirectTargets(const FunctionExtent &ext);
+  /// Recognised GlobalPlatform TA entry points (the TA_InvokeCommand /
+  /// TA_OpenSession handlers), found by the shape of their body rather than a
+  /// name. Scans known functions and the targets of resolved indirect
+  /// dispatch (the handlers auto-discovery reaches only through the framework).
+  /// Sorted by confidence, highest first. AArch64 only.
+  std::vector<GPEntry> findGPEntries();
   /// All indexed xref target addresses and their xrefs.
   std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
   std::vector<StringRefInfo> strings(); // printable runs of >= 5 chars

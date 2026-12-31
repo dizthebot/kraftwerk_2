@@ -1,0 +1,33 @@
+# A GlobalPlatform TA whose invoke/open handlers are reached only through the
+# framework's indirect dispatch: discover_functions does not land on them.
+# gp_entries recognises them by body shape (paramTypes 4-bit field decode +
+# TEE_Param[4] walk; the invoke handler also switches on commandID), names and
+# seeds them, and reports the dispatcher and its sibling calls. The handlers
+# are at 0x210300 (invoke) and 0x210400 (open); the dispatcher at 0x210200 and
+# the create/close siblings at 0x210500/0x210600.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/gp-ta.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{}' > /dev/null
+#
+# Neither handler is a discovered function (reached only indirectly).
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=PRE
+# PRE: function sub_210300 at 0x210300
+#
+# gp_entries finds both, names and seeds them, and reports the dispatcher.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=gp_entries --tool-args='{}' | FileCheck %s --check-prefix=GP
+# GP: TA_InvokeCommandEntryPoint at 0x210300  (score {{[0-9]+}}, newly seeded)
+# GP-NEXT: via dispatcher sub_210200(0x210200) also calls: sub_210500(0x210500) sub_210600(0x210600)
+# GP: TA_OpenSessionEntryPoint at 0x210400  (score {{[0-9]+}}, newly seeded)
+#
+# The names persisted and the handlers are now known functions.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=POST
+# POST: function TA_InvokeCommandEntryPoint at 0x210300
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210400"}' | FileCheck %s --check-prefix=POSTO
+# POSTO: function TA_OpenSessionEntryPoint at 0x210400
+#
+# reset_names undoes the whole batch by provenance.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=reset_names --tool-args='{"provenance":"gp_entry"}' | FileCheck %s --check-prefix=RESET
+# RESET: reset 2 names
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=AFTER
+# AFTER: function sub_210300 at 0x210300

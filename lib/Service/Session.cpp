@@ -3,6 +3,7 @@
 #include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Service/ConstRegsA64.h"
+#include "kraftwerk/Service/GPEntryA64.h"
 #include "kraftwerk/Support/MiniDump.h"
 #include "kraftwerk/Support/Copyright.h"
 #include <atomic>
@@ -2015,6 +2016,44 @@ void Session::addIndirectEdges() {
   }
   for (uint64_t t : touched)
     sortXrefs(xrefs[t]);
+}
+
+std::vector<GPEntry> Session::findGPEntries() {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildXrefs();
+  std::vector<GPEntry> out;
+  auto img = image();
+  if (img->arch() != BinaryImage::Arch::AArch64)
+    return out;
+  // Candidate starts: every known function, plus the targets of resolved
+  // indirect dispatch. The GP framework reaches the invoke handler through an
+  // indirect call, so the handler may not be a discovered function at all;
+  // seeding the scan with those targets is how we still reach it.
+  std::set<uint64_t> known, cands;
+  for (const FunctionInfo &f : funcs)
+    known.insert(f.addr), cands.insert(f.addr);
+  for (const FunctionInfo &f : funcs) {
+    FunctionExtent ext = walkWith(walks, f.addr, 20000);
+    for (auto &[call, targets] : indirectTargetsLocked(ext))
+      for (const IndirectTarget &t : targets)
+        if (!t.indexed && img->isExecutable(t.addr))
+          cands.insert(t.addr);
+  }
+  for (uint64_t a : cands) {
+    FunctionExtent ext = walkWith(walks, a, 20000);
+    std::vector<Insn> insns;
+    insns.reserve(ext.instructions.size());
+    for (uint64_t ia : ext.instructions)
+      insns.push_back(disasm.decode(*img, ia));
+    GPEntryA64::Match m = GPEntryA64::classify(insns, ext);
+    if (m.role == GPEntryA64::Role::None)
+      continue;
+    out.push_back({a, GPEntryA64::roleName(m.role), m.score, known.count(a) > 0});
+  }
+  llvm::sort(out, [](const GPEntry &x, const GPEntry &y) {
+    return x.score != y.score ? x.score > y.score : x.addr < y.addr;
+  });
+  return out;
 }
 
 std::vector<std::pair<uint64_t, std::vector<Xref>>> Session::dataXrefTargets() {

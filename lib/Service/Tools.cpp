@@ -2357,6 +2357,65 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"gp_entries",
+               "Find GlobalPlatform / QSEE trusted-application entry handlers "
+               "(TA_InvokeCommandEntryPoint, TA_OpenSessionEntryPoint) by the "
+               "shape of their body -- the paramTypes 4-bit field decode plus "
+               "the 16-byte-strided walk of the TEE_Param[4] array -- not by a "
+               "name (these binaries are stripped). Reaches the invoke handler "
+               "even when auto-discovery missed it, by also scanning the "
+               "targets of resolved indirect dispatch. By default names each "
+               "handler (provenance gp_entry, revert with reset_names), seeds "
+               "it as a function, and reports the framework dispatcher that "
+               "calls it and that dispatcher's other callees (the probable "
+               "TA_Create/Close/Destroy siblings). AArch64 only.",
+               schema({{"apply", prop("boolean", "name and seed the handlers found (default true)")}}, {}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 bool apply = argBool(a, "apply", true);
+                 std::vector<GPEntry> entries = ctx.session.findGPEntries();
+                 if (entries.empty())
+                   return std::string("no GlobalPlatform TA entry points recognised "
+                                      "(AArch64 GP TAs only; run discover_functions first)\n");
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 std::map<std::string, unsigned> seen; // role -> how many named
+                 std::vector<uint64_t> named;
+                 for (const GPEntry &e : entries) {
+                   os << e.role << " at " << hex(e.addr) << "  (score " << e.score
+                      << (e.known ? "" : ", newly seeded") << ")\n";
+                   if (apply) {
+                     std::string nm = e.role;
+                     if (unsigned n = seen[e.role]++)
+                       nm += "_" + std::to_string(n);
+                     ctx.session.setName(e.addr, nm);
+                     ctx.session.functionContaining(e.addr); // seed as a function
+                     named.push_back(e.addr);
+                   }
+                   // The framework dispatcher(s) that reach this handler, and
+                   // their other callees -- the probable entry-point quartet.
+                   std::set<uint64_t> dispatchers;
+                   for (const Xref &x : ctx.session.xrefsTo(e.addr))
+                     if (x.kind == XrefKind::Call && x.function)
+                       dispatchers.insert(x.function);
+                   for (uint64_t d : dispatchers) {
+                     os << "  via dispatcher " << ctx.session.displayName(d) << "(" << hex(d) << ")";
+                     FunctionExtent dext = ctx.session.extentOf(d);
+                     os << " also calls:";
+                     unsigned n = 0;
+                     for (uint64_t c : dext.calls)
+                       if (c != e.addr && n++ < 8)
+                         os << " " << ctx.session.displayName(c) << "(" << hex(c) << ")";
+                     os << "\n";
+                   }
+                 }
+                 if (apply) {
+                   ctx.session.tagAutoNames(named, "gp_entry");
+                   if (ctx.emit)
+                     ctx.emit("reload", json::Object{});
+                 }
+                 return out;
+               }});
+
   t.push_back({"lift",
                "Lift a function with Kraftwerk and return it in one view: "
                "c (pseudo C, what the user's Pseudo C window shows: the "
