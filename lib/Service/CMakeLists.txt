@@ -89,6 +89,7 @@ add_mlir_library(KraftwerkService
   StackFrame.cpp
   CVE.cpp
   OssIndex.cpp
+  UserSignatures.cpp
   DebugTypes.cpp
   SourceLayout.cpp
   VarNames.cpp

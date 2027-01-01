@@ -1,0 +1,33 @@
+# save_signatures / match_signatures: name a proprietary library's functions
+# in one binary, then recognise the same functions in another stripped binary
+# (plan item 3, the user-signature half -- for code with no public source to
+# build an OSS corpus from). proto-lib has named functions; we capture their
+# canonical pseudo-C signatures (plus an applied prototype on strcspn), then
+# match them against the stripped build and apply name + typed prototype.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,_start -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/proto-lib.c -o %t/lib
+# RUN: llvm-strip -o %t/lib-s %t/lib
+#
+# Capture signatures from the symbolized binary (strcspn carries a prototype).
+# RUN: kraftwerk-server %t/lib --project-dir=%t/cap --tool=apply_type --tool-args='{"target":"strcspn","decl":"unsigned long strcspn(const char *s, const char *reject)"}' > /dev/null
+# RUN: kraftwerk-server %t/lib --project-dir=%t/cap --tool=save_signatures --tool-args='{"file":"%t/user.json"}' | FileCheck %s --check-prefix=CAP
+# CAP: captured {{[0-9]+}} signature(s); {{[0-9]+}} total
+#
+# A match file with no signatures yet (fresh path) is reported, not an error.
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/empty --tool=match_signatures --tool-args='{"file":"%t/none.json"}' | FileCheck %s --check-prefix=EMPTY
+# EMPTY: no user signatures
+#
+# Match the stripped binary and apply: strcspn is recognised and typed.
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/mat --tool=discover_functions --tool-args='{}' > /dev/null
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/mat --tool=match_signatures --tool-args='{"file":"%t/user.json","apply":true}' | FileCheck %s --check-prefix=MATCH
+# MATCH: strcspn  (score {{[0-9.]+}}, {{(exact-hash|const-string|simhash)}})
+# MATCH: applied {{[0-9]+}} name(s), {{[0-9]+}} with prototypes (typed args)
+#
+# The applied prototype types the parameters.
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/mat --tool=apply_type --tool-args='{}' | FileCheck %s --check-prefix=TYPED
+# TYPED: strcspn(const char {{.*}}const char
+#
+# reset_names undoes the batch by its provenance.
+# RUN: kraftwerk-server %t/lib-s --project-dir=%t/mat --tool=reset_names --tool-args='{"provenance":"user_signature"}' | FileCheck %s --check-prefix=RESET
+# RESET: reset {{[0-9]+}} name

@@ -6,6 +6,7 @@
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/CVE.h"
 #include "kraftwerk/Service/OssIndex.h"
+#include "kraftwerk/Service/UserSignatures.h"
 #include "kraftwerk/Service/DebugInfo.h"
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
@@ -3189,6 +3190,112 @@ std::vector<Tool> makeTools() {
                             "provenance:oss_identify; a prototype is removed "
                             "with an empty apply_type).\n";
                    }
+                 }
+                 return out;
+               }});
+
+  t.push_back({"save_signatures",
+               "Capture function signatures from this binary's named functions "
+               "into a user signature file, to recognise the same functions in "
+               "another stripped binary (for proprietary libraries with no "
+               "public source, e.g. a cmnlib/GPAppLib you have named here). A "
+               "signature stores the canonical pseudo-C body features (the same "
+               "OSS-index matching uses) plus the name and, if set, the applied "
+               "prototype. With `addr`, captures one function; otherwise every "
+               "function with a real name (not sub_*). AArch64 and others.",
+               schema({{"file", prop("string", "signature file path (default $KRAFTWERK_USER_SIGS or ~/.cache/kraftwerk/user-signatures.json)")},
+                       {"addr", prop("string", "a single function to capture (default: all named functions)")},
+                       {"prototype", prop("string", "C prototype to store with it (default: the function's applied type, if any)")}},
+                      {}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string path = UserSignatureSet::resolvePath(argStr(a, "file"));
+                 if (path.empty())
+                   throw ToolError{"no signature file path (pass file or set KRAFTWERK_USER_SIGS/HOME)"};
+                 auto set = UserSignatureSet::load(path);
+                 if (!set)
+                   throw ToolError{llvm::toString(set.takeError())};
+                 auto protoFor = [&](uint64_t addr, const std::string &given) -> std::string {
+                   if (!given.empty())
+                     return given;
+                   auto types = ctx.session.appliedTypes();
+                   auto it = types.find("func:" + llvm::utohexstr(addr, true));
+                   return it == types.end() ? std::string() : it->second.decl;
+                 };
+                 unsigned before = unsigned(set->sigs.size()), captured = 0;
+                 std::string out;
+                 if (a.get("addr")) {
+                   uint64_t addr = argAddr(ctx, a, "addr");
+                   std::string name = ctx.session.displayName(addr);
+                   std::string r = set->capture(ctx.session, addr, name,
+                                                protoFor(addr, argStr(a, "prototype")));
+                   if (r != name)
+                     throw ToolError{r};
+                   ++captured;
+                 } else {
+                   for (const FunctionInfo &f : ctx.session.functions()) {
+                     if (f.instructions < 5 ||
+                         llvm::StringRef(ctx.session.displayName(f.addr)).starts_with("sub_"))
+                       continue;
+                     if (set->capture(ctx.session, f.addr, ctx.session.displayName(f.addr),
+                                      protoFor(f.addr, "")) == ctx.session.displayName(f.addr))
+                       ++captured;
+                   }
+                 }
+                 if (llvm::Error e = set->save(path))
+                   throw ToolError{llvm::toString(std::move(e))};
+                 return llvm::formatv("captured {0} signature(s); {1} total in {2}\n",
+                                      captured, set->sigs.size(), path).str() + out;
+               }});
+
+  t.push_back({"match_signatures",
+               "Recognise functions in this binary using a user signature file "
+               "saved with save_signatures. Reports each stripped function that "
+               "matches a stored signature; with apply it renames the matches "
+               "(score >= 0.85) and applies their stored prototype, tagged for "
+               "reset_names provenance:user_signature.",
+               schema({{"file", prop("string", "signature file path (default $KRAFTWERK_USER_SIGS or ~/.cache/kraftwerk/user-signatures.json)")},
+                       {"min_score", prop("number", "minimum score [0..1] to report (default 0.80)")},
+                       {"apply", prop("boolean", "rename and type matches with score >= 0.85")}},
+                      {}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string path = UserSignatureSet::resolvePath(argStr(a, "file"));
+                 auto set = UserSignatureSet::load(path);
+                 if (!set)
+                   throw ToolError{llvm::toString(set.takeError())};
+                 if (set->sigs.empty())
+                   return "no user signatures in " + path + " (save some with save_signatures)\n";
+                 double minScore = a.getNumber("min_score").value_or(0.80);
+                 auto matches = set->match(ctx.session, minScore, 5, ctx.cancel);
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 os << matches.size() << " match(es) against " << set->sigs.size()
+                    << " signature(s):\n";
+                 for (const UserSigMatch &m : matches)
+                   os << "  " << hex(m.addr) << "  " << set->sigs[m.sig].name
+                      << "  (score " << llvm::formatv("{0:f2}", m.score) << ", " << m.method << ")\n";
+                 if (a.getBoolean("apply").value_or(false)) {
+                   std::vector<uint64_t> named;
+                   unsigned typed = 0;
+                   for (const UserSigMatch &m : matches) {
+                     if (m.score < 0.85)
+                       continue;
+                     if (!llvm::StringRef(ctx.session.displayName(m.addr)).starts_with("sub_"))
+                       continue;
+                     const UserSignature &s = set->sigs[m.sig];
+                     ctx.session.setName(m.addr, s.name);
+                     if (!s.prototype.empty() &&
+                         ctx.session.applyType("func:" + llvm::utohexstr(m.addr, true),
+                                               s.prototype, "").empty())
+                       ++typed;
+                     named.push_back(m.addr);
+                     if (ctx.emit)
+                       ctx.emit("annotate", json::Object{{"addr", hex(m.addr)}});
+                   }
+                   ctx.session.tagAutoNames(named, "user_signature");
+                   os << "applied " << named.size() << " name(s)";
+                   if (typed)
+                     os << ", " << typed << " with prototypes (typed args)";
+                   os << " (reset with reset_names provenance:user_signature)\n";
                  }
                  return out;
                }});
