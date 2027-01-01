@@ -133,11 +133,20 @@ std::string Prototype::text() const {
 std::string RecordType::fieldAt(int64_t offset) const { return fieldAt(fields, offset); }
 
 std::string RecordType::fieldAt(int64_t offset, unsigned bytes) const {
-  if (bytes)
+  if (bytes) {
+    // A non-pointer member of exactly the access's size, preferred (a 4-byte
+    // read of a {uint32 a; ...} union picks `a`, not an 8-byte pointer there).
     for (const RecordField &f : fields)
       if (f.bitOffset == offset * 8 && !f.name.empty() && !f.count && f.type.size == bytes &&
           !f.type.pointer)
         return f.name;
+    // Else a pointer member of that size: an 8-byte read of a union whose only
+    // 8-byte member there is a pointer (TEE_Param: `memref.buffer`, not `value.a`).
+    for (const RecordField &f : fields)
+      if (f.bitOffset == offset * 8 && !f.name.empty() && !f.count && f.type.size == bytes &&
+          f.type.pointer)
+        return f.name;
+  }
   return fieldAt(fields, offset);
 }
 

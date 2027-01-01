@@ -31,11 +31,15 @@
 # POSTO: function TA_OpenSessionEntryPoint at 0x210400
 #
 # apply also gives each handler the GP prototype and the built-in TEE_Param
-# type, so a plain lift view=c names the param fields with no hand-typing.
+# type, so a plain lift view=c names the param fields with no hand-typing. An
+# 8-byte read at offset 0 is the pointer member memref.buffer (not the 4-byte
+# value.a), and a second element is indexed: params[1].memref.buffer.
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x210300","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=TYPED
 # TYPED: uint32_t TA_InvokeCommandEntryPoint(void *sessionContext, uint32_t commandID, uint32_t paramTypes, TEE_Param *params)
+# TYPED: params->memref.buffer
 # TYPED: params->memref.size
 # TYPED: paramTypes & 0xf
+# TYPED: params[1].memref.buffer
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x210400","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=TYPEDO
 # TYPEDO: uint32_t TA_OpenSessionEntryPoint(uint32_t paramTypes, TEE_Param *params, void **sessionContext)
 # TYPEDO: params->memref.size

@@ -4186,15 +4186,26 @@ static void markField(llvm::Instruction *i, llvm::StringRef record, llvm::String
 
 /// The loads and stores through `p` itself, the object's address: accesses
 /// of its first field (offset 0), marked as such.
-static void markFirstFieldAccesses(llvm::Value *p, const RecordType &rec) {
-  std::string first = rec.fieldAt(0);
-  if (first.empty())
-    return;
-  for (llvm::User *u : p->users())
-    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u); ld && ld->getPointerOperand() == p)
-      markField(ld, rec.name, first);
-    else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getPointerOperand() == p)
-      markField(st, rec.name, first);
+static void markFirstFieldAccesses(llvm::Value *p, const RecordType &rec,
+                                   const llvm::DataLayout &dl) {
+  for (llvm::User *u : p->users()) {
+    llvm::Instruction *acc = nullptr;
+    unsigned bytes = 0;
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u); ld && ld->getPointerOperand() == p) {
+      acc = ld;
+      bytes = unsigned(dl.getTypeStoreSize(ld->getType()));
+    } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getPointerOperand() == p) {
+      acc = st;
+      bytes = unsigned(dl.getTypeStoreSize(st->getValueOperand()->getType()));
+    }
+    if (!acc)
+      continue;
+    // The first field at offset 0 of the access's width (a union there picks
+    // the member of that size, not whichever the field list happens to end on).
+    std::string first = rec.fieldAt(0, bytes);
+    if (!first.empty())
+      markField(acc, rec.name, first);
+  }
 }
 
 /// An import call with its header prototype: the parameters in declaration
@@ -5751,7 +5762,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
           i.setMetadata("kraftwerk.record",
                         llvm::MDNode::get(m.getContext(),
                                           {llvm::MDString::get(m.getContext(), o.rec->name)}));
-          markFirstFieldAccesses(&i, *o.rec);
+          markFirstFieldAccesses(&i, *o.rec, m.getDataLayout());
         } else if (!field.empty()) {
           i.setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
           markField(&i, o.rec->name, field);
@@ -5916,16 +5927,40 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
     const RecordType *rec = nullptr;
     if (a.getArgNo() < paramTypes.size() && !paramTypes[a.getArgNo()].second.spelling.empty())
       rec = db.recordForType(paramTypes[a.getArgNo()].second.spelling, true);
-    // Fields through the pointer: "rcx->dwFlags".
+    const llvm::DataLayout &dl = m.getDataLayout();
+    // Fields through the pointer: "rcx->dwFlags". A pointer parameter to a
+    // record is indexed like an array when the offset runs past one element
+    // (`TEE_Param params[4]` decays to `TEE_Param *`, so `params + 0x10` is
+    // `params[1]`); an element index is capped so a stray large offset is not
+    // read as an absurd index.
+    static constexpr int64_t kMaxElem = 4096;
     std::string base = a.getName().str();
-    auto fieldOf = [&](int64_t off) -> std::string {
-      if (!rec || off < 0 || off >= int64_t(rec->size))
+    // The record field (with any array index) at `off` for an access of
+    // `bytes`, or "" if none; `bytes` 0 means width is unknown.
+    auto fieldOf = [&](int64_t off, unsigned bytes) -> std::string {
+      if (!rec || off < 0 || !rec->size)
         return "";
-      return rec->fieldAt(off);
+      int64_t idx = off / int64_t(rec->size), inner = off % int64_t(rec->size);
+      if (idx > kMaxElem)
+        return "";
+      std::string f = bytes ? rec->fieldAt(inner, bytes) : rec->fieldAt(inner);
+      if (f.empty())
+        return "";
+      return idx ? "[" + std::to_string(idx) + "]." + f : std::string("->") + f;
     };
-    auto fieldName = [&](int64_t off) -> std::string {
-      std::string f = fieldOf(off);
-      return f.empty() ? "" : base + "->" + f;
+    auto fieldName = [&](int64_t off, unsigned bytes) -> std::string {
+      std::string f = fieldOf(off, bytes);
+      return f.empty() ? "" : base + f;
+    };
+    // The byte width of the access an inttoptr feeds (its first load/store).
+    auto accessBytes = [&](llvm::IntToPtrInst *ip) -> unsigned {
+      for (llvm::User *u : ip->users()) {
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u); ld && ld->getPointerOperand() == ip)
+          return unsigned(dl.getTypeStoreSize(ld->getType()));
+        if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getPointerOperand() == ip)
+          return unsigned(dl.getTypeStoreSize(st->getValueOperand()->getType()));
+      }
+      return 0;
     };
     std::vector<llvm::PtrToIntInst *> casts;
     for (llvm::User *u : a.users())
@@ -5951,13 +5986,19 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
       for (auto [ip, off] : sites) {
         llvm::Value *r = &a;
         if (off) {
+          unsigned bytes = accessBytes(ip);
           llvm::IRBuilder<> b(ip);
-          std::string fname = fieldName(off);
+          std::string fname = fieldName(off, bytes);
           r = b.CreateGEP(b.getInt8Ty(), &a, b.getInt64(off), fname);
           if (!fname.empty())
             if (auto *gi = llvm::dyn_cast<llvm::Instruction>(r)) {
               gi->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
-              markField(gi, rec->name, fieldOf(off));
+              // markField wants the record's field path (no array index): the
+              // element-relative field.
+              std::string inner = rec->fieldAt(off % int64_t(rec->size), bytes);
+              if (inner.empty())
+                inner = rec->fieldAt(off % int64_t(rec->size));
+              markField(gi, rec->name, inner);
             }
         }
         ip->replaceAllUsesWith(r);
@@ -5967,7 +6008,7 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
     }
     // Loads and stores through the parameter itself: its first field.
     if (rec)
-      markFirstFieldAccesses(&a, *rec);
+      markFirstFieldAccesses(&a, *rec, dl);
   }
   // Integer arithmetic left without users.
   for (llvm::BasicBlock &bb : *f)
@@ -8553,14 +8594,33 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         std::vector<std::pair<std::string, CType>> allTypes = csig->paramTypes;
         allTypes.insert(allTypes.end(), csig->stackParamTypes.begin(),
                         csig->stackParamTypes.end());
+        const llvm::DataLayout &cdl = optMod->getDataLayout();
         if (cf->arg_size() == allTypes.size())
           for (auto &[pn, pt] : allTypes) {
+            unsigned argNo = unsigned(ptypes.size());
             ptypes.push_back(pt.spelling);
             std::string first;
             if (pt.pointer)
               if (const RecordType *r =
-                      PrototypeDB::forImage(image).recordForType(pt.spelling, true))
-                first = r->fieldAt(0);
+                      PrototypeDB::forImage(image).recordForType(pt.spelling, true)) {
+                // The width of a load/store directly through the parameter
+                // picks the union member of that size at offset 0 (an 8-byte
+                // read of TEE_Param is `memref.buffer`, not the 4-byte `value.a`).
+                unsigned bytes = 0;
+                for (llvm::User *u : cf->getArg(argNo)->users()) {
+                  if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u);
+                      ld && ld->getPointerOperand() == cf->getArg(argNo)) {
+                    bytes = unsigned(cdl.getTypeStoreSize(ld->getType()));
+                    break;
+                  }
+                  if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u);
+                      st && st->getPointerOperand() == cf->getArg(argNo)) {
+                    bytes = unsigned(cdl.getTypeStoreSize(st->getValueOperand()->getType()));
+                    break;
+                  }
+                }
+                first = bytes ? r->fieldAt(0, bytes) : r->fieldAt(0);
+              }
             firsts.push_back(first);
           }
         // `this` of a C++ class (RTTI), unless a prototype typed it.
