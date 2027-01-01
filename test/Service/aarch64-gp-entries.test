@@ -14,11 +14,15 @@
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=PRE
 # PRE: function sub_210300 at 0x210300
 #
-# gp_entries finds both, names and seeds them, and reports the dispatcher.
+# gp_entries finds both, names and seeds them, and reports the dispatcher. The
+# block-move helper at 0x210900 apes the open-session body shape but has nine
+# callers, so the caller-count gate drops it: no entry is reported there (a
+# real GP entry is reached through indirect dispatch, never from nine sites).
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=gp_entries --tool-args='{}' | FileCheck %s --check-prefix=GP
 # GP: TA_InvokeCommandEntryPoint at 0x210300  (score {{[0-9]+}}, newly seeded)
 # GP-NEXT: via dispatcher sub_210200(0x210200) also calls: sub_210500(0x210500) sub_210600(0x210600)
 # GP: TA_OpenSessionEntryPoint at 0x210400  (score {{[0-9]+}}, newly seeded)
+# GP-NOT: 0x210900
 #
 # The names persisted and the handlers are now known functions.
 # RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=POST

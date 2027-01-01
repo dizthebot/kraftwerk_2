@@ -10,6 +10,7 @@
 _start:                                 // 0x210000
         bl      init_fw
         bl      fw_dispatch
+        bl      many_callers
         ret
 
         .balign 256
@@ -92,6 +93,74 @@ worker_a:                               // 0x210700
         .balign 256
 worker_b:                               // 0x210800
         mov     w0, #0xb
+        ret
+
+// A shared, widely-called block-move helper. Its body apes the open-session
+// idiom -- x0 carries a low-nibble mask, x1 is walked at a 16-byte stride --
+// so the body scorer alone would mistake it for TA_OpenSessionEntryPoint. But
+// it has nine distinct callers, which a real GP entry (reached through the
+// framework's indirect dispatch) never does, so the caller-count gate must
+// drop it. This is the real-world false positive: an unrolled memmove.
+        .balign 256
+blockmove:                              // 0x210900: dst=x0, src=x1, len=x2
+        and     x8, x0, #0xfffffff0     // alignment arithmetic, not a nibble
+        and     x9, x0, #0xf            // low field -> looks like a type nibble
+        ldr     x10, [x1]               // src+0   (param field 0)
+        ldr     x11, [x1, #16]          // src+16  (16-byte stride)
+        add     x12, x10, x11
+        str     x12, [x1, #32]          // a third param-based field
+        ret
+
+        .balign 256
+many_callers:                           // 0x210a00: fan-out to nine callers
+        stp     x29, x30, [sp, #-16]!
+        bl      caller0
+        bl      caller1
+        bl      caller2
+        bl      caller3
+        bl      caller4
+        bl      caller5
+        bl      caller6
+        bl      caller7
+        bl      caller8
+        ldp     x29, x30, [sp], #16
+        ret
+
+        .balign 64
+caller0:
+        bl      blockmove
+        ret
+        .balign 64
+caller1:
+        bl      blockmove
+        ret
+        .balign 64
+caller2:
+        bl      blockmove
+        ret
+        .balign 64
+caller3:
+        bl      blockmove
+        ret
+        .balign 64
+caller4:
+        bl      blockmove
+        ret
+        .balign 64
+caller5:
+        bl      blockmove
+        ret
+        .balign 64
+caller6:
+        bl      blockmove
+        ret
+        .balign 64
+caller7:
+        bl      blockmove
+        ret
+        .balign 64
+caller8:
+        bl      blockmove
         ret
 
         .bss

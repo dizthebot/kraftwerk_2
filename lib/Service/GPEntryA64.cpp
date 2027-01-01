@@ -181,12 +181,17 @@ GPEntryA64::Match GPEntryA64::classify(const std::vector<Insn> &insns,
   open.role = Role::OpenSession;
 
   // Confident when the types word is split into fields AND the params array is
-  // walked -- or, for invoke, a strong types split that also drives a command
-  // switch. Requiring both idioms keeps ordinary uint32-nibble code out.
+  // walked. Requiring both idioms keeps ordinary uint32-nibble code out. The
+  // invoke handler is the one entry that dispatches on commandID, so require
+  // that discriminator for the invoke role: a bare paramTypes/params walk with
+  // no command switch (an unrolled block-move's aligned stride and alignment
+  // mask can fake one) is not taken for an invoke handler.
   auto confident = [](const Match &m) {
-    bool twoIdioms = m.nibbles >= 1 && m.paramFields >= 1;
-    bool strongInvoke = m.role == Role::InvokeCommand && m.nibbles >= 2 && m.cmdSwitch;
-    return (twoIdioms && (m.nibbles >= 2 || m.paramFields >= 2)) || strongInvoke;
+    bool twoIdioms =
+        m.nibbles >= 1 && m.paramFields >= 1 && (m.nibbles >= 2 || m.paramFields >= 2);
+    if (m.role == Role::InvokeCommand)
+      return m.cmdSwitch && (twoIdioms || m.nibbles >= 2);
+    return twoIdioms;
   };
 
   Match best;

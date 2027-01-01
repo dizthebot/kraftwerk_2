@@ -2048,6 +2048,19 @@ std::vector<GPEntry> Session::findGPEntries() {
     GPEntryA64::Match m = GPEntryA64::classify(insns, ext);
     if (m.role == GPEntryA64::Role::None)
       continue;
+    // A widely-called function is a shared helper -- an unrolled memmove whose
+    // aligned strided loads and alignment mask mimic the params walk, say --
+    // not a GP entry. The framework reaches a real entry point through indirect
+    // dispatch, so it has at most a handful of direct callers; drop anything
+    // above a low ceiling.
+    constexpr size_t kGPMaxCallers = 8;
+    std::set<uint64_t> callerFns;
+    if (auto it = xrefs.find(a); it != xrefs.end())
+      for (const Xref &x : it->second)
+        if (x.kind == XrefKind::Call && x.function)
+          callerFns.insert(x.function);
+    if (callerFns.size() > kGPMaxCallers)
+      continue;
     out.push_back({a, GPEntryA64::roleName(m.role), m.score, known.count(a) > 0});
   }
   llvm::sort(out, [](const GPEntry &x, const GPEntry &y) {
