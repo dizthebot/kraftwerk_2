@@ -88,8 +88,8 @@ struct Runner {
   // the current contiguous ascending store run.
   std::map<uint64_t, uint64_t> bufCap; // base -> filled size
   uint64_t runBase = 0, runEnd = 0;    // the current store run [base, end)
-  bool runSameVal = true;              // every store in it wrote one value
-  uint64_t runVal = 0;                 // that value
+  bool runSameVal = true;              // every store in it wrote one byte value
+  uint8_t runByte = 0;                 // that byte value
   uint64_t runBufBase = 0, runBufCap = 0; // the filled buffer the run began in
   bool runInBuf = false, runOverflowed = false;
   // The instruction decoded at the last UC_HOOK_CODE, retired at the next one
@@ -103,6 +103,7 @@ struct Runner {
     bool memValid = false, memIsWrite = false;
     uint64_t memAddr = 0;
     unsigned memSize = 0;
+    unsigned memFires = 0; // memory-hook fires for this instruction (>1: a pair)
   } pend;
 
   int pcReg() const { return a64 ? UC_ARM64_REG_PC : UC_X86_REG_RIP; }
@@ -479,31 +480,35 @@ struct Runner {
       memTaint.erase(a + i);
   }
 
-  // The current value of general register `g` (x0..x30, sp), after the
-  // instruction that defined the store value has executed.
-  uint64_t gprVal(int g) {
-    if (g < 0)
-      return 0; // xzr/wzr: stores zero
-    if (g <= 28)
-      return reg(UC_ARM64_REG_X0 + g);
-    if (g == 29)
-      return reg(UC_ARM64_REG_X29);
-    if (g == 30)
-      return reg(UC_ARM64_REG_X30);
-    return reg(UC_ARM64_REG_SP);
-  }
-
   // Whether [a, a+size) overlaps the attacker's shared input region.
   bool inInput(uint64_t a, unsigned size) const {
     return req.taintLen && a + size > req.taintAddr &&
            a < req.taintAddr + req.taintLen;
   }
 
-  static bool bytesAllEqual(uint64_t v, unsigned size) {
-    for (unsigned i = 1; i < size && i < 8; ++i)
-      if (((v >> (8 * i)) & 0xff) != (v & 0xff))
+  // Whether the `size` bytes just written at `a` are all one value, returning
+  // it in `byte`. Reading back what landed in memory (rather than a single
+  // store-value register) sees a same-value fill however it was written: an
+  // `stp` pair, a zero register (`stp xzr, xzr`), or a narrow `strb`.
+  bool memBytesAllEqual(uint64_t a, unsigned size, uint8_t &byte) {
+    uint8_t buf[64];
+    if (size == 0 || size > sizeof(buf) || uc_mem_read(uc, a, buf, size) != UC_ERR_OK)
+      return false;
+    byte = buf[0];
+    for (unsigned i = 1; i < size; ++i)
+      if (buf[i] != byte)
         return false;
     return true;
+  }
+
+  // Whether the value a store wrote is tainted -- for a paired store, either
+  // half (the second value register is the second register operand).
+  bool storeValueTainted(const Pending &p) const {
+    if (p.storeValueGpr >= 0 && regTaint[p.storeValueGpr])
+      return true;
+    if (p.memFires > 1 && p.useGprs.size() >= 2 && regTaint[p.useGprs[1]])
+      return true;
+    return false;
   }
 
   // A contiguous same-value run that just ended: if it is long enough to be a
@@ -520,17 +525,17 @@ struct Runner {
   // when it ends, and flag a store of tainted data past a filled buffer's end.
   void noteStore(const Pending &p) {
     uint64_t a = p.memAddr, end = a + p.memSize;
-    uint64_t val = gprVal(p.storeValueGpr);
-    bool sameHere = bytesAllEqual(val, p.memSize);
-    bool valTainted = p.storeValueGpr >= 0 && regTaint[p.storeValueGpr];
+    uint8_t byte = 0;
+    bool sameHere = memBytesAllEqual(a, p.memSize, byte);
+    bool valTainted = storeValueTainted(p);
     if (runEnd && a == runEnd) { // extends the run
       runEnd = end;
-      runSameVal = runSameVal && sameHere && val == runVal;
+      runSameVal = runSameVal && sameHere && byte == runByte;
     } else { // a new run
       finishRun();
       runBase = a;
       runEnd = end;
-      runVal = val;
+      runByte = byte;
       runSameVal = sameHere;
       // Which already-filled buffer does this run begin inside?
       runInBuf = false;
@@ -678,10 +683,24 @@ struct Runner {
   static void onTaintMem(uc_engine *, uc_mem_type type, uint64_t addr, int size,
                          int64_t, void *self) {
     auto *r = static_cast<Runner *>(self);
-    r->pend.memValid = true;
-    r->pend.memAddr = addr;
-    r->pend.memSize = unsigned(size);
-    r->pend.memIsWrite = type == UC_MEM_WRITE;
+    Pending &p = r->pend;
+    bool write = type == UC_MEM_WRITE;
+    // A paired store (`stp`) fires the write hook once per 8-byte half. Merge
+    // the halves into one contiguous access so a store that spans them -- an
+    // `stp`-based memset fill, say -- is seen whole, not as its last half only.
+    if (write && p.memValid && p.memIsWrite) {
+      uint64_t lo = std::min(p.memAddr, addr);
+      uint64_t hi = std::max(p.memAddr + p.memSize, addr + uint64_t(size));
+      p.memAddr = lo;
+      p.memSize = unsigned(hi - lo);
+      ++p.memFires;
+      return;
+    }
+    p.memValid = true;
+    p.memAddr = addr;
+    p.memSize = unsigned(size);
+    p.memIsWrite = write;
+    p.memFires = 1;
   }
 
   void collect() {

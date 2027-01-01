@@ -50,6 +50,27 @@ copyin:                                 // overflow: n attacker bytes into buf[0
 3:      add     sp, sp, #0xa0
         ret
 
+        .globl copyin_stp
+copyin_stp:                             // same overflow, but the clear uses stp
+        sub     sp, sp, #0xa0
+        add     x9, sp, #0              // buf
+        mov     x8, #0
+        stp     x8, x8, [x9, #0]        // clear 64 bytes with paired stores
+        stp     x8, x8, [x9, #16]       // -> capacity 0x40, only if both stp
+        stp     x8, x8, [x9, #32]       //    halves are seen as one fill
+        stp     x8, x8, [x9, #48]
+        ldr     w10, [x0, #0]           // n (attacker-controlled)
+        add     x13, x0, #8             // source = shared + 8
+        mov     x11, #0
+7:      cmp     x11, x10
+        b.hs    8f
+        ldrb    w12, [x13, x11]         // shared[8 + i]
+        strb    w12, [x9, x11]          // buf[i] = ...  (no clamp to 0x40)
+        add     x11, x11, #1
+        b       7b
+8:      add     sp, sp, #0xa0
+        ret
+
         .globl safecopy
 safecopy:                               // the same copy, clamped to the buffer
         sub     sp, sp, #0xa0
